@@ -1,11 +1,11 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.17",
- "build": 202612071955,
- "patch_stamp": "3f354cc9",
+ "version": "2.16.18",
+ "build": 202612072145,
+ "patch_stamp": "6fd16d84",
  "patches": 121,
- "created_at": "2026-12-07 19:56:06",
+ "created_at": "2026-12-07 21:46:09",
  "host": "Win10-2026JPCXK",
  "notes": "",
  "files": [
@@ -131,9 +131,9 @@
   },
   {
    "path": "rpa_replica/cfgsafe.py",
-   "sha256": "b61b62a3ed83575dea6a6b3003e97b579f2095e3cc2f3b3a63ade2186c0772bf",
-   "size": 7749,
-   "mtime": 1796644329
+   "sha256": "dd53120d7fe1813649a3d292fcf984a956b4ec20b602a121a2ac4386f2cc5f1a",
+   "size": 11165,
+   "mtime": 1796650069
   },
   {
    "path": "rpa_replica/chatnav.py",
@@ -203,9 +203,9 @@
   },
   {
    "path": "rpa_replica/diagbtn.py",
-   "sha256": "ecb78bea3875a45f26084abd1486753cb1400fd547c7f7d2f365e4e2d9c7bdb4",
-   "size": 47387,
-   "mtime": 1796644336
+   "sha256": "ed582656440c576ec33188656fd90aa5b281a091ca0ac267ce309e1b02d6520a",
+   "size": 47929,
+   "mtime": 1796649868
   },
   {
    "path": "rpa_replica/docroot.py",
@@ -353,9 +353,9 @@
   },
   {
    "path": "rpa_replica/logship.py",
-   "sha256": "1563f8aed576f86c1e0f3535943897988ab90439079f72d8d9ea7429c55d45f7",
-   "size": 40796,
-   "mtime": 1796643991
+   "sha256": "6e12a0eead29f0a0ffd5f94cff4d9c47b65e6fa16e2c467cf0506df726bdc706",
+   "size": 40826,
+   "mtime": 1796649579
   },
   {
    "path": "rpa_replica/longrun.py",
@@ -815,9 +815,9 @@
   },
   {
    "path": "rpa_replica/updater.py",
-   "sha256": "63a4878607207f8947adcb3bdf2c7cab6a65d823d9fb12016c1b36439f2ad036",
-   "size": 76444,
-   "mtime": 1796479009
+   "sha256": "9b509d57856a34fe3b5e1dc9aa7f21ae34c76f96e471c6135678150af81703e3",
+   "size": 77306,
+   "mtime": 1796649837
   },
   {
    "path": "rpa_replica/verbadge.py",
@@ -1673,7 +1673,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612071955,
+ "min_build": 202612072145,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1681,11 +1681,11 @@
  ],
  "expires": "2027-03-07",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.17.exe.enc",
-  "sha256": "a5606b84afaed8467fd0a213ae1cf5898580c424e4b43340dfb2a77910587956",
-  "size": 55531815,
-  "version": "2.16.17",
-  "build": 202612071955
+  "path": "setup/BOSS-Setup-v2.16.18.exe.enc",
+  "sha256": "332bf32fc85f275b0acd91b71d7ee45fea8ad5d8dde0335c59a6185470d04d46",
+  "size": 55533328,
+  "version": "2.16.18",
+  "build": 202612072145
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1693,6 +1693,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "f9e4e25ee5a867e322edfe7e1395730e69acd47548cc629cc1b8cf3e8add4c628458eef27f4ed7eab2ee94c6416a72ed45ee9c5e336afd47fd0af2d381e25702",
- "sig": "971e18d92305417e13cca7300597401a7cc43134bd7c66f479f1d37bf0380e8c"
+ "sig_ed": "eae0ff2f80ff6d5c5af822a378e0e1ebc04f539d87670049de89c5fc19a7047de23d4501839add24128f4d355b5008f910592263eaab90589672a2c9267ac70c",
+ "sig": "72be44bdd832230869c54255b923034165aa58752453a8b67567bde9dd1e02a8"
 }

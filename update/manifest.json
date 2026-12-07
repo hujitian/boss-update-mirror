@@ -1,11 +1,11 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.18",
- "build": 202612072145,
- "patch_stamp": "6fd16d84",
- "patches": 121,
- "created_at": "2026-12-07 21:46:09",
+ "version": "2.16.19",
+ "build": 202612072242,
+ "patch_stamp": "a0fcef92",
+ "patches": 124,
+ "created_at": "2026-12-07 22:41:04",
  "host": "Win10-2026JPCXK",
  "notes": "",
  "files": [
@@ -46,10 +46,16 @@
    "mtime": 1796639142
   },
   {
+   "path": "rpa_replica/ageanchor.py",
+   "sha256": "b6da9f4a61960de635ca48974edb4f8b1be6ae23839d0d2d87d9b26a38347852",
+   "size": 4324,
+   "mtime": 1796653719
+  },
+  {
    "path": "rpa_replica/agedrift.py",
-   "sha256": "c6700a26997d1d0d1b1cb55b8a9b97d2ced6c0bc399d6fbf821d20cb5f7c3d8e",
-   "size": 49535,
-   "mtime": 1796573597
+   "sha256": "348450c0fc897d929eb15b4409b0a225dd0dc0a6327361e54a6d099f4200752a",
+   "size": 51144,
+   "mtime": 1796653609
   },
   {
    "path": "rpa_replica/ageinput.py",
@@ -95,9 +101,9 @@
   },
   {
    "path": "rpa_replica/bootstrap.py",
-   "sha256": "6822ca86723545141fe8e30ae7f4340cf62573da56126b87b2e023ef23c9554c",
-   "size": 136396,
-   "mtime": 1796641831
+   "sha256": "edd45b54f533a2b9e009150ffbad5379259f386bf09ec7093ed5c04eeef80fcd",
+   "size": 138528,
+   "mtime": 1796653917
   },
   {
    "path": "rpa_replica/brandicon.py",
@@ -281,9 +287,9 @@
   },
   {
    "path": "rpa_replica/geokeep.py",
-   "sha256": "64c26be8aa7b263a1f71fb6133f3ba505439207087e7e0292b2473cc6d9f3665",
-   "size": 17186,
-   "mtime": 1795979485
+   "sha256": "bf5861afecc8756de47c6cf500ca7b8f1cc4cb72bdee78216c3b6eb9efaf12f9",
+   "size": 17533,
+   "mtime": 1796653468
   },
   {
    "path": "rpa_replica/greetdiag.py",
@@ -371,9 +377,9 @@
   },
   {
    "path": "rpa_replica/majorcommit.py",
-   "sha256": "c09843337f79deeff6bea32fcbda01a74f372dd51bf0db5fb664ba85a3efce55",
-   "size": 41363,
-   "mtime": 1796589655
+   "sha256": "b08d770193f6056fb84c0529437e706fcb39b9a9e78ac6e4fe1e82ec77b5db92",
+   "size": 42330,
+   "mtime": 1796653708
   },
   {
    "path": "rpa_replica/monitorfix.py",
@@ -796,6 +802,18 @@
    "mtime": 1796556888
   },
   {
+   "path": "rpa_replica/uiaheal.py",
+   "sha256": "d5b094ea8cfa1665577edb1219844c35e3ac5210571a33529dd0c49a4ee769db",
+   "size": 14902,
+   "mtime": 1796653570
+  },
+  {
+   "path": "rpa_replica/uifast.py",
+   "sha256": "cf8e7362a0ee72696f2382832b3efc9fbb3487c663c7c69aaf1cad14fc201107",
+   "size": 5298,
+   "mtime": 1796653904
+  },
+  {
    "path": "rpa_replica/uikit.py",
    "sha256": "85059f8573d33124193cdbf6b0451e192324ef06c6b85bd579603b59f95e7026",
    "size": 100868,
@@ -857,9 +875,9 @@
   },
   {
    "path": "rpa_replica/winfix.py",
-   "sha256": "6315a7f25760582f3669a63c85c0bb5f73304752f20076d826a4f1312b71e42b",
-   "size": 44549,
-   "mtime": 1796622024
+   "sha256": "1e6714f58a548f337a6cfbf8e74d777ff2c24dccb01a0400d631473281b4418a",
+   "size": 46115,
+   "mtime": 1796653463
   },
   {
    "path": "rpa_replica/wingeom.py",
@@ -911,9 +929,9 @@
   },
   {
    "path": "ui_modern.py",
-   "sha256": "b2bff618c330c6b5b455b58dae65b0a23650f36ed8e8fbac9bfb0427a5884d32",
-   "size": 16266,
-   "mtime": 1795350560
+   "sha256": "11fa3e9565d9a6b0e08f91f7b4a9a7394438dd90066683619f6f1d0b4ffa23f6",
+   "size": 17298,
+   "mtime": 1796653890
   },
   {
    "path": "vtable.py",
@@ -1673,7 +1691,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612072145,
+ "min_build": 202612072242,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1681,11 +1699,11 @@
  ],
  "expires": "2027-03-07",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.18.exe.enc",
-  "sha256": "332bf32fc85f275b0acd91b71d7ee45fea8ad5d8dde0335c59a6185470d04d46",
-  "size": 55533328,
-  "version": "2.16.18",
-  "build": 202612072145
+  "path": "setup/BOSS-Setup-v2.16.19.exe.enc",
+  "sha256": "ebbd8aeb19ef86a19fa996b963c014ad6fe8e4331f44cb0d364947fae49fb795",
+  "size": 55547491,
+  "version": "2.16.19",
+  "build": 202612072242
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1693,6 +1711,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "eae0ff2f80ff6d5c5af822a378e0e1ebc04f539d87670049de89c5fc19a7047de23d4501839add24128f4d355b5008f910592263eaab90589672a2c9267ac70c",
- "sig": "72be44bdd832230869c54255b923034165aa58752453a8b67567bde9dd1e02a8"
+ "sig_ed": "6fa913fdd5fcd61183ea4791ce27fe995c03da28d7c688a5c48c5b827dfacb5b7d69daca69cc3658feb8bf402c935e243792928ac2ac0966d33eaac7e3df6a08",
+ "sig": "e4d8310d06cd196f5ff34975ddb85ef0ee3baded0218b3a200b01ad0c9ec0cc0"
 }

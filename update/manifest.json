@@ -1,11 +1,11 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.14",
- "build": 202612071939,
- "patch_stamp": "d83eed4e",
+ "version": "2.16.15",
+ "build": 202612071947,
+ "patch_stamp": "9b2adfc4",
  "patches": 121,
- "created_at": "2026-12-07 19:39:40",
+ "created_at": "2026-12-07 19:47:11",
  "host": "Win10-2026JPCXK",
  "notes": "",
  "files": [
@@ -353,9 +353,9 @@
   },
   {
    "path": "rpa_replica/logship.py",
-   "sha256": "cd5830d6639bc6963925ba86a7df65fb60cd30d7c6db23e64a8cda7427c0f249",
-   "size": 40157,
-   "mtime": 1796638078
+   "sha256": "1563f8aed576f86c1e0f3535943897988ab90439079f72d8d9ea7429c55d45f7",
+   "size": 40796,
+   "mtime": 1796643991
   },
   {
    "path": "rpa_replica/longrun.py",
@@ -749,9 +749,9 @@
   },
   {
    "path": "rpa_replica/teampush.py",
-   "sha256": "cc082efd69fb57e39a7b508f6a09cef3706594133b47b64101c523d690b70e3d",
-   "size": 11181,
-   "mtime": 1796641819
+   "sha256": "546d3413aaa2a6f3320b8ec2d26706f63bfc76a739d2737eab3d80ed944156d6",
+   "size": 11937,
+   "mtime": 1796643985
   },
   {
    "path": "rpa_replica/telemetry.py",
@@ -1673,7 +1673,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612071939,
+ "min_build": 202612071947,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1681,11 +1681,11 @@
  ],
  "expires": "2027-03-07",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.14.exe.enc",
-  "sha256": "a2b5141e36b95b837d517c725c809351926b2f4d312aa2c07dbf8b1128393882",
-  "size": 55531142,
-  "version": "2.16.14",
-  "build": 202612071939
+  "path": "setup/BOSS-Setup-v2.16.15.exe.enc",
+  "sha256": "22a9ca5cea5a9bcf4d2ca6cebab6163084edf0de9d6daef71dd815ff25ff515f",
+  "size": 55530755,
+  "version": "2.16.15",
+  "build": 202612071947
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1693,6 +1693,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "4968c003b05546c4fba44e9c520ee4947e95110851fc734d2b24b12220d8f82a49175cec68bf1a05ffc5aeb0899c181e81cd503296464e7aa61247d943126703",
- "sig": "a33b39a5cc5b797511cc8bc74cc4212aefedcbced059de38591938785894d7a7"
+ "sig_ed": "d901df697d7e0473f79c3a0a1983a1d24a7221c70185113a1d2071835cc7f43b917d749b0bcee3a701a2ecf2791da9597a51b57d238b0e7c1cf28fb1038d340a",
+ "sig": "b503193ed12c876823cb3a433c06aca69250647c6671c8d6349aa2ff601e8bff"
 }

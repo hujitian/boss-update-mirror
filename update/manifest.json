@@ -1,11 +1,11 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.15",
- "build": 202612071947,
- "patch_stamp": "9b2adfc4",
+ "version": "2.16.17",
+ "build": 202612071955,
+ "patch_stamp": "3f354cc9",
  "patches": 121,
- "created_at": "2026-12-07 19:47:11",
+ "created_at": "2026-12-07 19:56:06",
  "host": "Win10-2026JPCXK",
  "notes": "",
  "files": [
@@ -131,9 +131,9 @@
   },
   {
    "path": "rpa_replica/cfgsafe.py",
-   "sha256": "d6e125296018a832b13db4b169ac54d7bd7c021140f4baed7e23f033c00c64a9",
-   "size": 6945,
-   "mtime": 1796447641
+   "sha256": "b61b62a3ed83575dea6a6b3003e97b579f2095e3cc2f3b3a63ade2186c0772bf",
+   "size": 7749,
+   "mtime": 1796644329
   },
   {
    "path": "rpa_replica/chatnav.py",
@@ -203,9 +203,9 @@
   },
   {
    "path": "rpa_replica/diagbtn.py",
-   "sha256": "9ed70a37885586179c18c9ca82ca6f1cee3be85cfd2895577548f6bd5344bdad",
-   "size": 47203,
-   "mtime": 1796447660
+   "sha256": "ecb78bea3875a45f26084abd1486753cb1400fd547c7f7d2f365e4e2d9c7bdb4",
+   "size": 47387,
+   "mtime": 1796644336
   },
   {
    "path": "rpa_replica/docroot.py",
@@ -1673,7 +1673,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612071947,
+ "min_build": 202612071955,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1681,11 +1681,11 @@
  ],
  "expires": "2027-03-07",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.15.exe.enc",
-  "sha256": "22a9ca5cea5a9bcf4d2ca6cebab6163084edf0de9d6daef71dd815ff25ff515f",
-  "size": 55530755,
-  "version": "2.16.15",
-  "build": 202612071947
+  "path": "setup/BOSS-Setup-v2.16.17.exe.enc",
+  "sha256": "a5606b84afaed8467fd0a213ae1cf5898580c424e4b43340dfb2a77910587956",
+  "size": 55531815,
+  "version": "2.16.17",
+  "build": 202612071955
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1693,6 +1693,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "d901df697d7e0473f79c3a0a1983a1d24a7221c70185113a1d2071835cc7f43b917d749b0bcee3a701a2ecf2791da9597a51b57d238b0e7c1cf28fb1038d340a",
- "sig": "b503193ed12c876823cb3a433c06aca69250647c6671c8d6349aa2ff601e8bff"
+ "sig_ed": "f9e4e25ee5a867e322edfe7e1395730e69acd47548cc629cc1b8cf3e8add4c628458eef27f4ed7eab2ee94c6416a72ed45ee9c5e336afd47fd0af2d381e25702",
+ "sig": "971e18d92305417e13cca7300597401a7cc43134bd7c66f479f1d37bf0380e8c"
 }

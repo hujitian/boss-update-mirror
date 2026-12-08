@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.22",
- "build": 202612082005,
+ "version": "2.16.23",
+ "build": 202612082041,
  "patch_stamp": "ff85eb6a",
  "patches": 124,
- "created_at": "2026-12-08 20:06:26",
+ "created_at": "2026-12-08 20:42:06",
  "host": "Win10-2026JPCXK",
- "notes": "2.16.22: 换装不再被占用卡死——安装器自己的CWD在安装目录时先挪走；目录改名失败先问系统谁占着、结束非系统进程再试；仍不行自动改走原地逐文件替换(跳过config/日志/简历库等用户数据，失败整体还原，runtime能换就换)；其余同2.16.21。",
+ "notes": "2.16.23: 一键更新不再无脑下53MB安装包——文件已最新或增量远小于安装包时直接走增量；安装包下载改流式+断点续传(断了接着下，不再从头来)；装完清掉桌面/开始菜单里指向已删程序的旧快捷方式；其余同2.16.22(换装占用自动清理+原地替换兜底)。",
  "files": [
   {
    "path": "boot.pyw",
@@ -833,9 +833,9 @@
   },
   {
    "path": "rpa_replica/updater.py",
-   "sha256": "9b509d57856a34fe3b5e1dc9aa7f21ae34c76f96e471c6135678150af81703e3",
-   "size": 77306,
-   "mtime": 1796649837
+   "sha256": "2a39a5f1f878543954ecdf34f014c1d5c29257188fcd112955a5a59f5dabacb6",
+   "size": 80387,
+   "mtime": 1796733474
   },
   {
    "path": "rpa_replica/verbadge.py",
@@ -1463,9 +1463,9 @@
   },
   {
    "path": "检查更新.pyw",
-   "sha256": "d4c2c33b9cb1ada444c3398173be161838d2a0e7bc5061a4fd3ee197776f3008",
-   "size": 15095,
-   "mtime": 1796377719
+   "sha256": "173e17d9be8c18dbb8e1ff8af60952bb483431e38fed524fd6352fcac6a6556c",
+   "size": 16037,
+   "mtime": 1796733498
   },
   {
    "path": "看健康账.cmd",
@@ -1691,17 +1691,17 @@
   }
  ],
  "delete": [],
- "min_build": 202612082005,
+ "min_build": 202612082041,
  "revoked": [],
  "rollout": 100,
  "mirrors": [],
  "expires": "2027-03-08",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.22.exe.enc",
-  "sha256": "f228bb3b62a65bb2beed1cbfe5b51cdce3a25e008d0a5a2817ff7c23d4e0bb84",
-  "size": 55567726,
-  "version": "2.16.22",
-  "build": 202612082005
+  "path": "setup/BOSS-Setup-v2.16.23.exe.enc",
+  "sha256": "2dbca7a058cd023a8272971d48296d242266af58008eb7b2674cac2ceb15d4c4",
+  "size": 55568619,
+  "version": "2.16.23",
+  "build": 202612082041
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1709,6 +1709,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "8f31e732ce08ebfb4798a629399ecc84c3a8649b315a69220d2a53e8d13d2cf91f53336ff336094d349c638ff6ac36fa3765cda81cb2a1d8b8427dd2587bfa0b",
- "sig": "529e9d6730fa1f93064e6803bd89d9b9f44f3f0b09532529e4a031846aeaab95"
+ "sig_ed": "fae2757cf924ba1aeb0918f70115193a19b7a50f8a7c1267c3819a54bb19b3d86143037bafba0bf6defb160ed08fdc134914f38b45584aec000626d761be8006",
+ "sig": "2952eec9cb69a7d30a1d0ab11f90d2fb6ac658649acd58baa83f431543899548"
 }

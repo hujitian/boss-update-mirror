@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.23",
- "build": 202612082041,
+ "version": "2.16.24",
+ "build": 202612082115,
  "patch_stamp": "ff85eb6a",
  "patches": 124,
- "created_at": "2026-12-08 20:42:06",
+ "created_at": "2026-12-08 21:10:32",
  "host": "Win10-2026JPCXK",
- "notes": "2.16.23: 一键更新不再无脑下53MB安装包——文件已最新或增量远小于安装包时直接走增量；安装包下载改流式+断点续传(断了接着下，不再从头来)；装完清掉桌面/开始菜单里指向已删程序的旧快捷方式；其余同2.16.22(换装占用自动清理+原地替换兜底)。",
+ "notes": "",
  "files": [
   {
    "path": "boot.pyw",
@@ -1691,17 +1691,19 @@
   }
  ],
  "delete": [],
- "min_build": 202612082041,
+ "min_build": 202612082115,
  "revoked": [],
  "rollout": 100,
- "mirrors": [],
+ "mirrors": [
+  "https://raw.githubusercontent.com/hujitian/boss-update-mirror/main/update"
+ ],
  "expires": "2027-03-08",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.23.exe.enc",
-  "sha256": "2dbca7a058cd023a8272971d48296d242266af58008eb7b2674cac2ceb15d4c4",
-  "size": 55568619,
-  "version": "2.16.23",
-  "build": 202612082041
+  "path": "setup/BOSS-Setup-v2.16.24.exe.enc",
+  "sha256": "8174e25a291551e05f3fdbdc3c2c22b25007282bf24b4e1ff07f7062a42f9747",
+  "size": 55570537,
+  "version": "2.16.24",
+  "build": 202612082115
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1709,6 +1711,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "fae2757cf924ba1aeb0918f70115193a19b7a50f8a7c1267c3819a54bb19b3d86143037bafba0bf6defb160ed08fdc134914f38b45584aec000626d761be8006",
- "sig": "2952eec9cb69a7d30a1d0ab11f90d2fb6ac658649acd58baa83f431543899548"
+ "sig_ed": "b1742e39f2624b69a84e0830e02a019487ff691979b98d4567ecf4f8231ce320f9c21d5e2e0621ef2157be72b0c11a38274523d58bf255897c4e63f0aa4c810c",
+ "sig": "93511dcfec54fc096345fe1ff84e1990637ff16be225538ad919c3125510ddb3"
 }

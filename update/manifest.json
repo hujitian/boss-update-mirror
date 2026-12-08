@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.21",
- "build": 202612081954,
+ "version": "2.16.22",
+ "build": 202612082005,
  "patch_stamp": "ff85eb6a",
  "patches": 124,
- "created_at": "2026-12-08 19:54:28",
+ "created_at": "2026-12-08 20:06:26",
  "host": "Win10-2026JPCXK",
- "notes": "2.16.21: 修复覆盖安装时 app 目录被占用只报 WinError 5 的问题——改名失败会先问系统谁占着、结束非系统进程再重试，仍失败则点名占用者并给出四步处理；其余同 2.16.20（筛选停批/卡死探测跟日志/多开按主进程/专业选择器/年龄标定/覆盖时装以新包对齐更新源）。",
+ "notes": "2.16.22: 换装不再被占用卡死——安装器自己的CWD在安装目录时先挪走；目录改名失败先问系统谁占着、结束非系统进程再试；仍不行自动改走原地逐文件替换(跳过config/日志/简历库等用户数据，失败整体还原，runtime能换就换)；其余同2.16.21。",
  "files": [
   {
    "path": "boot.pyw",
@@ -1691,17 +1691,17 @@
   }
  ],
  "delete": [],
- "min_build": 202612081954,
+ "min_build": 202612082005,
  "revoked": [],
  "rollout": 100,
  "mirrors": [],
  "expires": "2027-03-08",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.21.exe.enc",
-  "sha256": "055f355e4e4e6466a38004e1d2ad36c0495e4477407634f0754a731f718ce24c",
-  "size": 55562792,
-  "version": "2.16.21",
-  "build": 202612081954
+  "path": "setup/BOSS-Setup-v2.16.22.exe.enc",
+  "sha256": "f228bb3b62a65bb2beed1cbfe5b51cdce3a25e008d0a5a2817ff7c23d4e0bb84",
+  "size": 55567726,
+  "version": "2.16.22",
+  "build": 202612082005
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1709,6 +1709,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "986a3cac79135ac4816f03b2c05d56e078e33c1020d0315ce4bab471b4b3bf3e337e995f2dcefc3290b7e97149db92a3456d32e58137afacdef5cd51f2ea9607",
- "sig": "b4044514ad8ed142246e2d25cb00374b9f3c829390871ff0c24274e2f9f398e3"
+ "sig_ed": "8f31e732ce08ebfb4798a629399ecc84c3a8649b315a69220d2a53e8d13d2cf91f53336ff336094d349c638ff6ac36fa3765cda81cb2a1d8b8427dd2587bfa0b",
+ "sig": "529e9d6730fa1f93064e6803bd89d9b9f44f3f0b09532529e4a031846aeaab95"
 }

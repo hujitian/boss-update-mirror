@@ -2,12 +2,12 @@
  "schema": 1,
  "channel": "stable",
  "version": "2.16.20",
- "build": 202612081826,
+ "build": 202612081834,
  "patch_stamp": "ff85eb6a",
  "patches": 124,
- "created_at": "2026-12-08 18:27:26",
+ "created_at": "2026-12-08 18:34:07",
  "host": "Win10-2026JPCXK",
- "notes": "2.16.20: 筛选设不上即停批并写明原因(不再弹框空转)；卡死探测跟随当前日志(修误报)；多开判据只按主进程；专业选择器修门类滚动残留(工学/医学可整类读取)；年龄滑杆几何标定兜底；更新源/回传地址改为本机实际地址(去掉失效主机名与旧IP)。",
+ "notes": "2.16.20: 筛选设不上即停批并写明原因(不再弹框空转)；卡死探测跟随当前日志(修误报)；多开判据只按主进程；专业选择器修门类滚动残留(工学/医学可整类读取)；年龄滑杆几何标定兜底；覆盖安装时更新源/回传地址以新包为准(旧config里的失效地址不再残留)。",
  "files": [
   {
    "path": "boot.pyw",
@@ -1691,17 +1691,17 @@
   }
  ],
  "delete": [],
- "min_build": 202612081826,
+ "min_build": 202612081834,
  "revoked": [],
  "rollout": 100,
  "mirrors": [],
  "expires": "2027-03-08",
  "installer": {
   "path": "setup/BOSS-Setup-v2.16.20.exe.enc",
-  "sha256": "8cb06882f24feb7f4a8e34dabd1610fc30e2545890f6e1c0f812197c8ff0258b",
-  "size": 55562466,
+  "sha256": "597375a3cbb14c11f7f1536d6a6e1f672643f567a59eb2b97ba55df6575418ca",
+  "size": 55562635,
   "version": "2.16.20",
-  "build": 202612081826
+  "build": 202612081834
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1709,6 +1709,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "516364fdd0cbe5573f0a135480b0820091f4b32a31fa7238953df47dc8393e8daa6547e2b83bec9f3c8e153b889d72fd5ed61173955a1044a2f7720e45d13f00",
- "sig": "5b65cd622ccdd1bf28a77b0160c7460d4749817c1ee4a0d63d86a9be2b065b39"
+ "sig_ed": "f868a64aa75f157cb147aab38089056b269a9dd6bf69aeea3f1720343af159288b60291aa6f58e4b4188d8addba32bb30f7705348c0624bf71cb2203296fdc0b",
+ "sig": "c489a63b42a8fb9aa61c57756593e76bb30ffbf6ac27773ca9a4a181d88fdfab"
 }

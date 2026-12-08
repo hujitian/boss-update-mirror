@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.19",
- "build": 202612072242,
- "patch_stamp": "a0fcef92",
+ "version": "2.16.20",
+ "build": 202612081826,
+ "patch_stamp": "ff85eb6a",
  "patches": 124,
- "created_at": "2026-12-07 22:41:04",
+ "created_at": "2026-12-08 18:27:26",
  "host": "Win10-2026JPCXK",
- "notes": "",
+ "notes": "2.16.20: 筛选设不上即停批并写明原因(不再弹框空转)；卡死探测跟随当前日志(修误报)；多开判据只按主进程；专业选择器修门类滚动残留(工学/医学可整类读取)；年龄滑杆几何标定兜底；更新源/回传地址改为本机实际地址(去掉失效主机名与旧IP)。",
  "files": [
   {
    "path": "boot.pyw",
@@ -53,9 +53,9 @@
   },
   {
    "path": "rpa_replica/agedrift.py",
-   "sha256": "348450c0fc897d929eb15b4409b0a225dd0dc0a6327361e54a6d099f4200752a",
-   "size": 51144,
-   "mtime": 1796653609
+   "sha256": "8bdb66a9fabb5164275b156e63c4804801b851ae0da937a27c5230ef98e08a34",
+   "size": 86391,
+   "mtime": 1796715218
   },
   {
    "path": "rpa_replica/ageinput.py",
@@ -257,9 +257,9 @@
   },
   {
    "path": "rpa_replica/filterguard.py",
-   "sha256": "e645dd920c7eaa88e90ac79008af1de1345b299bed97d62e4286ac0c6f33c786",
-   "size": 8439,
-   "mtime": 1796095876
+   "sha256": "dc57b25b4357c650b04ec842738aa8e34185aa7a8d58a6c564370faa330064ed",
+   "size": 10494,
+   "mtime": 1796722740
   },
   {
    "path": "rpa_replica/filterpos.py",
@@ -377,9 +377,9 @@
   },
   {
    "path": "rpa_replica/majorcommit.py",
-   "sha256": "b08d770193f6056fb84c0529437e706fcb39b9a9e78ac6e4fe1e82ec77b5db92",
-   "size": 42330,
-   "mtime": 1796653708
+   "sha256": "5a5160e134c6a8e4559f2987d7fd248d66332a1586f7525a59645de074dd9729",
+   "size": 42856,
+   "mtime": 1796716930
   },
   {
    "path": "rpa_replica/monitorfix.py",
@@ -557,9 +557,9 @@
   },
   {
    "path": "rpa_replica/preflight.py",
-   "sha256": "f57bfc819a46f257f8e2527d33b35034a79e3b11b08d117f0afb26539ab28d83",
-   "size": 34343,
-   "mtime": 1796622031
+   "sha256": "48b6e8fb0ec3b7e28731390bbd6f7481d7c543d92d0b9335c029dffcc742359f",
+   "size": 35017,
+   "mtime": 1796722826
   },
   {
    "path": "rpa_replica/preflightwin.py",
@@ -569,9 +569,9 @@
   },
   {
    "path": "rpa_replica/profpick.py",
-   "sha256": "2b73949d7d4a734eb1288c4fefeb1588256a7d407848d96061f6d0335d034857",
-   "size": 62943,
-   "mtime": 1796590739
+   "sha256": "cbba00cf59c6e173fa2b44c560a4da06fd72d3f10f35b0488310a72a743d51d6",
+   "size": 65449,
+   "mtime": 1796720038
   },
   {
    "path": "rpa_replica/quiet.py",
@@ -731,9 +731,9 @@
   },
   {
    "path": "rpa_replica/stallwatch.py",
-   "sha256": "a5abbb4a72f3fc0227c583b9b899ddeb7c3269eff87920aa8fc12e2fe90147af",
-   "size": 19435,
-   "mtime": 1796039125
+   "sha256": "f3004e7053f084dee66e8a85da46d05c24059b8d35a4a249d3d973ecd276deab",
+   "size": 20551,
+   "mtime": 1796722752
   },
   {
    "path": "rpa_replica/startfb.py",
@@ -857,9 +857,9 @@
   },
   {
    "path": "rpa_replica/whoami.py",
-   "sha256": "81897e3ff498c91e8f1f748ae986256a2bdf19d2bddd054a84d163bb1d04fccb",
-   "size": 59385,
-   "mtime": 1796639203
+   "sha256": "988e454cfed56a658436b68b1e55861b631a756d261fae3138e8372860996615",
+   "size": 60943,
+   "mtime": 1796722830
   },
   {
    "path": "rpa_replica/winbig.py",
@@ -1691,19 +1691,17 @@
   }
  ],
  "delete": [],
- "min_build": 202612072242,
+ "min_build": 202612081826,
  "revoked": [],
  "rollout": 100,
- "mirrors": [
-  "https://raw.githubusercontent.com/hujitian/boss-update-mirror/main/update"
- ],
- "expires": "2027-03-07",
+ "mirrors": [],
+ "expires": "2027-03-08",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.19.exe.enc",
-  "sha256": "ebbd8aeb19ef86a19fa996b963c014ad6fe8e4331f44cb0d364947fae49fb795",
-  "size": 55547491,
-  "version": "2.16.19",
-  "build": 202612072242
+  "path": "setup/BOSS-Setup-v2.16.20.exe.enc",
+  "sha256": "8cb06882f24feb7f4a8e34dabd1610fc30e2545890f6e1c0f812197c8ff0258b",
+  "size": 55562466,
+  "version": "2.16.20",
+  "build": 202612081826
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1711,6 +1709,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "6fa913fdd5fcd61183ea4791ce27fe995c03da28d7c688a5c48c5b827dfacb5b7d69daca69cc3658feb8bf402c935e243792928ac2ac0966d33eaac7e3df6a08",
- "sig": "e4d8310d06cd196f5ff34975ddb85ef0ee3baded0218b3a200b01ad0c9ec0cc0"
+ "sig_ed": "516364fdd0cbe5573f0a135480b0820091f4b32a31fa7238953df47dc8393e8daa6547e2b83bec9f3c8e153b889d72fd5ed61173955a1044a2f7720e45d13f00",
+ "sig": "5b65cd622ccdd1bf28a77b0160c7460d4749817c1ee4a0d63d86a9be2b065b39"
 }

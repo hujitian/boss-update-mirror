@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.20",
- "build": 202612081834,
+ "version": "2.16.21",
+ "build": 202612081954,
  "patch_stamp": "ff85eb6a",
  "patches": 124,
- "created_at": "2026-12-08 18:34:07",
+ "created_at": "2026-12-08 19:54:28",
  "host": "Win10-2026JPCXK",
- "notes": "2.16.20: 筛选设不上即停批并写明原因(不再弹框空转)；卡死探测跟随当前日志(修误报)；多开判据只按主进程；专业选择器修门类滚动残留(工学/医学可整类读取)；年龄滑杆几何标定兜底；覆盖安装时更新源/回传地址以新包为准(旧config里的失效地址不再残留)。",
+ "notes": "2.16.21: 修复覆盖安装时 app 目录被占用只报 WinError 5 的问题——改名失败会先问系统谁占着、结束非系统进程再重试，仍失败则点名占用者并给出四步处理；其余同 2.16.20（筛选停批/卡死探测跟日志/多开按主进程/专业选择器/年龄标定/覆盖时装以新包对齐更新源）。",
  "files": [
   {
    "path": "boot.pyw",
@@ -1691,17 +1691,17 @@
   }
  ],
  "delete": [],
- "min_build": 202612081834,
+ "min_build": 202612081954,
  "revoked": [],
  "rollout": 100,
  "mirrors": [],
  "expires": "2027-03-08",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.20.exe.enc",
-  "sha256": "597375a3cbb14c11f7f1536d6a6e1f672643f567a59eb2b97ba55df6575418ca",
-  "size": 55562635,
-  "version": "2.16.20",
-  "build": 202612081834
+  "path": "setup/BOSS-Setup-v2.16.21.exe.enc",
+  "sha256": "055f355e4e4e6466a38004e1d2ad36c0495e4477407634f0754a731f718ce24c",
+  "size": 55562792,
+  "version": "2.16.21",
+  "build": 202612081954
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1709,6 +1709,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "f868a64aa75f157cb147aab38089056b269a9dd6bf69aeea3f1720343af159288b60291aa6f58e4b4188d8addba32bb30f7705348c0624bf71cb2203296fdc0b",
- "sig": "c489a63b42a8fb9aa61c57756593e76bb30ffbf6ac27773ca9a4a181d88fdfab"
+ "sig_ed": "986a3cac79135ac4816f03b2c05d56e078e33c1020d0315ce4bab471b4b3bf3e337e995f2dcefc3290b7e97149db92a3456d32e58137afacdef5cd51f2ea9607",
+ "sig": "b4044514ad8ed142246e2d25cb00374b9f3c829390871ff0c24274e2f9f398e3"
 }

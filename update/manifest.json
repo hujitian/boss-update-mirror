@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.24",
- "build": 202612082115,
- "patch_stamp": "ff85eb6a",
- "patches": 124,
- "created_at": "2026-12-08 21:10:32",
+ "version": "2.16.25",
+ "build": 202612090948,
+ "patch_stamp": "7ea6a09e",
+ "patches": 126,
+ "created_at": "2026-12-09 09:49:26",
  "host": "Win10-2026JPCXK",
- "notes": "",
+ "notes": "架构提速与稳定性：HUD 常驻同一几何不闪跳；UIA 树快照复用；补丁自检落盘；筛选用时 -51%、确定 -84%；专业弹层一致时跳过重设、先删后加；年龄 OCR 提前退出 58s→约25s；误点进其它页/简历浮层自动回列表；启动装配 6.5s→0.3s。",
  "files": [
   {
    "path": "boot.pyw",
@@ -53,9 +53,9 @@
   },
   {
    "path": "rpa_replica/agedrift.py",
-   "sha256": "8bdb66a9fabb5164275b156e63c4804801b851ae0da937a27c5230ef98e08a34",
-   "size": 86391,
-   "mtime": 1796715218
+   "sha256": "a06f3e3df581f94ab9ad01d2e9f139bf0ec996c507996b18d43bf50a4ef0d05d",
+   "size": 87761,
+   "mtime": 1796775680
   },
   {
    "path": "rpa_replica/ageinput.py",
@@ -101,9 +101,9 @@
   },
   {
    "path": "rpa_replica/bootstrap.py",
-   "sha256": "edd45b54f533a2b9e009150ffbad5379259f386bf09ec7093ed5c04eeef80fcd",
-   "size": 138528,
-   "mtime": 1796653917
+   "sha256": "e48fab9593bb2fe3d783c423a2dc3375ffb0952b7370d075e54a5017b91a213c",
+   "size": 140043,
+   "mtime": 1796751847
   },
   {
    "path": "rpa_replica/brandicon.py",
@@ -298,6 +298,12 @@
    "mtime": 1795579976
   },
   {
+   "path": "rpa_replica/hudcalm.py",
+   "sha256": "b930b494e2f19f954828935b24f7a3edd414ff5f6d63be63857e3eec2d9a0467",
+   "size": 12178,
+   "mtime": 1796757462
+  },
+  {
    "path": "rpa_replica/hudstage.py",
    "sha256": "8e36c5ecebdf7c83e90f5ca3d4287da3f8f5ed641fd05714d8698e2961251614",
    "size": 19677,
@@ -377,9 +383,9 @@
   },
   {
    "path": "rpa_replica/majorcommit.py",
-   "sha256": "5a5160e134c6a8e4559f2987d7fd248d66332a1586f7525a59645de074dd9729",
-   "size": 42856,
-   "mtime": 1796716930
+   "sha256": "592a1298d2a46c1c6f6aa2eed28d9fe0c7ef24590c0ecf2a1c8c83a56e0ffd20",
+   "size": 46205,
+   "mtime": 1796757877
   },
   {
    "path": "rpa_replica/monitorfix.py",
@@ -419,9 +425,9 @@
   },
   {
    "path": "rpa_replica/navscan.py",
-   "sha256": "26bcaebd50d2856ab2d91bc96d37e3678181f82532210793bab1a40d0c5c9269",
-   "size": 8999,
-   "mtime": 1796357241
+   "sha256": "c841ddede859abe63ec1e96f570b3e4636a9af12deeedb3b030076767e978774",
+   "size": 13168,
+   "mtime": 1796759754
   },
   {
    "path": "rpa_replica/navslot.py",
@@ -488,6 +494,12 @@
    "sha256": "b3f2d96e66186c8d0547aef1a946362928857330b231933ceb299d9a1eade5b8",
    "size": 8223,
    "mtime": 1796615277
+  },
+  {
+   "path": "rpa_replica/patchaudit.py",
+   "sha256": "1ff0ff8adb70ff3311f4f902f21d45cea2d913d7d1102ac685d99c454f69118f",
+   "size": 6856,
+   "mtime": 1796755125
   },
   {
    "path": "rpa_replica/patchutil.py",
@@ -743,9 +755,9 @@
   },
   {
    "path": "rpa_replica/statreport.py",
-   "sha256": "ed606183c5000e6c4080c0da853e6e79da81e17d412de7127a9acd959f8ea978",
-   "size": 28251,
-   "mtime": 1795959927
+   "sha256": "cd95b3662bf11c7d3425e240fd16c5d28796e1aa18e5435ee6516079b796c8bc",
+   "size": 29065,
+   "mtime": 1796751912
   },
   {
    "path": "rpa_replica/step19back.py",
@@ -782,6 +794,12 @@
    "sha256": "c9b3c9c1ead257ae8ecea65f4128cb7eb7c943b885d52c0693c8da85bbfe9dd0",
    "size": 64179,
    "mtime": 1796528969
+  },
+  {
+   "path": "rpa_replica/treesnap.py",
+   "sha256": "29966a111237728af7ebc0c4468567b0d6a87456e51a23660f136093c799d3c6",
+   "size": 10243,
+   "mtime": 1796757778
   },
   {
    "path": "rpa_replica/tuning.py",
@@ -857,9 +875,9 @@
   },
   {
    "path": "rpa_replica/whoami.py",
-   "sha256": "988e454cfed56a658436b68b1e55861b631a756d261fae3138e8372860996615",
-   "size": 60943,
-   "mtime": 1796722830
+   "sha256": "489d06af760366baec6f667eec85ffd09ca077b700506b0dc4328d1a7689d6d4",
+   "size": 61800,
+   "mtime": 1796751989
   },
   {
    "path": "rpa_replica/winbig.py",
@@ -1691,19 +1709,22 @@
   }
  ],
  "delete": [],
- "min_build": 202612082115,
+ "min_build": 202612090948,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
-  "https://raw.githubusercontent.com/hujitian/boss-update-mirror/main/update"
+  "https://raw.githubusercontent.com/hujitian/boss-update-mirror/main/update",
+  "https://gh-proxy.com/https://raw.githubusercontent.com/hujitian/boss-update-mirror/main/update",
+  "https://ghproxy.net/https://raw.githubusercontent.com/hujitian/boss-update-mirror/main/update",
+  "https://cdn.jsdelivr.net/gh/hujitian/boss-update-mirror@main/update"
  ],
- "expires": "2027-03-08",
+ "expires": "2027-03-09",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.24.exe.enc",
-  "sha256": "8174e25a291551e05f3fdbdc3c2c22b25007282bf24b4e1ff07f7062a42f9747",
-  "size": 55570537,
-  "version": "2.16.24",
-  "build": 202612082115
+  "path": "setup/BOSS-Setup-v2.16.25.exe.enc",
+  "sha256": "d8940445df7193aa284dc72f5533b1cddc70d6257f08df61d28c3485c16f0ad4",
+  "size": 55585695,
+  "version": "2.16.25",
+  "build": 202612090948
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1711,6 +1732,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "b1742e39f2624b69a84e0830e02a019487ff691979b98d4567ecf4f8231ce320f9c21d5e2e0621ef2157be72b0c11a38274523d58bf255897c4e63f0aa4c810c",
- "sig": "93511dcfec54fc096345fe1ff84e1990637ff16be225538ad919c3125510ddb3"
+ "sig_ed": "16d0ba93a17d06ef12ef145606d721f504d6d33975ca59ab85bce0fddbd0c3a2bb88c6b20d80ab45bb05d72c71ae3c37b1e8160f90248957ac4bebdefcb05b00",
+ "sig": "9c32f4ffb39858f4a6c67cb74e6598849dbae1847eeb71a82ee8ec7ca35f5839"
 }

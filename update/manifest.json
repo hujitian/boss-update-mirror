@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.31",
- "build": 202612091555,
- "patch_stamp": "5b8afc25",
- "patches": 127,
- "created_at": "2026-12-09 15:56:02",
+ "version": "2.16.32",
+ "build": 202612091613,
+ "patch_stamp": "2ba2f2aa",
+ "patches": 128,
+ "created_at": "2026-12-09 16:14:14",
  "host": "Win10-2026JPCXK",
- "notes": "HUD 让位：你在本程序里填岗位信息/选专业、或筛选抽屉开着时，右下角小窗自动 withdraw 躲开（原来它 topmost 正好压住岗位方案字段和抽屉页脚的确定），切回 BOSS 或开跑自动回原位；跑批中不全躲。BOSS_HUD_YIELD=0 可关。不改判定/词表/阈值。",
+ "notes": "winclamp：主窗口启动后若有一部分在工作区外（诊断包现场 1536x999 @234,234、屏幕 1920x1080、任务栏 48 → 底边 1233），自动挪/缩回工作区，岗位方案页的关键词/加分项/专业不再被截在屏幕外；每进程只较一次。HUD 让位（2.16.31）保留：你在本程序里操作/抽屉开着时小窗躲开。不改判定/词表/阈值。",
  "files": [
   {
    "path": "boot.pyw",
@@ -101,9 +101,9 @@
   },
   {
    "path": "rpa_replica/bootstrap.py",
-   "sha256": "78bd7005e92a006b8a8801a7975e705f47d5a43abea717ffe51c52167da30955",
-   "size": 140700,
-   "mtime": 1796794730
+   "sha256": "d294feecc8fe479ec33782ec6cea69b779c04646e1b55ccd4ea2a8967332007c",
+   "size": 141436,
+   "mtime": 1796803996
   },
   {
    "path": "rpa_replica/brandicon.py",
@@ -896,6 +896,12 @@
    "sha256": "75fbc2c728964d54ea58fabb9c9b5c8c0a71b0e9ac3b3862d490f5ef532c50d1",
    "size": 5411,
    "mtime": 1795799456
+  },
+  {
+   "path": "rpa_replica/winclamp.py",
+   "sha256": "7834849284090f672230402be244790457fc5dea5ff8cf23d3e7b43b7c78f8f2",
+   "size": 4961,
+   "mtime": 1796803829
   },
   {
    "path": "rpa_replica/winfix.py",
@@ -1715,7 +1721,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612091555,
+ "min_build": 202612091613,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1726,11 +1732,11 @@
  ],
  "expires": "2027-03-09",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.31.exe.enc",
-  "sha256": "9e8e32ad45aa2ca0df8d52c26e262c8688a7cc99716bc241e927fac889a08597",
-  "size": 55594215,
-  "version": "2.16.31",
-  "build": 202612091555
+  "path": "setup/BOSS-Setup-v2.16.32.exe.enc",
+  "sha256": "c35417f2336d520a36eb7a037c853250dfe2f1b6a79308c54c4dc43d67ed7c0d",
+  "size": 55597368,
+  "version": "2.16.32",
+  "build": 202612091613
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1738,6 +1744,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "534b54ccc160b554171ac366e5d60d8a58a7332c5596e3498b1ce2dd8da30cca06fac46768d00b22d1ea6038f803b71c3738ecdb0a5447c3ef1b34bb2e64c20c",
- "sig": "68382f10c732e950f276f5752369df715d8cf8c89ead47fb6eab0b332d6c05cf"
+ "sig_ed": "52f7c931b648b8727c283a5c9d7e2165608fe2565fc0509a494196db5718e37f011f3799067fb9479ff77b295b6752e5bcfe3e7d03fc5288e2e7355293a81b00",
+ "sig": "f38f3ef998bd33d53e0849da0e5c02d8b1f49ea88459beaa9b361f7c2efac02b"
 }

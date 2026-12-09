@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.27",
- "build": 202612091325,
- "patch_stamp": "7f18683e",
- "patches": 126,
- "created_at": "2026-12-09 13:26:25",
+ "version": "2.16.28",
+ "build": 202612091352,
+ "patch_stamp": "4d5fad5c",
+ "patches": 127,
+ "created_at": "2026-12-09 13:53:29",
  "host": "Win10-2026JPCXK",
- "notes": "HUD 置顶修复：小窗改为 1.2 秒一次的 SetWindowPos(HWND_TOPMOST) keeper，并在每次重建时清掉旧 _hud_hwnd（冻结版缓存不清导致一直往死句柄上打置顶，BOSS 一抢前台小窗就被盖住）。只动 Z 序，不抢焦点、不改判定/词表/阈值。",
+ "notes": "OCR 池：年龄读数改成常驻 PowerShell OCR 进程（引擎一次加载，结果文本与原 ps1 同源），失败/超时自动回落原 ocr_dir；离线同图对比 0.40s/次 → 0.03s/次。另有 HUD 置顶 keeper（1.2s SetWindowPos + 重建清旧句柄）。不改判定/词表/阈值。",
  "files": [
   {
    "path": "boot.pyw",
@@ -101,9 +101,9 @@
   },
   {
    "path": "rpa_replica/bootstrap.py",
-   "sha256": "e48fab9593bb2fe3d783c423a2dc3375ffb0952b7370d075e54a5017b91a213c",
-   "size": 140043,
-   "mtime": 1796751847
+   "sha256": "78bd7005e92a006b8a8801a7975e705f47d5a43abea717ffe51c52167da30955",
+   "size": 140700,
+   "mtime": 1796794730
   },
   {
    "path": "rpa_replica/brandicon.py",
@@ -464,6 +464,12 @@
    "sha256": "73b58341026b23b50382205f8cf5f0b199b2205704e1000cf3f47863a1d202d2",
    "size": 11481,
    "mtime": 1796539840
+  },
+  {
+   "path": "rpa_replica/ocrpool.py",
+   "sha256": "3ecbf7697a045283e0f5acb413507a561cfe0b0360713d4f4408bf59afb9851f",
+   "size": 13562,
+   "mtime": 1796794661
   },
   {
    "path": "rpa_replica/onlinecal.py",
@@ -1709,7 +1715,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612091325,
+ "min_build": 202612091352,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1720,11 +1726,11 @@
  ],
  "expires": "2027-03-09",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.27.exe.enc",
-  "sha256": "537fda93d0a589c145fb8733ba5d1544f7129611a90827c0721840f56fd4e321",
-  "size": 55587516,
-  "version": "2.16.27",
-  "build": 202612091325
+  "path": "setup/BOSS-Setup-v2.16.28.exe.enc",
+  "sha256": "44205ca5b8ac1a74fb1f15e0ab6d7182b0b62e159e130b63865a567296343de4",
+  "size": 55591538,
+  "version": "2.16.28",
+  "build": 202612091352
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1732,6 +1738,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "d309126d4b524f9137c8d0d6cec7e00cce027d9ba3ffdea9df29e48487c12bf42f58ff9537bae2d57f430d51e32685168db454b6b5969aeaa60687bc14aaf509",
- "sig": "cb0c825a2625c6160b7b58f576915196dd418a295a3a9fdadee38036272d520d"
+ "sig_ed": "1378a555a11c22636d2c7cfe6f22797b98730a51524b8dbc6e74466607fde55e65d72cf4d6ff882d251ca31f00f947e820cb4b276abde3990c7aaeefd8065c0c",
+ "sig": "c8103c74aec9267a1003293a9115ab8920fcb650e0f6828826bc05302488a051"
 }

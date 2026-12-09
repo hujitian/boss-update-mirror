@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.28",
- "build": 202612091352,
+ "version": "2.16.29",
+ "build": 202612091416,
  "patch_stamp": "4d5fad5c",
  "patches": 127,
- "created_at": "2026-12-09 13:53:29",
+ "created_at": "2026-12-09 14:16:43",
  "host": "Win10-2026JPCXK",
- "notes": "OCR 池：年龄读数改成常驻 PowerShell OCR 进程（引擎一次加载，结果文本与原 ps1 同源），失败/超时自动回落原 ocr_dir；离线同图对比 0.40s/次 → 0.03s/次。另有 HUD 置顶 keeper（1.2s SetWindowPos + 重建清旧句柄）。不改判定/词表/阈值。",
+ "notes": "日志回传修复：config 里留着换网段前的老 logs.ship.url 时，以前只打老地址 → 502 就结束；现在主地址失败会继续试从 update.sources 推导的 /ship 兜底（本机/LAN 中转端）。实测本机 PUT 201。不改口令、不改自动上传默认值。",
  "files": [
   {
    "path": "boot.pyw",
@@ -365,9 +365,9 @@
   },
   {
    "path": "rpa_replica/logship.py",
-   "sha256": "6e12a0eead29f0a0ffd5f94cff4d9c47b65e6fa16e2c467cf0506df726bdc706",
-   "size": 40826,
-   "mtime": 1796649579
+   "sha256": "39ce63bc19c533b2639a7f9680cfd8d92e0b10309fc70bfaf8d9a75c55479eee",
+   "size": 41403,
+   "mtime": 1796796911
   },
   {
    "path": "rpa_replica/longrun.py",
@@ -1715,7 +1715,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612091352,
+ "min_build": 202612091416,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1726,11 +1726,11 @@
  ],
  "expires": "2027-03-09",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.28.exe.enc",
-  "sha256": "44205ca5b8ac1a74fb1f15e0ab6d7182b0b62e159e130b63865a567296343de4",
-  "size": 55591538,
-  "version": "2.16.28",
-  "build": 202612091352
+  "path": "setup/BOSS-Setup-v2.16.29.exe.enc",
+  "sha256": "ce1a0d406b14770758fda558e327f040e28a7f9bb2a0b3b4088360f7a43296eb",
+  "size": 55592200,
+  "version": "2.16.29",
+  "build": 202612091416
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1738,6 +1738,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "1378a555a11c22636d2c7cfe6f22797b98730a51524b8dbc6e74466607fde55e65d72cf4d6ff882d251ca31f00f947e820cb4b276abde3990c7aaeefd8065c0c",
- "sig": "c8103c74aec9267a1003293a9115ab8920fcb650e0f6828826bc05302488a051"
+ "sig_ed": "f959b19ba98c68fff9df1ccc3e47b09b9d6c39e8b671ef93c2e6bc2c2467f7dd104c8ecaee9d2fd229bb17829587f9af17efb9f8d688f1e2eb9b383f4b1cf605",
+ "sig": "9c1f60195e92c567d966d848606bd7b8aecda4ffd3f96feeee0638982113c555"
 }

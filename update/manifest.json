@@ -5,9 +5,9 @@
  "build": 202612090948,
  "patch_stamp": "7ea6a09e",
  "patches": 126,
- "created_at": "2026-12-09 09:49:26",
+ "created_at": "2026-12-09 10:00:59",
  "host": "Win10-2026JPCXK",
- "notes": "架构提速与稳定性：HUD 常驻同一几何不闪跳；UIA 树快照复用；补丁自检落盘；筛选用时 -51%、确定 -84%；专业弹层一致时跳过重设、先删后加；年龄 OCR 提前退出 58s→约25s；误点进其它页/简历浮层自动回列表；启动装配 6.5s→0.3s。",
+ "notes": "架构提速与稳定性：HUD 常驻同一几何不闪跳；UIA 树快照复用；补丁自检落盘；筛选用时 -51%、确定 -84%；专业弹层一致时跳过重设、先删后加；年龄 OCR 提前退出 58s→约25s；误点进其它页/简历浮层自动回列表；启动装配 6.5s→0.3s。安装器版本对齐 2.16.25。",
  "files": [
   {
    "path": "boot.pyw",
@@ -1721,8 +1721,8 @@
  "expires": "2027-03-09",
  "installer": {
   "path": "setup/BOSS-Setup-v2.16.25.exe.enc",
-  "sha256": "d8940445df7193aa284dc72f5533b1cddc70d6257f08df61d28c3485c16f0ad4",
-  "size": 55585695,
+  "sha256": "603f9df4c7f468b4b8495ccc89b6074e7faac5d53b9ba167bccf04c751b05e2b",
+  "size": 55586059,
   "version": "2.16.25",
   "build": 202612090948
  },
@@ -1732,6 +1732,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "16d0ba93a17d06ef12ef145606d721f504d6d33975ca59ab85bce0fddbd0c3a2bb88c6b20d80ab45bb05d72c71ae3c37b1e8160f90248957ac4bebdefcb05b00",
- "sig": "9c32f4ffb39858f4a6c67cb74e6598849dbae1847eeb71a82ee8ec7ca35f5839"
+ "sig_ed": "8bde3b681e7c07724a92374dcbeb3c386aff2d31a3ff096915ab879607665cb592780b8fb541bfb838196d361a6d603fc8259272dc587ece12a82c9f7fecfc09",
+ "sig": "c11d604ae241c5f97dcb6a90e6c3e6f25afbfba3250bc5bfadae7e4179ef11f8"
 }

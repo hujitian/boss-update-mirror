@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.25",
- "build": 202612090948,
- "patch_stamp": "7ea6a09e",
+ "version": "2.16.26",
+ "build": 202612091054,
+ "patch_stamp": "43d83852",
  "patches": 126,
- "created_at": "2026-12-09 10:00:59",
+ "created_at": "2026-12-09 10:58:48",
  "host": "Win10-2026JPCXK",
- "notes": "架构提速与稳定性：HUD 常驻同一几何不闪跳；UIA 树快照复用；补丁自检落盘；筛选用时 -51%、确定 -84%；专业弹层一致时跳过重设、先删后加；年龄 OCR 提前退出 58s→约25s；误点进其它页/简历浮层自动回列表；启动装配 6.5s→0.3s。安装器版本对齐 2.16.25。",
+ "notes": "",
  "files": [
   {
    "path": "boot.pyw",
@@ -299,9 +299,9 @@
   },
   {
    "path": "rpa_replica/hudcalm.py",
-   "sha256": "b930b494e2f19f954828935b24f7a3edd414ff5f6d63be63857e3eec2d9a0467",
-   "size": 12178,
-   "mtime": 1796757462
+   "sha256": "eb58a2c7034c45855b3c7b9e5f11f7598050c4f82b024bc26df68fc4f2614777",
+   "size": 13703,
+   "mtime": 1796784660
   },
   {
    "path": "rpa_replica/hudstage.py",
@@ -1709,7 +1709,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612090948,
+ "min_build": 202612091054,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1720,11 +1720,11 @@
  ],
  "expires": "2027-03-09",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.25.exe.enc",
-  "sha256": "603f9df4c7f468b4b8495ccc89b6074e7faac5d53b9ba167bccf04c751b05e2b",
-  "size": 55586059,
-  "version": "2.16.25",
-  "build": 202612090948
+  "path": "setup/BOSS-Setup-v2.16.26.exe.enc",
+  "sha256": "d593162e97e479ab9e3e690f72e7e62f1d733f770cef0d61305ba3c2fa9c5087",
+  "size": 55586970,
+  "version": "2.16.26",
+  "build": 202612091054
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1732,6 +1732,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "8bde3b681e7c07724a92374dcbeb3c386aff2d31a3ff096915ab879607665cb592780b8fb541bfb838196d361a6d603fc8259272dc587ece12a82c9f7fecfc09",
- "sig": "c11d604ae241c5f97dcb6a90e6c3e6f25afbfba3250bc5bfadae7e4179ef11f8"
+ "sig_ed": "ca498ae59ccfe465c2ebb92e00e680327a0be3f95865abe2356692ed3200527a61ee5bc63b1a23e1a62bb6736b20b98f40efc1b15c2fa1260d97a36ed126c900",
+ "sig": "122486677e197fb036aabd7c1c3de99dea70c944e295308c4a73d1593062c438"
 }

@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.32",
- "build": 202612091613,
- "patch_stamp": "2ba2f2aa",
+ "version": "2.16.33",
+ "build": 202612100035,
+ "patch_stamp": "e3dd9e08",
  "patches": 128,
- "created_at": "2026-12-09 16:14:14",
+ "created_at": "2026-12-10 00:35:40",
  "host": "Win10-2026JPCXK",
- "notes": "winclamp：主窗口启动后若有一部分在工作区外（诊断包现场 1536x999 @234,234、屏幕 1920x1080、任务栏 48 → 底边 1233），自动挪/缩回工作区，岗位方案页的关键词/加分项/专业不再被截在屏幕外；每进程只较一次。HUD 让位（2.16.31）保留：你在本程序里操作/抽屉开着时小窗躲开。不改判定/词表/阈值。",
+ "notes": "两个现场问题：① agedrift 标题栏护栏在 BOSS 最大化后误伤年龄行（main 是内容子窗、顶 131、无标题栏，y=185 被当标题栏）→ 两次筛选失败、整批 0 人停；现在标题栏判定改用 GA_ROOT 顶层窗框，并加「命中已量到的年龄行」正向确认。② 池子见底放宽改成走完整条活跃度梯子：刚刚活跃→今日活跃→3日内活跃→本周活跃→本月活跃，每档只挪一格、每档重搜，活跃度到顶后才把薪资改不限（BOSS_RELAX_STAGED=0 退回旧行为）。判定/词表/门槛一条没动。",
  "files": [
   {
    "path": "boot.pyw",
@@ -53,9 +53,9 @@
   },
   {
    "path": "rpa_replica/agedrift.py",
-   "sha256": "a06f3e3df581f94ab9ad01d2e9f139bf0ec996c507996b18d43bf50a4ef0d05d",
-   "size": 87761,
-   "mtime": 1796775680
+   "sha256": "41143faf929644be607a54537449afecd6bee80d8ef297c2a2fa883a4030382e",
+   "size": 90374,
+   "mtime": 1796833588
   },
   {
    "path": "rpa_replica/ageinput.py",
@@ -527,9 +527,9 @@
   },
   {
    "path": "rpa_replica/pooldry.py",
-   "sha256": "9c4d5ce2d6935ad24840a51e375d5e20b355f02f67043dbdadf44082f65941fd",
-   "size": 11684,
-   "mtime": 1796091426
+   "sha256": "93aeb7857a51fac0aff55e2701bd518a1380133098fe2ff57ac0a90aed31e212",
+   "size": 13429,
+   "mtime": 1796833951
   },
   {
    "path": "rpa_replica/postcache.py",
@@ -653,9 +653,9 @@
   },
   {
    "path": "rpa_replica/relax.py",
-   "sha256": "54e84307e61a1b79a16c4e61d7fac00ff52cf704657cd47d993e42c511505241",
-   "size": 27519,
-   "mtime": 1796091239
+   "sha256": "dcd6da22bd65fa7654e1ee264978148e149c13bc2cb839b5645b7927ffe2fd09",
+   "size": 30404,
+   "mtime": 1796834035
   },
   {
    "path": "rpa_replica/restartwait.py",
@@ -1721,7 +1721,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612091613,
+ "min_build": 202612100035,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1730,13 +1730,13 @@
   "https://ghproxy.net/https://raw.githubusercontent.com/hujitian/boss-update-mirror/main/update",
   "https://cdn.jsdelivr.net/gh/hujitian/boss-update-mirror@main/update"
  ],
- "expires": "2027-03-09",
+ "expires": "2027-03-10",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.32.exe.enc",
-  "sha256": "c35417f2336d520a36eb7a037c853250dfe2f1b6a79308c54c4dc43d67ed7c0d",
-  "size": 55597368,
-  "version": "2.16.32",
-  "build": 202612091613
+  "path": "setup/BOSS-Setup-v2.16.33.exe.enc",
+  "sha256": "e00b130c49769453a2f39aae35fae86b960275e3465a15bbd9fcb54df8301244",
+  "size": 55599534,
+  "version": "2.16.33",
+  "build": 202612100035
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1744,6 +1744,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "52f7c931b648b8727c283a5c9d7e2165608fe2565fc0509a494196db5718e37f011f3799067fb9479ff77b295b6752e5bcfe3e7d03fc5288e2e7355293a81b00",
- "sig": "f38f3ef998bd33d53e0849da0e5c02d8b1f49ea88459beaa9b361f7c2efac02b"
+ "sig_ed": "b8e31b72737cbb601778e6fa00030658a5dc059f0d0427d89e82c68bad183de3c294aa71db89571080a1eebcdf0840b7d42091da316e3b04637cf1870bc6ef02",
+ "sig": "89af30f5acb7d3d217831590454fff9ae1dd945a4d5aa4a7b12280a4af4c3d9d"
 }

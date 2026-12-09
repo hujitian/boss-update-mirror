@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.30",
- "build": 202612091449,
- "patch_stamp": "1d89ab04",
+ "version": "2.16.31",
+ "build": 202612091555,
+ "patch_stamp": "5b8afc25",
  "patches": 127,
- "created_at": "2026-12-09 14:50:19",
+ "created_at": "2026-12-09 15:56:02",
  "host": "Win10-2026JPCXK",
- "notes": "专业提交修复：每岗先点『清除』只清外层、不清弹层芯片，『弹层已选==目标』的快路会把专业当已提交（工具栏 13 条 vs 期望 18），重做两轮也走同一快路白点；现在默认必走两趟保存，重做/复核强制两趟，BOSS_MAJOR_SKIP_SAME=1 才回快路。HUD 卡点计时修复：卡点提醒/心跳/HUD 回显不再把本步计时清零（不再一直显示『同一步 0 秒没推进』）。另省掉每岗一次 before 条数读（约 7~9 秒/岗）。不改判定/词表/阈值。",
+ "notes": "HUD 让位：你在本程序里填岗位信息/选专业、或筛选抽屉开着时，右下角小窗自动 withdraw 躲开（原来它 topmost 正好压住岗位方案字段和抽屉页脚的确定），切回 BOSS 或开跑自动回原位；跑批中不全躲。BOSS_HUD_YIELD=0 可关。不改判定/词表/阈值。",
  "files": [
   {
    "path": "boot.pyw",
@@ -299,9 +299,9 @@
   },
   {
    "path": "rpa_replica/hudcalm.py",
-   "sha256": "6f0f48b81539420f18eed4f5d4c021c7834a5c8c519652fa6d0d07432c371493",
-   "size": 15648,
-   "mtime": 1796793901
+   "sha256": "651944b5a3baac3b47cfacfc0e14e15d3248ee85af005d3a15d122e79ed0ccff",
+   "size": 21179,
+   "mtime": 1796802842
   },
   {
    "path": "rpa_replica/hudstage.py",
@@ -1715,7 +1715,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612091449,
+ "min_build": 202612091555,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1726,11 +1726,11 @@
  ],
  "expires": "2027-03-09",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.30.exe.enc",
-  "sha256": "5464f79ddde1b42f79ab5929124e2c63cf98dcd6974363cd717222dc2330f27e",
-  "size": 55591848,
-  "version": "2.16.30",
-  "build": 202612091449
+  "path": "setup/BOSS-Setup-v2.16.31.exe.enc",
+  "sha256": "9e8e32ad45aa2ca0df8d52c26e262c8688a7cc99716bc241e927fac889a08597",
+  "size": 55594215,
+  "version": "2.16.31",
+  "build": 202612091555
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1738,6 +1738,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "ab4c914555af06a1b4c0c44acec772e476827d56120de7943e1367c85c5f453ff2b439899822c78fbe5f2cbc0e9c3ea1ec6181c375384d30cfa7299ce06e0307",
- "sig": "e5adc5f03d1441a70c74e995a790682986965a205ea7e8cf94f050d1619d8846"
+ "sig_ed": "534b54ccc160b554171ac366e5d60d8a58a7332c5596e3498b1ce2dd8da30cca06fac46768d00b22d1ea6038f803b71c3738ecdb0a5447c3ef1b34bb2e64c20c",
+ "sig": "68382f10c732e950f276f5752369df715d8cf8c89ead47fb6eab0b332d6c05cf"
 }

@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.29",
- "build": 202612091416,
- "patch_stamp": "4d5fad5c",
+ "version": "2.16.30",
+ "build": 202612091449,
+ "patch_stamp": "1d89ab04",
  "patches": 127,
- "created_at": "2026-12-09 14:16:43",
+ "created_at": "2026-12-09 14:50:19",
  "host": "Win10-2026JPCXK",
- "notes": "日志回传修复：config 里留着换网段前的老 logs.ship.url 时，以前只打老地址 → 502 就结束；现在主地址失败会继续试从 update.sources 推导的 /ship 兜底（本机/LAN 中转端）。实测本机 PUT 201。不改口令、不改自动上传默认值。",
+ "notes": "专业提交修复：每岗先点『清除』只清外层、不清弹层芯片，『弹层已选==目标』的快路会把专业当已提交（工具栏 13 条 vs 期望 18），重做两轮也走同一快路白点；现在默认必走两趟保存，重做/复核强制两趟，BOSS_MAJOR_SKIP_SAME=1 才回快路。HUD 卡点计时修复：卡点提醒/心跳/HUD 回显不再把本步计时清零（不再一直显示『同一步 0 秒没推进』）。另省掉每岗一次 before 条数读（约 7~9 秒/岗）。不改判定/词表/阈值。",
  "files": [
   {
    "path": "boot.pyw",
@@ -305,9 +305,9 @@
   },
   {
    "path": "rpa_replica/hudstage.py",
-   "sha256": "8e36c5ecebdf7c83e90f5ca3d4287da3f8f5ed641fd05714d8698e2961251614",
-   "size": 19677,
-   "mtime": 1796633074
+   "sha256": "60557d8a126e8d4580345255863b33dbbcd7cfde669bba8832628b00f45abc3d",
+   "size": 20574,
+   "mtime": 1796798731
   },
   {
    "path": "rpa_replica/icon_data.py",
@@ -383,9 +383,9 @@
   },
   {
    "path": "rpa_replica/majorcommit.py",
-   "sha256": "592a1298d2a46c1c6f6aa2eed28d9fe0c7ef24590c0ecf2a1c8c83a56e0ffd20",
-   "size": 46205,
-   "mtime": 1796757877
+   "sha256": "79b92c0bfcad4750b2f8a9c77e59c594d8071da3659bb7b2b2c2a26fcd5de4f2",
+   "size": 47782,
+   "mtime": 1796798754
   },
   {
    "path": "rpa_replica/monitorfix.py",
@@ -1715,7 +1715,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612091416,
+ "min_build": 202612091449,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1726,11 +1726,11 @@
  ],
  "expires": "2027-03-09",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.29.exe.enc",
-  "sha256": "ce1a0d406b14770758fda558e327f040e28a7f9bb2a0b3b4088360f7a43296eb",
-  "size": 55592200,
-  "version": "2.16.29",
-  "build": 202612091416
+  "path": "setup/BOSS-Setup-v2.16.30.exe.enc",
+  "sha256": "5464f79ddde1b42f79ab5929124e2c63cf98dcd6974363cd717222dc2330f27e",
+  "size": 55591848,
+  "version": "2.16.30",
+  "build": 202612091449
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1738,6 +1738,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "f959b19ba98c68fff9df1ccc3e47b09b9d6c39e8b671ef93c2e6bc2c2467f7dd104c8ecaee9d2fd229bb17829587f9af17efb9f8d688f1e2eb9b383f4b1cf605",
- "sig": "9c1f60195e92c567d966d848606bd7b8aecda4ffd3f96feeee0638982113c555"
+ "sig_ed": "ab4c914555af06a1b4c0c44acec772e476827d56120de7943e1367c85c5f453ff2b439899822c78fbe5f2cbc0e9c3ea1ec6181c375384d30cfa7299ce06e0307",
+ "sig": "e5adc5f03d1441a70c74e995a790682986965a205ea7e8cf94f050d1619d8846"
 }

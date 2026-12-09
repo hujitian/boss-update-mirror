@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.26",
- "build": 202612091054,
- "patch_stamp": "43d83852",
+ "version": "2.16.27",
+ "build": 202612091325,
+ "patch_stamp": "7f18683e",
  "patches": 126,
- "created_at": "2026-12-09 10:58:48",
+ "created_at": "2026-12-09 13:26:25",
  "host": "Win10-2026JPCXK",
- "notes": "",
+ "notes": "HUD 置顶修复：小窗改为 1.2 秒一次的 SetWindowPos(HWND_TOPMOST) keeper，并在每次重建时清掉旧 _hud_hwnd（冻结版缓存不清导致一直往死句柄上打置顶，BOSS 一抢前台小窗就被盖住）。只动 Z 序，不抢焦点、不改判定/词表/阈值。",
  "files": [
   {
    "path": "boot.pyw",
@@ -299,9 +299,9 @@
   },
   {
    "path": "rpa_replica/hudcalm.py",
-   "sha256": "eb58a2c7034c45855b3c7b9e5f11f7598050c4f82b024bc26df68fc4f2614777",
-   "size": 13703,
-   "mtime": 1796784660
+   "sha256": "6f0f48b81539420f18eed4f5d4c021c7834a5c8c519652fa6d0d07432c371493",
+   "size": 15648,
+   "mtime": 1796793901
   },
   {
    "path": "rpa_replica/hudstage.py",
@@ -1709,7 +1709,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612091054,
+ "min_build": 202612091325,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1720,11 +1720,11 @@
  ],
  "expires": "2027-03-09",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.26.exe.enc",
-  "sha256": "d593162e97e479ab9e3e690f72e7e62f1d733f770cef0d61305ba3c2fa9c5087",
-  "size": 55586970,
-  "version": "2.16.26",
-  "build": 202612091054
+  "path": "setup/BOSS-Setup-v2.16.27.exe.enc",
+  "sha256": "537fda93d0a589c145fb8733ba5d1544f7129611a90827c0721840f56fd4e321",
+  "size": 55587516,
+  "version": "2.16.27",
+  "build": 202612091325
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1732,6 +1732,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "ca498ae59ccfe465c2ebb92e00e680327a0be3f95865abe2356692ed3200527a61ee5bc63b1a23e1a62bb6736b20b98f40efc1b15c2fa1260d97a36ed126c900",
- "sig": "122486677e197fb036aabd7c1c3de99dea70c944e295308c4a73d1593062c438"
+ "sig_ed": "d309126d4b524f9137c8d0d6cec7e00cce027d9ba3ffdea9df29e48487c12bf42f58ff9537bae2d57f430d51e32685168db454b6b5969aeaa60687bc14aaf509",
+ "sig": "cb0c825a2625c6160b7b58f576915196dd418a295a3a9fdadee38036272d520d"
 }

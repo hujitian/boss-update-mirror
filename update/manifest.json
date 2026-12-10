@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.35",
- "build": 202612100912,
- "patch_stamp": "11d33fba",
- "patches": 128,
- "created_at": "2026-12-10 09:13:00",
+ "version": "2.16.36",
+ "build": 202612101042,
+ "patch_stamp": "6b88421e",
+ "patches": 129,
+ "created_at": "2026-12-10 10:42:44",
  "host": "Win10-2026JPCXK",
- "notes": "HUD 常驻：跑批期间一律不让位（不再因为开筛选抽屉/切回本程序就 withdraw 80~180 秒），开始跑批时清掉残留让位标记；每次内容刷新也重申一次 HWND_TOPMOST，别的 topmost 小窗压上来 1 秒内重新提到最前。让位只在非跑批（配置/准备/空闲）生效。不改判定/词表/阈值。",
+ "notes": "最大化窗口框修复：agedrift._win_box 不再用还原尺寸 1280x808 卡最大化下的年龄行（批次 100038-7fa3 / 082035-6f23 整批 0 人的根因），改用 GA_ROOT 当前框；新增 confirmguard：点确定前先量窗口，最小化/离屏先还原一次，还原不回来 2 秒内报清楚、不再盲点 115 秒，点完窗口被挪/还原/最小化会在原因里写明坐标作废；日志里冻结版本号 2.12.0 自动替换成真实版本。不改词表/阈值/判定。",
  "files": [
   {
    "path": "boot.pyw",
@@ -53,9 +53,9 @@
   },
   {
    "path": "rpa_replica/agedrift.py",
-   "sha256": "41143faf929644be607a54537449afecd6bee80d8ef297c2a2fa883a4030382e",
-   "size": 90374,
-   "mtime": 1796834325
+   "sha256": "608a560009482726b01ede2391aa093ee6f882b2e2e93e5b4b63c1df159c3aed",
+   "size": 93122,
+   "mtime": 1796870199
   },
   {
    "path": "rpa_replica/ageinput.py",
@@ -101,9 +101,9 @@
   },
   {
    "path": "rpa_replica/bootstrap.py",
-   "sha256": "d294feecc8fe479ec33782ec6cea69b779c04646e1b55ccd4ea2a8967332007c",
-   "size": 141436,
-   "mtime": 1796803996
+   "sha256": "5102938130156e295fa397878c5865e5ffc8582d0c5007f7b3da2c71a13dfd56",
+   "size": 143076,
+   "mtime": 1796870248
   },
   {
    "path": "rpa_replica/brandicon.py",
@@ -182,6 +182,12 @@
    "sha256": "f3382a624687b75eff00ccb0867d14336ba7f1ace416a05bd04ce3d1ac752e36",
    "size": 4093,
    "mtime": 1795799462
+  },
+  {
+   "path": "rpa_replica/confirmguard.py",
+   "sha256": "84a039dca26b6e78c7ba1a5d517d614bfa6fba261fcd0e5265879660e9ac16b0",
+   "size": 9538,
+   "mtime": 1796870236
   },
   {
    "path": "rpa_replica/deskboard.py",
@@ -863,9 +869,9 @@
   },
   {
    "path": "rpa_replica/verbadge.py",
-   "sha256": "1373f6ae2b9dad44f360b029d19a6908bb0b5cac160d491967a7268883ed6a43",
-   "size": 7469,
-   "mtime": 1796578725
+   "sha256": "6d1477426ae4d06be01df9a71ac01b2f742e94e5386d14939d742e62718766cd",
+   "size": 9303,
+   "mtime": 1796870257
   },
   {
    "path": "rpa_replica/w32u.py",
@@ -1721,7 +1727,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612100912,
+ "min_build": 202612101042,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1732,11 +1738,11 @@
  ],
  "expires": "2027-03-10",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.35.exe.enc",
-  "sha256": "62f9e3bbc0b8837d7731ec06afd5ec7590b313debf5085622d00cc2ddc551841",
-  "size": 55600091,
-  "version": "2.16.35",
-  "build": 202612100912
+  "path": "setup/BOSS-Setup-v2.16.36.exe.enc",
+  "sha256": "1cea333b17a4abd4e5f19af1a1d628eae7406a7f43d6ed834ed0c281a73448a3",
+  "size": 55605329,
+  "version": "2.16.36",
+  "build": 202612101042
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1744,6 +1750,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "d378af31b8aa4f23a3540053b5edd3b85c0e7d944f51f3c364cf5c5c208398f6898fe1678c996b55bc4b58b0518a8dadf30ab8f5818b58a315657e3dee5ecb0a",
- "sig": "3a0e5039c4643671d2f5ffda13cdea3de13d62e2445e291c5be6198b69fb1fdd"
+ "sig_ed": "1c5f077ca38ec2b8bfc84d8eeb678e4d089fa30f478f301292d3d2cd7e45eb3a273f2630a6db386504b6763e34bf88ca32eb1fe036cdcb836327157fc464970c",
+ "sig": "c083cda97f870b3f92dde5efc7e456ca80df671dd64e057f361b250551d2c896"
 }

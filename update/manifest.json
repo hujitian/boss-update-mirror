@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.37",
- "build": 202612101830,
- "patch_stamp": "ec57d2af",
- "patches": 130,
- "created_at": "2026-12-10 18:30:46",
+ "version": "2.16.38",
+ "build": 202612110128,
+ "patch_stamp": "cd7df612",
+ "patches": 131,
+ "created_at": "2026-12-11 01:30:09",
  "host": "Win10-2026JPCXK",
- "notes": "2.16.37：停批降级（重启失败不再 STOP:OFFLINE 砍掉剩余岗位，改跳岗+快速跳过，客户端回来自动恢复）、闸门透明（每岗打印实际生效 keyword_min_hits，警告界面全局值不参与本岗判定）、枯竭岗位本批不复入、诊断头/关于页版本改成真实版本。关键词阈值/词表/筛选条件/目标次数未改。",
+ "notes": "2.16.38：末岗保养避让（最后一岗收工后不再换新客户端，185051 那种换新失败卡死整批不再发生）、卡死/异常/周期快照与批次记录兜底（卡死写 卡死-批次-*.json + 线程栈 + 批次记录.jsonl，异常写 批次异常-*.json，60 秒写 批次快照-*.json，诊断包自动携带）、诊断逐岗 done/失败数与生效门槛补全、心跳进度不再 6/5。关键词阈值/词表/筛选条件/目标次数未改。",
  "files": [
   {
    "path": "boot.pyw",
@@ -101,9 +101,9 @@
   },
   {
    "path": "rpa_replica/bootstrap.py",
-   "sha256": "874093f4614003e3fbfb1254312b6e1278cce040d01790b811347b3b8942764f",
-   "size": 144135,
-   "mtime": 1796898167
+   "sha256": "7164ca8a747096c6e3dade953029405dc7c584dfc633615c7e6740b6dccb24ca",
+   "size": 145716,
+   "mtime": 1796922318
   },
   {
    "path": "rpa_replica/brandicon.py",
@@ -209,15 +209,15 @@
   },
   {
    "path": "rpa_replica/diagbeat.py",
-   "sha256": "c72ca6dada23e94ce9192434918471b8f786192a07ada91af977d1dc4a9312d6",
-   "size": 5868,
-   "mtime": 1796616973
+   "sha256": "6be4cc77696763aec1108af07218959d31ebd9ca9b4f1852a05a04ed88803cb4",
+   "size": 6177,
+   "mtime": 1796921304
   },
   {
    "path": "rpa_replica/diagbtn.py",
-   "sha256": "ed582656440c576ec33188656fd90aa5b281a091ca0ac267ce309e1b02d6520a",
-   "size": 47929,
-   "mtime": 1796649868
+   "sha256": "cc1bfcaabf19d197afd873442cd636b8a0319cce69b1a4262dd6064855063042",
+   "size": 48801,
+   "mtime": 1796922388
   },
   {
    "path": "rpa_replica/docroot.py",
@@ -248,6 +248,12 @@
    "sha256": "36ef2bfe6dd3d8fba8560557410ee5689f273692b739c06de8f91d606f597253",
    "size": 12398,
    "mtime": 1795624956
+  },
+  {
+   "path": "rpa_replica/failproof.py",
+   "sha256": "17688ef3edb3814da51e71fd1af4627def5f35d5849ecb6547fa468bebfb1285",
+   "size": 30860,
+   "mtime": 1796923381
   },
   {
    "path": "rpa_replica/fastblank.py",
@@ -1733,7 +1739,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612101830,
+ "min_build": 202612110128,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1742,13 +1748,13 @@
   "https://ghproxy.net/https://raw.githubusercontent.com/hujitian/boss-update-mirror/main/update",
   "https://cdn.jsdelivr.net/gh/hujitian/boss-update-mirror@main/update"
  ],
- "expires": "2027-03-10",
+ "expires": "2027-03-11",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.37.exe.enc",
-  "sha256": "87e1b1785b6360a14364786d9d47a67da38bda2bb50753fa1529f67d1bd8b520",
-  "size": 55611350,
-  "version": "2.16.37",
-  "build": 202612101830
+  "path": "setup/BOSS-Setup-v2.16.38.exe.enc",
+  "sha256": "5eacfa2c9a31a055baf4394f068a3554e69895c236c4d13d858464e142146ed7",
+  "size": 55622069,
+  "version": "2.16.38",
+  "build": 202612110128
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1756,6 +1762,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "cd89bdc00f9802008f56fdc05a02fdb08e5ec63cfb2a6014bcb7b845038c4594b0fa994b28f499d2ebe2ef3d0aebc1579570d4556284e2a37c8e7f5ce228ba02",
- "sig": "0c355b912e447ebb25fd6891a201d1a28da31e8ce04f48e2d30c46b49c051f63"
+ "sig_ed": "688181069a52fb326e42e82d124151a41c78685090f713dd70d616432ecdc979f80e0c8563302ef3cbf1c0c9c4b23dcf7a8ade330f0c10be5f65e804dbc48a00",
+ "sig": "c773fb29c47527832e26f9a2f899fb6fea0f22f1b7b7275be78c97eba032364d"
 }

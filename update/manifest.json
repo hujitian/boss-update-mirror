@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.34",
- "build": 202612100124,
- "patch_stamp": "4390d5d1",
+ "version": "2.16.35",
+ "build": 202612100912,
+ "patch_stamp": "11d33fba",
  "patches": 128,
- "created_at": "2026-12-10 01:25:28",
+ "created_at": "2026-12-10 09:13:00",
  "host": "Win10-2026JPCXK",
- "notes": "池子见底彻底放宽：活跃度按 刚刚→今日→3日内→本周→本月 一格格放（每档重搜），活跃度到顶才把薪资改不限；薪资也不限后仍有办法——逐行把 学历要求→经验要求→求职状态→跳槽频率→是否与同事交换简历→近期没有看过 放到不限（性别/专业/院校不动；BOSS_POOLDRY_EXTRA=0 可关）。阶梯只在本次批次本岗生效，批次结束按默认方案点回；config 不改。另含 2.16.33 的 agedrift 标题栏护栏修复（最大化时误伤年龄行导致整批 0 人停）。判定/词表/门槛未动。",
+ "notes": "HUD 常驻：跑批期间一律不让位（不再因为开筛选抽屉/切回本程序就 withdraw 80~180 秒），开始跑批时清掉残留让位标记；每次内容刷新也重申一次 HWND_TOPMOST，别的 topmost 小窗压上来 1 秒内重新提到最前。让位只在非跑批（配置/准备/空闲）生效。不改判定/词表/阈值。",
  "files": [
   {
    "path": "boot.pyw",
@@ -299,9 +299,9 @@
   },
   {
    "path": "rpa_replica/hudcalm.py",
-   "sha256": "651944b5a3baac3b47cfacfc0e14e15d3248ee85af005d3a15d122e79ed0ccff",
-   "size": 21179,
-   "mtime": 1796802842
+   "sha256": "47bde873021a43c18d8efeab045d5a36377d909e11586ee59d56aa60078c4805",
+   "size": 22288,
+   "mtime": 1796865138
   },
   {
    "path": "rpa_replica/hudstage.py",
@@ -1721,7 +1721,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612100124,
+ "min_build": 202612100912,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1732,11 +1732,11 @@
  ],
  "expires": "2027-03-10",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.34.exe.enc",
-  "sha256": "8468685c2edd6895ee03dc752f2ca192816fe8db901f1da9577c12f21214239a",
-  "size": 55600180,
-  "version": "2.16.34",
-  "build": 202612100124
+  "path": "setup/BOSS-Setup-v2.16.35.exe.enc",
+  "sha256": "62f9e3bbc0b8837d7731ec06afd5ec7590b313debf5085622d00cc2ddc551841",
+  "size": 55600091,
+  "version": "2.16.35",
+  "build": 202612100912
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1744,6 +1744,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "2702c32b8374429135dd8cdcab9a1a0140acf7d34a48599c0e5d8bf3f61dae37f0007e07218f2bf86e674662718e2a2428d04a74ccaef207fbbdba93d2ec8308",
- "sig": "b48d9afb0cae971a5546b3922408d705ae7623e529346943c42fcb88ebca66c6"
+ "sig_ed": "d378af31b8aa4f23a3540053b5edd3b85c0e7d944f51f3c364cf5c5c208398f6898fe1678c996b55bc4b58b0518a8dadf30ab8f5818b58a315657e3dee5ecb0a",
+ "sig": "3a0e5039c4643671d2f5ffda13cdea3de13d62e2445e291c5be6198b69fb1fdd"
 }

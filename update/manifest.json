@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.38",
- "build": 202612110128,
- "patch_stamp": "cd7df612",
+ "version": "2.16.39",
+ "build": 202612110219,
+ "patch_stamp": "05b805b4",
  "patches": 131,
- "created_at": "2026-12-11 01:30:09",
+ "created_at": "2026-12-11 02:20:25",
  "host": "Win10-2026JPCXK",
- "notes": "2.16.38：末岗保养避让（最后一岗收工后不再换新客户端，185051 那种换新失败卡死整批不再发生）、卡死/异常/周期快照与批次记录兜底（卡死写 卡死-批次-*.json + 线程栈 + 批次记录.jsonl，异常写 批次异常-*.json，60 秒写 批次快照-*.json，诊断包自动携带）、诊断逐岗 done/失败数与生效门槛补全、心跳进度不再 6/5。关键词阈值/词表/筛选条件/目标次数未改。",
+ "notes": "2.16.39：更新界面实时进度（下载百分比/大小/速度、续传标记、备份/替换文件数）—— 更新流程改后台线程，不再点一下冻住界面；断流按 Content-Length 核对并 Range 续传，50 MB 安装包掉线不再整包重来；更新窗口与命令行同步显示进度；运行中防重入。关键词阈值/词表/筛选条件/目标次数未改。",
  "files": [
   {
    "path": "boot.pyw",
@@ -215,9 +215,9 @@
   },
   {
    "path": "rpa_replica/diagbtn.py",
-   "sha256": "cc1bfcaabf19d197afd873442cd636b8a0319cce69b1a4262dd6064855063042",
-   "size": 48801,
-   "mtime": 1796922388
+   "sha256": "4bcaa80318eb2e85690ab1803f3f6becf1092e129b9501e3ac70ce0a9b82e1ef",
+   "size": 50863,
+   "mtime": 1796926348
   },
   {
    "path": "rpa_replica/docroot.py",
@@ -253,7 +253,7 @@
    "path": "rpa_replica/failproof.py",
    "sha256": "17688ef3edb3814da51e71fd1af4627def5f35d5849ecb6547fa468bebfb1285",
    "size": 30860,
-   "mtime": 1796923381
+   "mtime": 1796925206
   },
   {
    "path": "rpa_replica/fastblank.py",
@@ -875,9 +875,9 @@
   },
   {
    "path": "rpa_replica/updater.py",
-   "sha256": "2a39a5f1f878543954ecdf34f014c1d5c29257188fcd112955a5a59f5dabacb6",
-   "size": 80387,
-   "mtime": 1796733474
+   "sha256": "9b9c3f5866afbe0c28408e3d273e5d9f6bc03c18cccdc8e1fbef99490cae52dd",
+   "size": 88818,
+   "mtime": 1796926595
   },
   {
    "path": "rpa_replica/verbadge.py",
@@ -1511,9 +1511,9 @@
   },
   {
    "path": "检查更新.pyw",
-   "sha256": "173e17d9be8c18dbb8e1ff8af60952bb483431e38fed524fd6352fcac6a6556c",
-   "size": 16037,
-   "mtime": 1796733498
+   "sha256": "be3df23190572779ecd22f5cf4955b767a4c509355c73b096e8d4d3a7f31a968",
+   "size": 17188,
+   "mtime": 1796926419
   },
   {
    "path": "看健康账.cmd",
@@ -1739,7 +1739,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612110128,
+ "min_build": 202612110219,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1750,11 +1750,11 @@
  ],
  "expires": "2027-03-11",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.38.exe.enc",
-  "sha256": "5eacfa2c9a31a055baf4394f068a3554e69895c236c4d13d858464e142146ed7",
-  "size": 55622069,
-  "version": "2.16.38",
-  "build": 202612110128
+  "path": "setup/BOSS-Setup-v2.16.39.exe.enc",
+  "sha256": "bf73a739b82e9b2640c4046ec2cc7afab4a2230998d23c00a4d200bcfdec5e94",
+  "size": 55625062,
+  "version": "2.16.39",
+  "build": 202612110219
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1762,6 +1762,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "688181069a52fb326e42e82d124151a41c78685090f713dd70d616432ecdc979f80e0c8563302ef3cbf1c0c9c4b23dcf7a8ade330f0c10be5f65e804dbc48a00",
- "sig": "c773fb29c47527832e26f9a2f899fb6fea0f22f1b7b7275be78c97eba032364d"
+ "sig_ed": "f6e528cd805885356d530731a9f9dd56a89b8622f6716dfae82693add395c644716c36022025076e71c6f0e09b2aa1175022eb8baa03b0c0f8ca2cf2da41050c",
+ "sig": "3e6fc03571064c933b786507588b8fcd3c497441293110c431640bbc9821af2d"
 }

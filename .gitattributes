@@ -1,0 +1,6 @@
+# 加密镜像按 sha256 校验，blob / 安装包 / 版本清单必须按原样存，
+# 禁止 git 做任何换行转换。
+update/blobs/** -text
+update/setup/** -text
+update/versions/** -text
+*.enc -text

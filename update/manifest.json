@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.36",
- "build": 202612101042,
- "patch_stamp": "6b88421e",
- "patches": 129,
- "created_at": "2026-12-10 10:42:44",
+ "version": "2.16.37",
+ "build": 202612101830,
+ "patch_stamp": "ec57d2af",
+ "patches": 130,
+ "created_at": "2026-12-10 18:30:46",
  "host": "Win10-2026JPCXK",
- "notes": "最大化窗口框修复：agedrift._win_box 不再用还原尺寸 1280x808 卡最大化下的年龄行（批次 100038-7fa3 / 082035-6f23 整批 0 人的根因），改用 GA_ROOT 当前框；新增 confirmguard：点确定前先量窗口，最小化/离屏先还原一次，还原不回来 2 秒内报清楚、不再盲点 115 秒，点完窗口被挪/还原/最小化会在原因里写明坐标作废；日志里冻结版本号 2.12.0 自动替换成真实版本。不改词表/阈值/判定。",
+ "notes": "2.16.37：停批降级（重启失败不再 STOP:OFFLINE 砍掉剩余岗位，改跳岗+快速跳过，客户端回来自动恢复）、闸门透明（每岗打印实际生效 keyword_min_hits，警告界面全局值不参与本岗判定）、枯竭岗位本批不复入、诊断头/关于页版本改成真实版本。关键词阈值/词表/筛选条件/目标次数未改。",
  "files": [
   {
    "path": "boot.pyw",
@@ -101,9 +101,9 @@
   },
   {
    "path": "rpa_replica/bootstrap.py",
-   "sha256": "5102938130156e295fa397878c5865e5ffc8582d0c5007f7b3da2c71a13dfd56",
-   "size": 143076,
-   "mtime": 1796870248
+   "sha256": "874093f4614003e3fbfb1254312b6e1278cce040d01790b811347b3b8942764f",
+   "size": 144135,
+   "mtime": 1796898167
   },
   {
    "path": "rpa_replica/brandicon.py",
@@ -173,9 +173,9 @@
   },
   {
    "path": "rpa_replica/clientback.py",
-   "sha256": "0deef5e6ee0007fce9e8395f32dd668acc5a8a35a4b872c83f83de5675cc7c56",
-   "size": 21447,
-   "mtime": 1796397102
+   "sha256": "cdc615b12c1bb7c787d3acba80142005a0806d0bc90a782116d6b6034ebcd0fd",
+   "size": 26520,
+   "mtime": 1796897946
   },
   {
    "path": "rpa_replica/comfree.py",
@@ -290,6 +290,12 @@
    "sha256": "4b25a05f00b5690541c0159199fe98883894112cb279ad3c16b71d2f584dd952",
    "size": 26150,
    "mtime": 1795959341
+  },
+  {
+   "path": "rpa_replica/gatelog.py",
+   "sha256": "d6dc8e1bce6bf8ca1e1841ff6264de6bb033401c9db8f8cc69ad235e6ef5ba03",
+   "size": 8058,
+   "mtime": 1796898036
   },
   {
    "path": "rpa_replica/geokeep.py",
@@ -533,9 +539,9 @@
   },
   {
    "path": "rpa_replica/pooldry.py",
-   "sha256": "271e676a7104e4c0f6b025ce68dc3adbf320d81d539499e3d9ed3ed4e08948c1",
-   "size": 13780,
-   "mtime": 1796837020
+   "sha256": "6a3dac361289bbba2ea38d4f2f98b79e1f24f0f9949c9b2de77cc3549abb0471",
+   "size": 15360,
+   "mtime": 1796898137
   },
   {
    "path": "rpa_replica/postcache.py",
@@ -869,9 +875,9 @@
   },
   {
    "path": "rpa_replica/verbadge.py",
-   "sha256": "6d1477426ae4d06be01df9a71ac01b2f742e94e5386d14939d742e62718766cd",
-   "size": 9303,
-   "mtime": 1796870257
+   "sha256": "d76f3047b9f59116198aff2f39d0de6fa86c94c98ddfcdc1480eb11a8de33a12",
+   "size": 11270,
+   "mtime": 1796898368
   },
   {
    "path": "rpa_replica/w32u.py",
@@ -1727,7 +1733,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612101042,
+ "min_build": 202612101830,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1738,11 +1744,11 @@
  ],
  "expires": "2027-03-10",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.36.exe.enc",
-  "sha256": "1cea333b17a4abd4e5f19af1a1d628eae7406a7f43d6ed834ed0c281a73448a3",
-  "size": 55605329,
-  "version": "2.16.36",
-  "build": 202612101042
+  "path": "setup/BOSS-Setup-v2.16.37.exe.enc",
+  "sha256": "87e1b1785b6360a14364786d9d47a67da38bda2bb50753fa1529f67d1bd8b520",
+  "size": 55611350,
+  "version": "2.16.37",
+  "build": 202612101830
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1750,6 +1756,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "1c5f077ca38ec2b8bfc84d8eeb678e4d089fa30f478f301292d3d2cd7e45eb3a273f2630a6db386504b6763e34bf88ca32eb1fe036cdcb836327157fc464970c",
- "sig": "c083cda97f870b3f92dde5efc7e456ca80df671dd64e057f361b250551d2c896"
+ "sig_ed": "cd89bdc00f9802008f56fdc05a02fdb08e5ec63cfb2a6014bcb7b845038c4594b0fa994b28f499d2ebe2ef3d0aebc1579570d4556284e2a37c8e7f5ce228ba02",
+ "sig": "0c355b912e447ebb25fd6891a201d1a28da31e8ce04f48e2d30c46b49c051f63"
 }

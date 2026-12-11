@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.39",
- "build": 202612110219,
- "patch_stamp": "05b805b4",
- "patches": 131,
- "created_at": "2026-12-11 02:20:25",
+ "version": "2.16.41",
+ "build": 202612111620,
+ "patch_stamp": "940b4e07",
+ "patches": 137,
+ "created_at": "2026-12-11 16:31:13",
  "host": "Win10-2026JPCXK",
- "notes": "2.16.39：更新界面实时进度（下载百分比/大小/速度、续传标记、备份/替换文件数）—— 更新流程改后台线程，不再点一下冻住界面；断流按 Content-Length 核对并 Range 续传，50 MB 安装包掉线不再整包重来；更新窗口与命令行同步显示进度；运行中防重入。关键词阈值/词表/筛选条件/目标次数未改。",
+ "notes": "2.16.41：筛选/换新按本岗招呼数收敛 —— 本岗还没打出第 1 个招呼时，岗尾不因年龄/内存换新，也不点筛选重建/切页签/F5/重启；打够招呼后仍按原保养线执行。判定理由写全 + 口径异常断言；第 28 步顶部岗位名核对 3 秒硬超时；含筛选择闸/枯竭岗闭锁/批次账补记/HUD 真跑计数。词表/阈值/判定/筛选条件未改。",
  "files": [
   {
    "path": "boot.pyw",
@@ -53,9 +53,9 @@
   },
   {
    "path": "rpa_replica/agedrift.py",
-   "sha256": "608a560009482726b01ede2391aa093ee6f882b2e2e93e5b4b63c1df159c3aed",
-   "size": 93122,
-   "mtime": 1796870199
+   "sha256": "b51fdb1018fc550c600d61e0de96446433e63bf17018a143dff9368a8973eab2",
+   "size": 95419,
+   "mtime": 1796930539
   },
   {
    "path": "rpa_replica/ageinput.py",
@@ -82,6 +82,12 @@
    "mtime": 1796542761
   },
   {
+   "path": "rpa_replica/batchbook.py",
+   "sha256": "be05d46b69f2bf78e92a7caa8449c75d6a6e66f53d9a926a7449a73811f64312",
+   "size": 11854,
+   "mtime": 1796955812
+  },
+  {
    "path": "rpa_replica/batchguard.py",
    "sha256": "3ac1705cb06db3bd09c6566635f6b85d4bc9fff50287774f1d7fb401fbb9667d",
    "size": 11537,
@@ -101,9 +107,9 @@
   },
   {
    "path": "rpa_replica/bootstrap.py",
-   "sha256": "7164ca8a747096c6e3dade953029405dc7c584dfc633615c7e6740b6dccb24ca",
-   "size": 145716,
-   "mtime": 1796922318
+   "sha256": "0381ac49a3de0b6c46523eb45923bf3be8c009b8a60114858e67271b9ae5bd2f",
+   "size": 150347,
+   "mtime": 1796976909
   },
   {
    "path": "rpa_replica/brandicon.py",
@@ -221,9 +227,9 @@
   },
   {
    "path": "rpa_replica/docroot.py",
-   "sha256": "ab8a4daa22d122287615337e5f86d7b895fb98dadf66da5596e0119f5c11d89e",
-   "size": 22196,
-   "mtime": 1796577399
+   "sha256": "9d5be558b30b4792f983cca2b0f45f37a3ab3af35dee368eee41405da760a373",
+   "size": 26215,
+   "mtime": 1796928925
   },
   {
    "path": "rpa_replica/dpiadapt.py",
@@ -268,6 +274,12 @@
    "mtime": 1796397102
   },
   {
+   "path": "rpa_replica/filtergate.py",
+   "sha256": "f7c2db28287e52911944f29462314b9f5519c59d9c0fa912f7ea4ed8ade287d8",
+   "size": 17611,
+   "mtime": 1796956005
+  },
+  {
    "path": "rpa_replica/filterguard.py",
    "sha256": "dc57b25b4357c650b04ec842738aa8e34185aa7a8d58a6c564370faa330064ed",
    "size": 10494,
@@ -278,6 +290,12 @@
    "sha256": "05a6f5e28e50187a6d5b26038ba92ecada98520b82ac51c5fa68ee470cce07d0",
    "size": 9346,
    "mtime": 1796303810
+  },
+  {
+   "path": "rpa_replica/filtertrace.py",
+   "sha256": "b8b4e4256d38a77403f6ab51e96c16c2a40c09605b052e36245c6b01d67e9912",
+   "size": 6033,
+   "mtime": 1796929476
   },
   {
    "path": "rpa_replica/flatscore.py",
@@ -314,6 +332,12 @@
    "sha256": "dbbb0800d83a319e74d04de81a09558d0d94ea7b1821f8a73b809f0927353413",
    "size": 5476,
    "mtime": 1795579976
+  },
+  {
+   "path": "rpa_replica/greetrestart.py",
+   "sha256": "47c40bb608673e1dd859dffab226c0368b8e0580792eee8a7da9b8443d94ff7b",
+   "size": 7850,
+   "mtime": 1796976889
   },
   {
    "path": "rpa_replica/hudcalm.py",
@@ -365,15 +389,21 @@
   },
   {
    "path": "rpa_replica/kwfix.py",
-   "sha256": "4369cc26e19f9cde2099dfe22f378923039994727d6d70947c0a3d7006db0365",
-   "size": 9526,
-   "mtime": 1795819963
+   "sha256": "3d9d3c42428750ae36f5d12bdf803120f61cba9c8c616fde121fb178f436d43c",
+   "size": 10991,
+   "mtime": 1796975150
   },
   {
    "path": "rpa_replica/kwfix2.py",
-   "sha256": "50a1f211694356f4e5a3756fda14dea4e922a2a51da487b7ef1673169fa54825",
-   "size": 7534,
-   "mtime": 1795886722
+   "sha256": "ff302f7d661b8904185263358bc72e2044ef5e7a663a7fc5dabda27ad9867a25",
+   "size": 8961,
+   "mtime": 1796975185
+  },
+  {
+   "path": "rpa_replica/kwhy.py",
+   "sha256": "8541cb3149eefd14355a00de35afb3ffb7157af736c1bb693198424a1102e603",
+   "size": 5950,
+   "mtime": 1796976055
   },
   {
    "path": "rpa_replica/liveread.py",
@@ -452,6 +482,12 @@
    "sha256": "c164387d900423b67cf9f3925f9e6e7ef2e04092a572fcf3b5c03e2e5532145c",
    "size": 20767,
    "mtime": 1796561370
+  },
+  {
+   "path": "rpa_replica/navtimeout.py",
+   "sha256": "277dfd8863be1b3330c4d84176673539f5a22200616567128a15fd246cc6536e",
+   "size": 5578,
+   "mtime": 1796975739
   },
   {
    "path": "rpa_replica/navwait.py",
@@ -665,9 +701,9 @@
   },
   {
    "path": "rpa_replica/recyclegate.py",
-   "sha256": "0b89a65575601b00db0ebc6fa0f9aec72b274224640feaf130d5bb9f20b4a3e7",
-   "size": 29224,
-   "mtime": 1796436635
+   "sha256": "8ff57b68c88c3c43f3a569b65d3d758f5508165b3612f4ad52445bc4027b7720",
+   "size": 29705,
+   "mtime": 1796977299
   },
   {
    "path": "rpa_replica/relax.py",
@@ -1739,7 +1775,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612110219,
+ "min_build": 202612111620,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1750,11 +1786,11 @@
  ],
  "expires": "2027-03-11",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.39.exe.enc",
-  "sha256": "bf73a739b82e9b2640c4046ec2cc7afab4a2230998d23c00a4d200bcfdec5e94",
-  "size": 55625062,
-  "version": "2.16.39",
-  "build": 202612110219
+  "path": "setup/BOSS-Setup-v2.16.41.exe.enc",
+  "sha256": "40adefa9274d5396813b458f29a04236bdecae2f89a1955be4c2798b3b2be479",
+  "size": 55651737,
+  "version": "2.16.41",
+  "build": 202612111620
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1762,6 +1798,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "f6e528cd805885356d530731a9f9dd56a89b8622f6716dfae82693add395c644716c36022025076e71c6f0e09b2aa1175022eb8baa03b0c0f8ca2cf2da41050c",
- "sig": "3e6fc03571064c933b786507588b8fcd3c497441293110c431640bbc9821af2d"
+ "sig_ed": "4dfa29fb764d044fea559cb15ac3d158970aa905c7ffbe2a41c34a3ff9792536d86c7dde014ca664c810fddf177d65b17c6474a526e157e64bb3d5ffa8ae1206",
+ "sig": "f1a33d33fd685fb11c4bb97b8ef02f9aecce43de5ce46e217a3fd6e21e259a77"
 }

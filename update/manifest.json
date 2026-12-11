@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.41",
- "build": 202612111620,
+ "version": "2.16.42",
+ "build": 202612111637,
  "patch_stamp": "940b4e07",
  "patches": 137,
- "created_at": "2026-12-11 16:31:13",
+ "created_at": "2026-12-11 16:39:09",
  "host": "Win10-2026JPCXK",
- "notes": "2.16.41：筛选/换新按本岗招呼数收敛 —— 本岗还没打出第 1 个招呼时，岗尾不因年龄/内存换新，也不点筛选重建/切页签/F5/重启；打够招呼后仍按原保养线执行。判定理由写全 + 口径异常断言；第 28 步顶部岗位名核对 3 秒硬超时；含筛选择闸/枯竭岗闭锁/批次账补记/HUD 真跑计数。词表/阈值/判定/筛选条件未改。",
+ "notes": "2.16.42：修正安装器版本标签（v2.16.41 的 exe 仍打印 2.16.39 / install_state 写 2.16.39，payload 实际是 2.16.41）。代码内容与 2.16.41 相同：筛选/换新按本岗招呼数收敛，本岗未打出第 1 个招呼时不因年龄/内存换新，也不点筛选重建/切页签/F5/重启；判定理由写全 + 口径异常断言；第 28 步顶部岗位名核对 3 秒硬超时；含筛选择闸/枯竭岗闭锁/批次账补记/HUD 真跑计数。词表/阈值/判定/筛选条件未改。",
  "files": [
   {
    "path": "boot.pyw",
@@ -1775,7 +1775,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612111620,
+ "min_build": 202612111637,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1786,11 +1786,11 @@
  ],
  "expires": "2027-03-11",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.41.exe.enc",
-  "sha256": "40adefa9274d5396813b458f29a04236bdecae2f89a1955be4c2798b3b2be479",
-  "size": 55651737,
-  "version": "2.16.41",
-  "build": 202612111620
+  "path": "setup/BOSS-Setup-v2.16.42.exe.enc",
+  "sha256": "4a0a60191956aaa71800813bef144db56b1e4cbaf0dd8f7ff315372db5b8a002",
+  "size": 55650469,
+  "version": "2.16.42",
+  "build": 202612111637
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1798,6 +1798,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "4dfa29fb764d044fea559cb15ac3d158970aa905c7ffbe2a41c34a3ff9792536d86c7dde014ca664c810fddf177d65b17c6474a526e157e64bb3d5ffa8ae1206",
- "sig": "f1a33d33fd685fb11c4bb97b8ef02f9aecce43de5ce46e217a3fd6e21e259a77"
+ "sig_ed": "7e4716b90c77527c9197c1d54e44125dda849b5fe76c8889003cd4f846bef59594417d3dfb26e7502a23aef5053403eb261162808abffe0f9fc6f3c1034ca307",
+ "sig": "418f564383a2cb15d34ac7582472f9b78f4b5f45a158f16895c083670d565893"
 }

@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.42",
- "build": 202612111637,
- "patch_stamp": "940b4e07",
+ "version": "2.16.43",
+ "build": 202612122020,
+ "patch_stamp": "bad55a20",
  "patches": 137,
- "created_at": "2026-12-11 16:39:09",
+ "created_at": "2026-12-12 20:25:54",
  "host": "Win10-2026JPCXK",
- "notes": "2.16.42：修正安装器版本标签（v2.16.41 的 exe 仍打印 2.16.39 / install_state 写 2.16.39，payload 实际是 2.16.41）。代码内容与 2.16.41 相同：筛选/换新按本岗招呼数收敛，本岗未打出第 1 个招呼时不因年龄/内存换新，也不点筛选重建/切页签/F5/重启；判定理由写全 + 口径异常断言；第 28 步顶部岗位名核对 3 秒硬超时；含筛选择闸/枯竭岗闭锁/批次账补记/HUD 真跑计数。词表/阈值/判定/筛选条件未改。",
+ "notes": "2.16.43：修筛完就重启。刚设完筛选/切岗时列表重绘，UIA 短暂只读出 3 条字，旧逻辑立刻杀客户端重开，回来又选岗重设筛选。现在本岗 0 招呼先等窗口画完（默认 12 秒）再判死活，恢复就不重启；招呼闸同样先等再判。已打过招呼的岗中卡死维持原判。词表/阈值/判定/筛选未改。",
  "files": [
   {
    "path": "boot.pyw",
@@ -335,9 +335,9 @@
   },
   {
    "path": "rpa_replica/greetrestart.py",
-   "sha256": "47c40bb608673e1dd859dffab226c0368b8e0580792eee8a7da9b8443d94ff7b",
-   "size": 7850,
-   "mtime": 1796976889
+   "sha256": "a9c46159e8043a5005a0d2f9e6fd8c95f7fa8315b04ece8d6d34412d37d980cd",
+   "size": 8689,
+   "mtime": 1797077161
   },
   {
    "path": "rpa_replica/hudcalm.py",
@@ -701,9 +701,9 @@
   },
   {
    "path": "rpa_replica/recyclegate.py",
-   "sha256": "8ff57b68c88c3c43f3a569b65d3d758f5508165b3612f4ad52445bc4027b7720",
-   "size": 29705,
-   "mtime": 1796977299
+   "sha256": "e70679ded8fd959ac9fc1f968be4b714d05b5acc4629fb2da98441c40a5a7718",
+   "size": 31939,
+   "mtime": 1797077494
   },
   {
    "path": "rpa_replica/relax.py",
@@ -1775,7 +1775,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612111637,
+ "min_build": 202612122020,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1784,13 +1784,13 @@
   "https://ghproxy.net/https://raw.githubusercontent.com/hujitian/boss-update-mirror/main/update",
   "https://cdn.jsdelivr.net/gh/hujitian/boss-update-mirror@main/update"
  ],
- "expires": "2027-03-11",
+ "expires": "2027-03-12",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.42.exe.enc",
-  "sha256": "4a0a60191956aaa71800813bef144db56b1e4cbaf0dd8f7ff315372db5b8a002",
-  "size": 55650469,
-  "version": "2.16.42",
-  "build": 202612111637
+  "path": "setup/BOSS-Setup-v2.16.43.exe.enc",
+  "sha256": "b312f7412eb205c1e22f36f5bb0940e901c00309a32f7aa06bbf3b7aaa5e6ffc",
+  "size": 55652042,
+  "version": "2.16.43",
+  "build": 202612122020
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1798,6 +1798,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "7e4716b90c77527c9197c1d54e44125dda849b5fe76c8889003cd4f846bef59594417d3dfb26e7502a23aef5053403eb261162808abffe0f9fc6f3c1034ca307",
- "sig": "418f564383a2cb15d34ac7582472f9b78f4b5f45a158f16895c083670d565893"
+ "sig_ed": "bf8d63df1a976a45ba6e25d2ba694a0512aebf6344f7911ed7cb6301a7726c41fa076e3714c5b37a78716e2fd17e0d5945c2394a89d57dd9f48dffac55c62602",
+ "sig": "ae076a179ea712459cb776bd606f74e5349a51f9c2044837ae0ed00124f3ea71"
 }

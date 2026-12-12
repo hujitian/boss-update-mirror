@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.43",
- "build": 202612122020,
- "patch_stamp": "bad55a20",
- "patches": 137,
- "created_at": "2026-12-12 20:25:54",
+ "version": "2.16.44",
+ "build": 202612122329,
+ "patch_stamp": "153f1fba",
+ "patches": 140,
+ "created_at": "2026-12-12 23:30:30",
  "host": "Win10-2026JPCXK",
- "notes": "2.16.43：修筛完就重启。刚设完筛选/切岗时列表重绘，UIA 短暂只读出 3 条字，旧逻辑立刻杀客户端重开，回来又选岗重设筛选。现在本岗 0 招呼先等窗口画完（默认 12 秒）再判死活，恢复就不重启；招呼闸同样先等再判。已打过招呼的岗中卡死维持原判。词表/阈值/判定/筛选未改。",
+ "notes": "2.16.44：① 上限按日+账号开批前预检，撞过就不再开批（[[STOP:LIMIT]] 平台上限、今日剩余 0；买加油包用 BOSS_LIMIT_OVERRIDE=1 放行）；② 每岗记可见/已判/新增，零新增不计完成，连续 2 岗零新增按今日可判池已尽收工，机械失败不计；③ 重启护栏带齐无障碍参数、清影子客户端、60 秒起不来就停批并留快照；含 2.16.43 的筛完先等窗口画完再判。词表/阈值/判定/筛选未改。",
  "files": [
   {
    "path": "boot.pyw",
@@ -107,9 +107,9 @@
   },
   {
    "path": "rpa_replica/bootstrap.py",
-   "sha256": "0381ac49a3de0b6c46523eb45923bf3be8c009b8a60114858e67271b9ae5bd2f",
-   "size": 150347,
-   "mtime": 1796976909
+   "sha256": "28ad2dc7ca8fdcda0311c6be36754eb4080519f158fc09898cc0928540fb3824",
+   "size": 151236,
+   "mtime": 1797088825
   },
   {
    "path": "rpa_replica/brandicon.py",
@@ -406,6 +406,18 @@
    "mtime": 1796976055
   },
   {
+   "path": "rpa_replica/launchguard.py",
+   "sha256": "ffc5d2615302ed75d4d697e6b0cc7a0e0b7a0058b1351d9c0551f872e4c35fe6",
+   "size": 8444,
+   "mtime": 1797088769
+  },
+  {
+   "path": "rpa_replica/limitstate.py",
+   "sha256": "ff276414737a2731df6eb82304531329239ea8d35e1ec7726d8c684766fe7080",
+   "size": 6335,
+   "mtime": 1797080210
+  },
+  {
    "path": "rpa_replica/liveread.py",
    "sha256": "cfec87570a963efbde41ec198e3c9ca2d159694f1251674472f719aba02497a6",
    "size": 11407,
@@ -659,9 +671,9 @@
   },
   {
    "path": "rpa_replica/quota.py",
-   "sha256": "274b2bd13810838e4ced296a3a38905a08046bfaf6a0d9179b52c0e597215d41",
-   "size": 21465,
-   "mtime": 1796151411
+   "sha256": "6d236327f52c2e1c9bcedcb443754033cf2e7cfb9c4cffb6bdf55df12638b579",
+   "size": 21629,
+   "mtime": 1797088880
   },
   {
    "path": "rpa_replica/quotafill.py",
@@ -974,6 +986,12 @@
    "sha256": "3d269bd552dd4c7339879967f4db4dc82c7b762d95fb2bb22909d755bdfb7b57",
    "size": 8954,
    "mtime": 1796436749
+  },
+  {
+   "path": "rpa_replica/zeropool.py",
+   "sha256": "a15bf8d8e1f6e0d4a897c9dc230bac35ad8fa79730861038a727452516a1fe5e",
+   "size": 7964,
+   "mtime": 1797080318
   },
   {
    "path": "tools/doctor.py",
@@ -1775,7 +1793,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612122020,
+ "min_build": 202612122329,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1786,11 +1804,11 @@
  ],
  "expires": "2027-03-12",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.43.exe.enc",
-  "sha256": "b312f7412eb205c1e22f36f5bb0940e901c00309a32f7aa06bbf3b7aaa5e6ffc",
-  "size": 55652042,
-  "version": "2.16.43",
-  "build": 202612122020
+  "path": "setup/BOSS-Setup-v2.16.44.exe.enc",
+  "sha256": "3c0259f5ba9c264c1b1f4f13e2d8b5785ad66ad59ec4589b1a1345e6caaa84ea",
+  "size": 55660441,
+  "version": "2.16.44",
+  "build": 202612122329
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1798,6 +1816,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "bf8d63df1a976a45ba6e25d2ba694a0512aebf6344f7911ed7cb6301a7726c41fa076e3714c5b37a78716e2fd17e0d5945c2394a89d57dd9f48dffac55c62602",
- "sig": "ae076a179ea712459cb776bd606f74e5349a51f9c2044837ae0ed00124f3ea71"
+ "sig_ed": "7f5d6cced114845c062bd791812febe03a10e8fbc30b41c44bad7dad27acd1b60d9d56ecd1aa1eec6e22dfa0da8b172a041e436becf36975a29f690a83cb810b",
+ "sig": "c0777370bd0ffe2f769421313e3b239e40e97f4c384b6d6f0007ff3fed1caf5c"
 }

@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.45",
- "build": 202612140225,
- "patch_stamp": "6edab93d",
+ "version": "2.16.47",
+ "build": 202612140458,
+ "patch_stamp": "e5e76413",
  "patches": 146,
- "created_at": "2026-12-14 02:45:06",
+ "created_at": "2026-12-14 04:59:43",
  "host": "Win10-2026JPCXK",
- "notes": "2.16.45: filter window maximize + UIA transient retry + age pre-read skip",
+ "notes": "",
  "files": [
   {
    "path": "boot.pyw",
@@ -53,9 +53,9 @@
   },
   {
    "path": "rpa_replica/agedrift.py",
-   "sha256": "92b8eea2349ffdbdd85af74843f1c89514e65c845648d57cbc5278d523855618",
-   "size": 136854,
-   "mtime": 1797185983
+   "sha256": "ad20a32fcfcbc51966c7807e4b60f2b9dab6c6c58460aa305db250abb83605fe",
+   "size": 137247,
+   "mtime": 1797188268
   },
   {
    "path": "rpa_replica/ageinput.py",
@@ -233,9 +233,9 @@
   },
   {
    "path": "rpa_replica/dpiadapt.py",
-   "sha256": "f9adfacd7120629635954ccc870ad5ba277227021e66993d4307bb382ebaff97",
-   "size": 17555,
-   "mtime": 1796032583
+   "sha256": "ca67ce7efd4276614732356e39e593059d175761ccfbb42afd08b00907544bd1",
+   "size": 19261,
+   "mtime": 1797188284
   },
   {
    "path": "rpa_replica/dropsafe.py",
@@ -455,9 +455,9 @@
   },
   {
    "path": "rpa_replica/majorcat.py",
-   "sha256": "13249b5e2771c9bfe98bc44c9a0333bae34486e8d4693369c56a9bf91fb228b7",
-   "size": 17839,
-   "mtime": 1797097448
+   "sha256": "6681d13fdc1727e1fcf3583c44331ee1e4e2d754ff5fda39fb0aee6f74105a0a",
+   "size": 22967,
+   "mtime": 1797193836
   },
   {
    "path": "rpa_replica/majorcommit.py",
@@ -671,9 +671,9 @@
   },
   {
    "path": "rpa_replica/profpick.py",
-   "sha256": "992640e8728f685e7eaa05735e53eba50705c7ae1f15836d3f324ea4ad1bfa8c",
-   "size": 68974,
-   "mtime": 1797173151
+   "sha256": "bf4c4cfb6582e5af3cdadd26b4934fee20e46b8360a180313d7059de05325932",
+   "size": 73077,
+   "mtime": 1797195261
   },
   {
    "path": "rpa_replica/quiet.py",
@@ -1859,7 +1859,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612140225,
+ "min_build": 202612140458,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1870,11 +1870,11 @@
  ],
  "expires": "2027-03-14",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.45.exe.enc",
-  "sha256": "1f0351076fd3d91e387e9fcee77e004be1eda6e2f3bca2416b64123d55d7d9da",
-  "size": 55742441,
-  "version": "2.16.45",
-  "build": 202612140225
+  "path": "setup/BOSS-Setup-v2.16.47.exe.enc",
+  "sha256": "9873be88fcdea73de1ea008887612a874690c7bd989a46e95273421bf991fe4c",
+  "size": 55746536,
+  "version": "2.16.47",
+  "build": 202612140458
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1882,6 +1882,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "989fd2baf57a217506cfba34176f37d3ac8ff964e5bf5625fcf3e37ed91495d5d617713161e7e61fa8da6e68286acf09b12ef394152605f3a5893721f2a8140c",
- "sig": "eb5dc4f504a845a5a1ab794b742b72814b44ffe2782c0d870a94184561be7fff"
+ "sig_ed": "6db34c02ec0670eb7dce1335461d0ee43af10e590ec2caad7b460eedf6e2a73ed2d8aa23b8c17c1706abf499c817f83b111ce52468ae9d328148a82a1f2a2205",
+ "sig": "69fcd2654e7c89c5f99bc5e4a492803f2868bc9facd42f33c6448c6e2cbe271a"
 }

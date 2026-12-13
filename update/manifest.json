@@ -5,7 +5,7 @@
  "build": 202612140225,
  "patch_stamp": "6edab93d",
  "patches": 146,
- "created_at": "2026-12-14 02:25:46",
+ "created_at": "2026-12-14 02:45:06",
  "host": "Win10-2026JPCXK",
  "notes": "2.16.45: filter window maximize + UIA transient retry + age pre-read skip",
  "files": [
@@ -1871,8 +1871,8 @@
  "expires": "2027-03-14",
  "installer": {
   "path": "setup/BOSS-Setup-v2.16.45.exe.enc",
-  "sha256": "23f732516a06b4e28990102537211a4ecb206c586814bafe22a5f1a967573768",
-  "size": 55743159,
+  "sha256": "1f0351076fd3d91e387e9fcee77e004be1eda6e2f3bca2416b64123d55d7d9da",
+  "size": 55742441,
   "version": "2.16.45",
   "build": 202612140225
  },
@@ -1882,6 +1882,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "66e842972084038a887c747e9bed84b332a3644f9b0566aaf5b64207aed8acd0e52a9c562c32aba0a3255bd4e3665873d7e7e9f72cff0c70395a4e8d4fe4f706",
- "sig": "79e4c8eb617d3f4087b58eef5416a8e2a68b2307d6839c5a0f4fb040006a31f9"
+ "sig_ed": "989fd2baf57a217506cfba34176f37d3ac8ff964e5bf5625fcf3e37ed91495d5d617713161e7e61fa8da6e68286acf09b12ef394152605f3a5893721f2a8140c",
+ "sig": "eb5dc4f504a845a5a1ab794b742b72814b44ffe2782c0d870a94184561be7fff"
 }

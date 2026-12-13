@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.44",
- "build": 202612122329,
- "patch_stamp": "153f1fba",
- "patches": 140,
- "created_at": "2026-12-12 23:30:30",
+ "version": "2.16.45",
+ "build": 202612140225,
+ "patch_stamp": "6edab93d",
+ "patches": 146,
+ "created_at": "2026-12-14 02:25:46",
  "host": "Win10-2026JPCXK",
- "notes": "2.16.44：① 上限按日+账号开批前预检，撞过就不再开批（[[STOP:LIMIT]] 平台上限、今日剩余 0；买加油包用 BOSS_LIMIT_OVERRIDE=1 放行）；② 每岗记可见/已判/新增，零新增不计完成，连续 2 岗零新增按今日可判池已尽收工，机械失败不计；③ 重启护栏带齐无障碍参数、清影子客户端、60 秒起不来就停批并留快照；含 2.16.43 的筛完先等窗口画完再判。词表/阈值/判定/筛选未改。",
+ "notes": "2.16.45: filter window maximize + UIA transient retry + age pre-read skip",
  "files": [
   {
    "path": "boot.pyw",
@@ -35,9 +35,9 @@
   },
   {
    "path": "rpa_replica/acctpost.py",
-   "sha256": "532e09dc8bd26326e46825a8349eaa16cd51f16ad69b9c83f8afe2863d9922b5",
-   "size": 24150,
-   "mtime": 1796616802
+   "sha256": "0ea6bd1cf19b480daaf955614f876381c0b5c82cbf63cba61efc804653e82298",
+   "size": 35301,
+   "mtime": 1797111498
   },
   {
    "path": "rpa_replica/acctscope.py",
@@ -53,15 +53,15 @@
   },
   {
    "path": "rpa_replica/agedrift.py",
-   "sha256": "b51fdb1018fc550c600d61e0de96446433e63bf17018a143dff9368a8973eab2",
-   "size": 95419,
-   "mtime": 1796930539
+   "sha256": "92b8eea2349ffdbdd85af74843f1c89514e65c845648d57cbc5278d523855618",
+   "size": 136854,
+   "mtime": 1797185983
   },
   {
    "path": "rpa_replica/ageinput.py",
-   "sha256": "da2bf85ed62c0303f3ab7c2181235fa40ffcf7d6eb8f3ad8da1016d0da42c57a",
-   "size": 9841,
-   "mtime": 1796398463
+   "sha256": "c164fb401e99e6c9bd6c7820c7247e034cd1dcc4c043dba1e8b7a1766f87c048",
+   "size": 9798,
+   "mtime": 1797133987
   },
   {
    "path": "rpa_replica/ageslider.py",
@@ -83,21 +83,21 @@
   },
   {
    "path": "rpa_replica/batchbook.py",
-   "sha256": "be05d46b69f2bf78e92a7caa8449c75d6a6e66f53d9a926a7449a73811f64312",
-   "size": 11854,
-   "mtime": 1796955812
+   "sha256": "d8544710461e4821aeb27d160b07d93519d0652e1e3ad82075cdc21772881706",
+   "size": 14217,
+   "mtime": 1797127769
   },
   {
    "path": "rpa_replica/batchguard.py",
-   "sha256": "3ac1705cb06db3bd09c6566635f6b85d4bc9fff50287774f1d7fb401fbb9667d",
-   "size": 11537,
-   "mtime": 1795959843
+   "sha256": "f7856c0a79e2ffe4f4d71c7282d22693a08aea846c6885e98aa59a9016943021",
+   "size": 11987,
+   "mtime": 1797131170
   },
   {
    "path": "rpa_replica/batchship.py",
-   "sha256": "36eb958ec8361aa9fa0a979b75999783073481e695548b7f58774c5c0491a8cd",
-   "size": 22900,
-   "mtime": 1796641825
+   "sha256": "87d2ad621372520a5ae536cc0c5faec6f41ab110d920c6ac368dd77cdb8c0280",
+   "size": 23575,
+   "mtime": 1797128298
   },
   {
    "path": "rpa_replica/bigbatch.py",
@@ -107,9 +107,9 @@
   },
   {
    "path": "rpa_replica/bootstrap.py",
-   "sha256": "28ad2dc7ca8fdcda0311c6be36754eb4080519f158fc09898cc0928540fb3824",
-   "size": 151236,
-   "mtime": 1797088825
+   "sha256": "216fcaf511408c593362565a5cbc9ea1b9b0ed5983771ed76bee2a8c6e66691c",
+   "size": 156256,
+   "mtime": 1797186059
   },
   {
    "path": "rpa_replica/brandicon.py",
@@ -227,9 +227,9 @@
   },
   {
    "path": "rpa_replica/docroot.py",
-   "sha256": "9d5be558b30b4792f983cca2b0f45f37a3ab3af35dee368eee41405da760a373",
-   "size": 26215,
-   "mtime": 1796928925
+   "sha256": "50e123fae6c3189bf845a03ecb64b78dd4bfa9cea5e6049beb55d747ef5dc6af",
+   "size": 26316,
+   "mtime": 1797133829
   },
   {
    "path": "rpa_replica/dpiadapt.py",
@@ -245,9 +245,9 @@
   },
   {
    "path": "rpa_replica/dupkey.py",
-   "sha256": "eed74768e372fc5b474be65fa7fa5a214ba721cc6c7105b034b407deb6134136",
-   "size": 20351,
-   "mtime": 1795819990
+   "sha256": "1eb7350d1d42eed5ad1cb269ec75bdd124b1a754b4caa49361a9351ef479f7d7",
+   "size": 28518,
+   "mtime": 1797098565
   },
   {
    "path": "rpa_replica/endurance.py",
@@ -257,9 +257,9 @@
   },
   {
    "path": "rpa_replica/failproof.py",
-   "sha256": "17688ef3edb3814da51e71fd1af4627def5f35d5849ecb6547fa468bebfb1285",
-   "size": 30860,
-   "mtime": 1796925206
+   "sha256": "a08e4d821ec15e8df6d8242564db511635ee81ebd1231c83879ca610c44fbe1f",
+   "size": 33514,
+   "mtime": 1797128756
   },
   {
    "path": "rpa_replica/fastblank.py",
@@ -275,9 +275,9 @@
   },
   {
    "path": "rpa_replica/filtergate.py",
-   "sha256": "f7c2db28287e52911944f29462314b9f5519c59d9c0fa912f7ea4ed8ade287d8",
-   "size": 17611,
-   "mtime": 1796956005
+   "sha256": "8a10b4d3155f49283bc23f7344b90492e04adb6a4d6e2ae019dd975a276d47da",
+   "size": 32631,
+   "mtime": 1797133886
   },
   {
    "path": "rpa_replica/filterguard.py",
@@ -290,6 +290,12 @@
    "sha256": "05a6f5e28e50187a6d5b26038ba92ecada98520b82ac51c5fa68ee470cce07d0",
    "size": 9346,
    "mtime": 1796303810
+  },
+  {
+   "path": "rpa_replica/filterrecover.py",
+   "sha256": "bf08a00cfd7574d6a1997ddc6e2cf334813c6dc7ea92de973947565fccc30913",
+   "size": 11942,
+   "mtime": 1797185960
   },
   {
    "path": "rpa_replica/filtertrace.py",
@@ -311,9 +317,9 @@
   },
   {
    "path": "rpa_replica/gainstop.py",
-   "sha256": "4b25a05f00b5690541c0159199fe98883894112cb279ad3c16b71d2f584dd952",
-   "size": 26150,
-   "mtime": 1795959341
+   "sha256": "05c838f67821fa78e21b718b70862005cad05a2055ba60197cc5355e1d8e1367",
+   "size": 26600,
+   "mtime": 1797129194
   },
   {
    "path": "rpa_replica/gatelog.py",
@@ -335,9 +341,9 @@
   },
   {
    "path": "rpa_replica/greetrestart.py",
-   "sha256": "a9c46159e8043a5005a0d2f9e6fd8c95f7fa8315b04ece8d6d34412d37d980cd",
-   "size": 8689,
-   "mtime": 1797077161
+   "sha256": "5a8d363e0b7b6a55c05c4d1e9dd200d5fe137ed431b3e8ed3c4278a9508beac6",
+   "size": 8933,
+   "mtime": 1797098658
   },
   {
    "path": "rpa_replica/hudcalm.py",
@@ -347,15 +353,21 @@
   },
   {
    "path": "rpa_replica/hudstage.py",
-   "sha256": "60557d8a126e8d4580345255863b33dbbcd7cfde669bba8832628b00f45abc3d",
-   "size": 20574,
-   "mtime": 1796798731
+   "sha256": "17272f154d2ecb50e9ac76488f1674c4150636dc5793e1b347935c61253c7e99",
+   "size": 25585,
+   "mtime": 1797093626
   },
   {
    "path": "rpa_replica/icon_data.py",
    "sha256": "7e4d915c7ce793690878b6446ddd89fc2960a2a6cf58ada58662d50bd4ed0e25",
    "size": 66131,
    "mtime": 1796097328
+  },
+  {
+   "path": "rpa_replica/inputfix.py",
+   "sha256": "20b8add6255230bcd88e647f48010df99201316aa4c1a880b6967f763ca59bd6",
+   "size": 7150,
+   "mtime": 1797166312
   },
   {
    "path": "rpa_replica/inputgate.py",
@@ -400,6 +412,12 @@
    "mtime": 1796975185
   },
   {
+   "path": "rpa_replica/kwgate.py",
+   "sha256": "a0e71d0a4b6c5f8dfc47ee1ea8c44d3534faa0c9ae701cf0d9e0cf8ddb48b0eb",
+   "size": 18942,
+   "mtime": 1797112911
+  },
+  {
    "path": "rpa_replica/kwhy.py",
    "sha256": "8541cb3149eefd14355a00de35afb3ffb7157af736c1bb693198424a1102e603",
    "size": 5950,
@@ -431,21 +449,21 @@
   },
   {
    "path": "rpa_replica/longrun.py",
-   "sha256": "4c3533a8269dc3208762d8ef30e5a0a6d8e059820d4c83ea5e98a5b4493cc8bd",
-   "size": 11603,
-   "mtime": 1796039813
+   "sha256": "442c5357824bb1d5911b3d430a28fabe92aedc7794cdaa4c5db102a8f4da1e16",
+   "size": 11992,
+   "mtime": 1797130833
   },
   {
    "path": "rpa_replica/majorcat.py",
-   "sha256": "ccaeffebaa44a08373da26c82eebf7df4189a7e2ecfe4eeb34eb742fbbd1d0ea",
-   "size": 17539,
-   "mtime": 1796576475
+   "sha256": "13249b5e2771c9bfe98bc44c9a0333bae34486e8d4693369c56a9bf91fb228b7",
+   "size": 17839,
+   "mtime": 1797097448
   },
   {
    "path": "rpa_replica/majorcommit.py",
-   "sha256": "79b92c0bfcad4750b2f8a9c77e59c594d8071da3659bb7b2b2c2a26fcd5de4f2",
-   "size": 47782,
-   "mtime": 1796798754
+   "sha256": "0e5e2a54f5efc40813d8b34dff24910dc3942cb5b0868d45927dcf5ad55ac326",
+   "size": 51268,
+   "mtime": 1797173140
   },
   {
    "path": "rpa_replica/monitorfix.py",
@@ -533,9 +551,9 @@
   },
   {
    "path": "rpa_replica/ocrpool.py",
-   "sha256": "3ecbf7697a045283e0f5acb413507a561cfe0b0360713d4f4408bf59afb9851f",
-   "size": 13562,
-   "mtime": 1796794661
+   "sha256": "6ca1af50e9fb4877261f0b91c8adf104c8a52540fd73d1c1fd344861ca4bdd80",
+   "size": 13794,
+   "mtime": 1797112218
   },
   {
    "path": "rpa_replica/onlinecal.py",
@@ -563,15 +581,15 @@
   },
   {
    "path": "rpa_replica/panelfast.py",
-   "sha256": "b3f2d96e66186c8d0547aef1a946362928857330b231933ceb299d9a1eade5b8",
-   "size": 8223,
-   "mtime": 1796615277
+   "sha256": "278b7ec38fe522b0a98c23b5aeba22c2ae7de436ceb4ba022d2eb207a94eec3a",
+   "size": 9739,
+   "mtime": 1797098693
   },
   {
    "path": "rpa_replica/patchaudit.py",
-   "sha256": "1ff0ff8adb70ff3311f4f902f21d45cea2d913d7d1102ac685d99c454f69118f",
-   "size": 6856,
-   "mtime": 1796755125
+   "sha256": "deddce8e3b8db3b3e36fd0e63366c4d7a2c2e6934c2d5d7c7ad5241411334559",
+   "size": 7834,
+   "mtime": 1797112439
   },
   {
    "path": "rpa_replica/patchutil.py",
@@ -599,9 +617,9 @@
   },
   {
    "path": "rpa_replica/postcache.py",
-   "sha256": "34f475c9879acbfd2e71da6f9356d3e13a8d02c92648306a47a9b3c862bcd68d",
-   "size": 6999,
-   "mtime": 1795620931
+   "sha256": "e0961fbcdedcb24a3cf5af85e859daedc694086bafaeecb86d88e4487d73ef44",
+   "size": 8484,
+   "mtime": 1797111689
   },
   {
    "path": "rpa_replica/postclosed.py",
@@ -617,9 +635,9 @@
   },
   {
    "path": "rpa_replica/postguard.py",
-   "sha256": "db66d065278b15bf1bb1532a284eaeebaa7e37ded9dc0e789243b723f1c78b1a",
-   "size": 75747,
-   "mtime": 1796622037
+   "sha256": "5b9eb71e82823e7db7814f0713049efe553dc802071caf3afa48380ad13bdafc",
+   "size": 82796,
+   "mtime": 1797133179
   },
   {
    "path": "rpa_replica/postpick.py",
@@ -635,9 +653,9 @@
   },
   {
    "path": "rpa_replica/postrefresh.py",
-   "sha256": "085ae31b64475455ec9055b4befa575315722a0a518623ca88d73dc96c95735d",
-   "size": 14638,
-   "mtime": 1796639156
+   "sha256": "ede3eaae46157af393d323574d72b549c1cfc5fc3a395dad0ef807fc9fe47547",
+   "size": 17085,
+   "mtime": 1797111522
   },
   {
    "path": "rpa_replica/preflight.py",
@@ -653,9 +671,9 @@
   },
   {
    "path": "rpa_replica/profpick.py",
-   "sha256": "cbba00cf59c6e173fa2b44c560a4da06fd72d3f10f35b0488310a72a743d51d6",
-   "size": 65449,
-   "mtime": 1796720038
+   "sha256": "992640e8728f685e7eaa05735e53eba50705c7ae1f15836d3f324ea4ad1bfa8c",
+   "size": 68974,
+   "mtime": 1797173151
   },
   {
    "path": "rpa_replica/quiet.py",
@@ -677,9 +695,9 @@
   },
   {
    "path": "rpa_replica/quotafill.py",
-   "sha256": "8c62a0a747c5e4e40b122437604a747155aa4ed94408f3597833cfe48ff04b9d",
-   "size": 9697,
-   "mtime": 1796414509
+   "sha256": "138cd57d1fe890a8d4d81a9ab97742bb99b5d9a48e675bdcf64c7131da14269c",
+   "size": 10882,
+   "mtime": 1797098460
   },
   {
    "path": "rpa_replica/readposts.py",
@@ -713,15 +731,21 @@
   },
   {
    "path": "rpa_replica/recyclegate.py",
-   "sha256": "e70679ded8fd959ac9fc1f968be4b714d05b5acc4629fb2da98441c40a5a7718",
-   "size": 31939,
-   "mtime": 1797077494
+   "sha256": "e99c2720eef4315843d7ec99a77ba089dbe4e435754cedeb44207e39ccb7b62a",
+   "size": 32489,
+   "mtime": 1797098693
   },
   {
    "path": "rpa_replica/relax.py",
    "sha256": "5e248450c47b6e6fb77b6ab2df516be0d9fed22f93b7b8eb038af3a72b623a20",
    "size": 32744,
    "mtime": 1796837071
+  },
+  {
+   "path": "rpa_replica/renderfix.py",
+   "sha256": "655bda50de21cc2f5caa4d8abed936fa73dfb0eaa5734236f34042bfb0d252cb",
+   "size": 5032,
+   "mtime": 1797165969
   },
   {
    "path": "rpa_replica/restartwait.py",
@@ -731,9 +755,15 @@
   },
   {
    "path": "rpa_replica/resumejob.py",
-   "sha256": "a23061c9633f3581c0940028e26da1892f72c2151328ab1a339a10b1fd242a11",
-   "size": 18786,
-   "mtime": 1796411290
+   "sha256": "0868a7052c13fc6ae01ef40da6b0853afb6f99b21c3d0e9c15697ad94fe0e605",
+   "size": 21841,
+   "mtime": 1797134540
+  },
+  {
+   "path": "rpa_replica/resumetrust.py",
+   "sha256": "7388d8abfb25696fb800ea275267d4175d20eabef7ff48f2806076f9cf732d9c",
+   "size": 3255,
+   "mtime": 1797133606
   },
   {
    "path": "rpa_replica/revivefix.py",
@@ -749,15 +779,21 @@
   },
   {
    "path": "rpa_replica/rootfind.py",
-   "sha256": "5a4d14ebfd6abc6813003d7c7811807a8b5e2bc16d90e89b72904e1b44bce784",
-   "size": 21926,
-   "mtime": 1796534904
+   "sha256": "8a6bf4a5e7bf4d58a6a2ab726d8ef0078ff3172ac8fff51ca56fe6f506092b95",
+   "size": 24778,
+   "mtime": 1797165955
   },
   {
    "path": "rpa_replica/runsteady.py",
-   "sha256": "86405a6d961b423eb0f0c8fd83c62ab178ab96ec7a266c0e95d745edbeadc090",
-   "size": 19842,
-   "mtime": 1796414509
+   "sha256": "5951c04d303a21ac8959632c21199c7647881b1eafdf540122f3d14e628fc346",
+   "size": 20245,
+   "mtime": 1797134587
+  },
+  {
+   "path": "rpa_replica/runtime_state.py",
+   "sha256": "9edf6cd15b32b337e2e7dd5cf2d34c19386c448eda77f3bb211352549b2e29a1",
+   "size": 8067,
+   "mtime": 1797128930
   },
   {
    "path": "rpa_replica/saveguard.py",
@@ -815,9 +851,9 @@
   },
   {
    "path": "rpa_replica/stallwatch.py",
-   "sha256": "f3004e7053f084dee66e8a85da46d05c24059b8d35a4a249d3d973ecd276deab",
-   "size": 20551,
-   "mtime": 1796722752
+   "sha256": "ba980c901dae8e7207fea5a3370eda3c2da135e5109977b613fc6692c67fb0a7",
+   "size": 21940,
+   "mtime": 1797130762
   },
   {
    "path": "rpa_replica/startfb.py",
@@ -827,15 +863,21 @@
   },
   {
    "path": "rpa_replica/statreport.py",
-   "sha256": "cd95b3662bf11c7d3425e240fd16c5d28796e1aa18e5435ee6516079b796c8bc",
-   "size": 29065,
-   "mtime": 1796751912
+   "sha256": "83d473c5b6d7f94f87c428ecffd99fc488c7b7e9a0f2c21a6d3409a680bacdf8",
+   "size": 29506,
+   "mtime": 1797127666
   },
   {
    "path": "rpa_replica/step19back.py",
    "sha256": "96055c620f53e7e8d5e84c249ae00e08a254701e92b81842f47e41453a5c9702",
    "size": 7325,
    "mtime": 1796397102
+  },
+  {
+   "path": "rpa_replica/stoplock.py",
+   "sha256": "f261e6b36f6e46f5d736cfdf52da75dfa8af4ec1f39f673c1da83f289ffbcd3a",
+   "size": 3894,
+   "mtime": 1797127394
   },
   {
    "path": "rpa_replica/teampush.py",
@@ -863,9 +905,9 @@
   },
   {
    "path": "rpa_replica/treeguard.py",
-   "sha256": "c9b3c9c1ead257ae8ecea65f4128cb7eb7c943b885d52c0693c8da85bbfe9dd0",
-   "size": 64179,
-   "mtime": 1796528969
+   "sha256": "683ceae558ffccdde1240038d9392b8b579bc9b387964bb29dcee45c83b79d01",
+   "size": 64697,
+   "mtime": 1797133028
   },
   {
    "path": "rpa_replica/treesnap.py",
@@ -892,6 +934,12 @@
    "mtime": 1796556888
   },
   {
+   "path": "rpa_replica/uiaguard.py",
+   "sha256": "79e3117c109cb1bb1366d274edb06f1cd6166ee69da2af25bbddaa34e1717885",
+   "size": 6264,
+   "mtime": 1797186033
+  },
+  {
    "path": "rpa_replica/uiaheal.py",
    "sha256": "d5b094ea8cfa1665577edb1219844c35e3ac5210571a33529dd0c49a4ee769db",
    "size": 14902,
@@ -905,9 +953,9 @@
   },
   {
    "path": "rpa_replica/uikit.py",
-   "sha256": "85059f8573d33124193cdbf6b0451e192324ef06c6b85bd579603b59f95e7026",
-   "size": 100868,
-   "mtime": 1796139462
+   "sha256": "60a078d10181a454912c74a4d487c38b5c728c155ca8993e478a2a9e527e64e2",
+   "size": 120708,
+   "mtime": 1797111678
   },
   {
    "path": "rpa_replica/uinav.py",
@@ -934,6 +982,12 @@
    "mtime": 1796898368
   },
   {
+   "path": "rpa_replica/verifyproof.py",
+   "sha256": "e737ce6dc0c8cb77c63a4720ee5fc7763fa404d5623a22ead658d05e6c757104",
+   "size": 4638,
+   "mtime": 1797131036
+  },
+  {
    "path": "rpa_replica/w32u.py",
    "sha256": "6f6f8937f599ff62cd4f3405c4f8abf364936844e05d634d1130ff6b6e233675",
    "size": 5094,
@@ -947,9 +1001,9 @@
   },
   {
    "path": "rpa_replica/whoami.py",
-   "sha256": "489d06af760366baec6f667eec85ffd09ca077b700506b0dc4328d1a7689d6d4",
-   "size": 61800,
-   "mtime": 1796751989
+   "sha256": "b43fbed389ff2995ca70588700a34542efc8d265c308544910692e049aeb2138",
+   "size": 63519,
+   "mtime": 1797106904
   },
   {
    "path": "rpa_replica/winbig.py",
@@ -989,9 +1043,9 @@
   },
   {
    "path": "rpa_replica/zeropool.py",
-   "sha256": "a15bf8d8e1f6e0d4a897c9dc230bac35ad8fa79730861038a727452516a1fe5e",
-   "size": 7964,
-   "mtime": 1797080318
+   "sha256": "fcd249e297f8e25b7824d610fa31453ddc5f220207bd066ece26901db40bd7f9",
+   "size": 8441,
+   "mtime": 1797128028
   },
   {
    "path": "tools/doctor.py",
@@ -1022,6 +1076,18 @@
    "sha256": "4ef1c709d4ca6c2e67a3741ad9ba4a273771b9458e1caff3061910c5bc17ef59",
    "size": 2506,
    "mtime": 1794415746
+  },
+  {
+   "path": "tools/test_acct_isolation.py",
+   "sha256": "588ec8e1bcd304f0313da4ddf645ab06eddb0fa47ca53deb940058722544ff1b",
+   "size": 25486,
+   "mtime": 1797111906
+  },
+  {
+   "path": "tools/test_ocrpool_lazy.py",
+   "sha256": "79f65ef807edb05adad2515b7cbec7a55d346464fefaa40247c3e70f20242190",
+   "size": 9787,
+   "mtime": 1797112365
   },
   {
    "path": "tools/today_posts.py",
@@ -1793,7 +1859,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612122329,
+ "min_build": 202612140225,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1802,13 +1868,13 @@
   "https://ghproxy.net/https://raw.githubusercontent.com/hujitian/boss-update-mirror/main/update",
   "https://cdn.jsdelivr.net/gh/hujitian/boss-update-mirror@main/update"
  ],
- "expires": "2027-03-12",
+ "expires": "2027-03-14",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.44.exe.enc",
-  "sha256": "3c0259f5ba9c264c1b1f4f13e2d8b5785ad66ad59ec4589b1a1345e6caaa84ea",
-  "size": 55660441,
-  "version": "2.16.44",
-  "build": 202612122329
+  "path": "setup/BOSS-Setup-v2.16.45.exe.enc",
+  "sha256": "23f732516a06b4e28990102537211a4ecb206c586814bafe22a5f1a967573768",
+  "size": 55743159,
+  "version": "2.16.45",
+  "build": 202612140225
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1816,6 +1882,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "7f5d6cced114845c062bd791812febe03a10e8fbc30b41c44bad7dad27acd1b60d9d56ecd1aa1eec6e22dfa0da8b172a041e436becf36975a29f690a83cb810b",
- "sig": "c0777370bd0ffe2f769421313e3b239e40e97f4c384b6d6f0007ff3fed1caf5c"
+ "sig_ed": "66e842972084038a887c747e9bed84b332a3644f9b0566aaf5b64207aed8acd0e52a9c562c32aba0a3255bd4e3665873d7e7e9f72cff0c70395a4e8d4fe4f706",
+ "sig": "79e4c8eb617d3f4087b58eef5416a8e2a68b2307d6839c5a0f4fb040006a31f9"
 }

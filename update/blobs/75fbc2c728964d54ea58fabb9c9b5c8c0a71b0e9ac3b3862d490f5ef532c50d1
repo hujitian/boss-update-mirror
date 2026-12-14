@@ -1,0 +1,135 @@
+# -*- coding: utf-8 -*-
+"""winbind.py —— 换新/重启后别再死盯空壳窗（2026-11-28）。
+
+外部清单原话
+------------
+    「修换新/重启绑错 Electron 空壳窗（最高优）：枚举 boss-zhipin.exe 顶层窗口时强制
+     过滤 visible=True、标题含 "BOSS" 且宽高 > 600；等待循环每轮重枚举全部候选句柄，
+     谁先读出 >8 条 UIA 文本就立刻绑定谁，不再死盯空壳句柄干等 120 秒。」
+
+先纠一处**必须纠错**的地方（字节码注释 + 11-08 记录都在）
+--------------------------------------------------------
+「标题含 BOSS」这条判据在本项目里是**反的**：`boss_greet.find_boss_window` 的注释原文
+——「真正显示页面的那个顶层窗口标题是空字符串，而标题写着「BOSS直聘」的常常只有几十
+像素（辅助窗口），最小化时更是一排 (-32000,-32000,-31763,-31961)」。本机实测也一样：
+可见主窗 hwnd=134602 标题「BOSS直聘」，另有两个不可见的同标题空壳。
+所以补丁不按标题挑，按**可见 + 面积 + 能不能读出字**挑。
+
+本补丁做两件事
+--------------
+① `boss_window_candidates()` 结果重排：`visible` 优先 → 宽高都 ≥600 的优先 → 面积大优先。
+   不删任何候选（删了可能把某些机器上唯一可用的窗口删掉），只改顺序。
+② `wait_client_readable(cands_fn, …)`：每一轮把「调用方给的候选」和「当场重新枚举的候选」
+   合起来，新句柄立刻参与读字试探 —— 这就是「不再死盯空壳干等」；补了几个句柄会记一行。
+   真正「谁先读出 >8 条就绑谁」的判据在 `wait_client_readable` 自己里面（MIN_READABLE_TEXTS），
+   补丁只负责把新句柄喂进去，不另造一套判据。
+
+不碰：换新阈值、kill 顺序、坐标、判定、词表。回滚：删 "winbind"，或 BOSS_WINBIND=0。
+"""
+import os
+
+
+def _on(name, default="1"):
+    return str(os.environ.get(name, default)).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def install(log=print):
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        log("[绑窗] 装不上（不影响跑批）：%s" % exc)
+        return False
+    if not _on("BOSS_WINBIND"):
+        log("[绑窗] BOSS_WINBIND=0，本次不改绑窗顺序")
+        return False
+    if getattr(bg, "_wb_installed", False):
+        return True
+
+    _vis = getattr(bg, "is_window_visible", None)
+    _rect = getattr(bg, "window_rect", None)
+    orig_cands = bg.boss_window_candidates
+    glog = getattr(bg, "log", None)
+
+    def _say(level, fmt, *a):
+        for fn in (getattr(glog, level, None), getattr(glog, "info", None), log):
+            try:
+                if callable(fn):
+                    fn(fmt % a if a else fmt)
+                    return
+            except Exception:
+                continue
+
+    def _score(h):
+        vis = 0
+        w = hgt = 0
+        try:
+            if callable(_vis) and _vis(h):
+                vis = 1
+        except Exception:
+            pass
+        try:
+            if callable(_rect):
+                r = _rect(h)
+                if r:
+                    w = max(0, int(r[2]) - int(r[0]))
+                    hgt = max(0, int(r[3]) - int(r[1]))
+        except Exception:
+            pass
+        big = 1 if (w >= 600 and hgt >= 600) else 0
+        return (vis, big, w * hgt, h)
+
+    def cands():
+        try:
+            raw = [int(x) for x in (orig_cands() or [])]
+        except Exception:
+            return []
+        try:
+            order = sorted(raw, key=lambda h: _score(h)[:3], reverse=True)
+        except Exception:
+            return raw
+        if order != raw:
+            _say("debug", "[绑窗] 候选重排：%s → %s", raw, order)
+        return order
+
+    bg.boss_window_candidates = cands
+
+    orig_wait = getattr(bg, "wait_client_readable", None)
+    if orig_wait is not None:
+        def wait_client_readable(cands_fn, deadline, seconds, stop_check=None,
+                                 label="客户端"):
+            seen = {"extra": 0}
+
+            def fresh():
+                out = []
+                try:
+                    for x in (cands_fn() or []):
+                        xi = int(x)
+                        if xi not in out:
+                            out.append(xi)
+                except Exception:
+                    pass
+                try:
+                    for h in cands():
+                        if h not in out:
+                            out.append(h)
+                            seen["extra"] += 1
+                except Exception:
+                    pass
+                return out
+
+            try:
+                return orig_wait(fresh, deadline, seconds, stop_check, label)
+            finally:
+                if seen["extra"]:
+                    _say("info", "[绑窗] 这次等 %s 时补进 %d 个新句柄"
+                                 "（不再死盯换新前的旧窗口）", label, seen["extra"])
+
+        wait_client_readable.__doc__ = getattr(orig_wait, "__doc__", None)
+        wait_client_readable.__name__ = "wait_client_readable"
+        bg.wait_client_readable = wait_client_readable
+
+    bg._wb_installed = True
+    log("[绑窗] 已装：候选按「可见 › 宽高≥600 › 面积」排；等窗每轮补新句柄"
+        "（BOSS_WINBIND=0 可关）")
+    return True

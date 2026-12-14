@@ -1,0 +1,287 @@
+# -*- coding: utf-8 -*-
+"""navfast.py —— 导航/页签按名字找元素：五次遍历改一次（读速，2026-12-06）。
+
+为什么
+------
+`uinav._named`（左导航「推荐」、顶部页签「最新/推荐」、岗位选择器放宽带都走它）
+原来是**按控件类型各跑一次 `find_all`**：
+
+    for ct in ("Hyperlink", "Text", "Button", "ListItem", "TabItem"):
+        els = _find_all(win, ct)          # 每一遍都把整棵树走一次
+
+2026-12-06 实机实测（活树 273 后代 / 253 个目标元素）：
+
+    find_all(Hyperlink) 0.236s   find_all(Text) 0.252s   find_all(Button) 0.224s
+    find_all(ListItem)  0.231s   find_all(TabItem) 0.225s      → 五遍合计 1.168s
+    逐个读 .name（253 个）0.050s   逐个读 .rect 0.074s
+
+也就是**一次 `_named` ≈ 1.22s**，跟操作者说的「程序反应过慢 / 1.2~1.6s」对上。
+代价全在「走五遍树」上，跟结果条数无关（uia.py 里 2026 年的注释也写了
+「一遍固定 1.4~2.5 秒，跟树大小成正比」）。
+
+这个补丁做什么
+--------------
+用 `uia.Automation._or_condition` 把五种控件**拼成一条 OR 条件**，
+走 `Element.find_all_cond(cond)` —— **一遍树拿齐五类**：
+
+    find_all_cond(OR 五类) 0.267s（253 个元素，跟五遍合计的 253 个一模一样）
+    + 逐个读 .name 0.050s  →  一次 `_named` ≈ 0.32s（3.8 倍）
+
+判据**一个字节都不改**：还是「名字 `.strip()` 后精确相等 → 矩形 20≤w≤640 / 12≤h≤160
+→ 可选 box 位置过滤 → 取面积最小的那个」。实测四种做法对
+「推荐 / 消息 / 最新 / 打招呼」选中的元素 rect 完全一致。
+
+拼不出条件（老 uia、没有 `_auto`、没有 `find_all_cond`、条件抛异常、FindAll 抛异常）
+→ **原样退回 `uinav._named` / `uinav._selector_fallback`**，绝不因为提速把路堵死。
+
+不做的事
+--------
+不发任何鼠标键盘输入、不点界面、不动窗口、不抢前台、不锁屏、不杀进程、不重开客户端、
+不碰登录态/验证码、不改词表/阈值/次数/节奏、不改「选哪个元素」的判据。
+唯一的行为差异：面积**完全相等**的两个候选，原版按「控件类型先后」取第一个，
+本版按「树里出现的先后」取第一个（面积不等时选中的元素完全相同）。
+
+闸门与回滚
+----------
+  · `BOSS_NAVFAST=0` 整个不装；删 `bootstrap.PATCHES` 里的 "navfast" 同效。
+  · `BOSS_COND_RELEASE=0`（uia.py 自己的开关）不释放中间条件 —— 会漏 COM 对象，默认开。
+"""
+import os
+
+STATE = {
+    "named_calls": 0,        # _named 被调几次
+    "named_single": 0,       # 其中走「一次遍历」几次
+    "named_fallback": 0,     # 其中退回原版几次
+    "sel_calls": 0,          # _selector_fallback 被调几次
+    "sel_single": 0,
+    "sel_fallback": 0,
+    "els": 0,                # 一次遍历收回多少元素（累计）
+    "cond_err": 0,           # 拼条件 / 跑 FindAll 抛了几次
+    "released": 0,           # 释放了多少个中间条件
+    "last_err": "",
+}
+
+_LOG = [None]
+_ORIG = {"named": None, "sel": None}
+
+
+def _on(name, default=True):
+    v = os.environ.get(name)
+    if v is None:
+        return bool(default)
+    return str(v).strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def _say(msg, *a):
+    log = _LOG[0]
+    try:
+        text = (msg % a) if a else msg
+    except Exception:
+        text = str(msg)
+    for fn in (getattr(log, "info", None), log if callable(log) else None):
+        try:
+            if fn is not None:
+                fn(text)
+                return
+        except Exception:
+            continue
+
+
+def report():
+    return dict(STATE)
+
+
+# ------------------------------------------------------------------ 一次遍历
+def _find_types_once(win, types):
+    """一次遍历拿齐多种控件；拼不出条件 / 读抛 → None（调用方退回原路）。
+
+    条件由 `uia.Automation._prop_condition` + `_or_condition` 拼，
+    跑 `Element.find_all_cond`。中间条件用完就 Release（`CreateOrCondition`
+    会给子条件各 AddRef 一份，我们自己那份该放手，否则每次漏 2(N-1) 个 COM 对象）。
+    """
+    try:
+        from . import uia
+    except Exception:
+        return None
+    auto = getattr(win, "_auto", None)
+    fn = getattr(win, "find_all_cond", None)
+    if auto is None or not callable(fn):
+        return None
+    owned = []
+    try:
+        cond = None
+        for ct in types:
+            c = auto._prop_condition(uia.PID_CONTROLTYPE,
+                                     uia._variant_int(uia._ct(ct)))
+            owned.append(c)
+            if cond is None:
+                cond = c
+            else:
+                merged = auto._or_condition(cond, c)
+                owned.append(merged)
+                cond = merged
+        if cond is None:
+            return None
+        return list(fn(cond) or [])
+    except Exception as exc:
+        STATE["cond_err"] += 1
+        STATE["last_err"] = "%s: %s" % (type(exc).__name__, exc)
+        return None
+    finally:
+        if getattr(uia, "_COND_RELEASE", True):
+            for p in owned:
+                try:
+                    uia._release(p)
+                    STATE["released"] += 1
+                except Exception:
+                    pass
+
+
+def _rect_of(el):
+    """元素的屏幕矩形；失效/读不到返回 None（同 uinav._rect 的口径）。"""
+    try:
+        r = el.rect
+        return (int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------------------ _named
+def _make_named(orig):
+    def _named(self, name, box=None, types=("Hyperlink", "Text", "Button",
+                                            "ListItem", "TabItem")):
+        STATE["named_calls"] += 1
+        try:
+            win = self.loc.window()
+        except Exception:
+            return None, None
+        els = _find_types_once(win, types)
+        if els is None:
+            STATE["named_fallback"] += 1
+            return orig(self, name, box, types)
+        STATE["named_single"] += 1
+        STATE["els"] += len(els)
+        best = None
+        best_area = 0
+        for e in els:
+            try:
+                nm = (getattr(e, "name", "") or "").strip()
+                if nm != name:
+                    continue
+                r = _rect_of(e)
+                if not r:
+                    continue
+                w, h = r[2] - r[0], r[3] - r[1]
+                if w < 20 or h < 12 or w > 640 or h > 160:
+                    continue
+                if box is not None and not box(r):
+                    continue
+                area = w * h
+                if best is None or area < best_area:
+                    best, best_area = e, area
+            except Exception:
+                continue
+        if best is None:
+            return None, None
+        return best, _rect_of(best)
+
+    _named.__name__ = "_named"
+    _named.__doc__ = getattr(orig, "__doc__", None)
+    _named._navfast = True
+    return _named
+
+
+# ------------------------------------------------- _selector_fallback
+def _make_selector_fallback(orig, un):
+    def _selector_fallback(self, log):
+        STATE["sel_calls"] += 1
+        try:
+            wr = un._wrect(self)
+        except Exception:
+            wr = None
+        if wr is None:
+            return None
+        wl, wt, wr_, wb = wr
+        band = wt + max(120, int((wb - wt) * un.POST_BAND))
+        try:
+            win = self.loc.window()
+        except Exception:
+            return None
+        els = _find_types_once(win, ("Text", "Hyperlink", "Button", "ListItem"))
+        if els is None:
+            STATE["sel_fallback"] += 1
+            return orig(self, log)
+        STATE["sel_single"] += 1
+        STATE["els"] += len(els)
+        best, best_w = None, 0
+        for e in els:
+            try:
+                nm = (getattr(e, "name", "") or "").strip()
+                if not un._has_sep(nm):
+                    continue
+                r = _rect_of(e)
+                if not r:
+                    continue
+                if r[1] < wt - 2 or r[1] > band:
+                    continue
+                if r[2] - r[0] < 120:
+                    continue
+                if r[0] < wl - 4 or r[2] > wr_ + 8:
+                    continue
+                w = r[2] - r[0]
+                if w > best_w:
+                    best, best_w = e, w
+            except Exception:
+                continue
+        if best is not None:
+            try:
+                un._say(log, "[导航兜底] 岗位选择器按名字兜底找到（%s）"
+                        % ((getattr(best, "name", "") or "")[:60]))
+            except Exception:
+                pass
+        return best
+
+    _selector_fallback.__name__ = "_selector_fallback"
+    _selector_fallback.__doc__ = getattr(orig, "__doc__", None)
+    _selector_fallback._navfast = True
+    return _selector_fallback
+
+
+# ------------------------------------------------------------------ install
+def install(log=None):
+    """装补丁。开关关掉 / 找不到 uinav / 已经装过 → 返回 False。"""
+    _LOG[0] = log
+    if not _on("BOSS_NAVFAST", True):
+        _say("[导航提速] BOSS_NAVFAST=0，不装")
+        return False
+    try:
+        from . import uinav as un
+    except Exception as exc:
+        _say("[导航提速] uinav 导入失败，不装：%r" % (exc,))
+        return False
+    if getattr(un, "_navfast", False):
+        return False
+
+    done = []
+    orig_named = getattr(un, "_named", None)
+    if callable(orig_named) and not getattr(orig_named, "_navfast", False):
+        _ORIG["named"] = orig_named
+        un._named = _make_named(orig_named)
+        done.append("uinav._named")
+    orig_sel = getattr(un, "_selector_fallback", None)
+    if callable(orig_sel) and not getattr(orig_sel, "_navfast", False):
+        _ORIG["sel"] = orig_sel
+        un._selector_fallback = _make_selector_fallback(orig_sel, un)
+        done.append("uinav._selector_fallback")
+    if not done:
+        _say("[导航提速] 什么都没挂上")
+        return False
+
+    un._navfast = True
+    _say("[导航提速] 已装：%s —— 原版按控件类型各跑一次 find_all（Hyperlink/Text/"
+         "Button/ListItem/TabItem 五遍整树，实测合计 1.168s）；现在把五类拼成一条 "
+         "OR 条件走 find_all_cond，一遍树拿齐（实测 0.267s），判据一个字节没改"
+         "（名字 strip 后精确相等 → 20≤w≤640/12≤h≤160 → box → 取面积最小）。"
+         "拼不出条件或读抛一律退回原版。实测一次 _named 1.22s → 0.32s。"
+         "BOSS_NAVFAST=0 可关。" % "、".join(done))
+    return True

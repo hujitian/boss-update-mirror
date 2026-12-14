@@ -1,0 +1,292 @@
+# -*- coding: utf-8 -*-
+"""cardsnap.py —— 卡片原文旁路落盘（2026-11-28，真回放的前置）。
+
+为什么要有它
+------------
+现在每次「新旧判定对比」都只能用合成样本，因为本机**没有历史卡片原文**：
+`logs/greet_log.jsonl` 只有 `batch/day/elapsed/name/post/result/ts`（+ uid/reason），
+39 份「跑批诊断」json 里也没有 text/card。没有原文，回放就是空谈。
+
+本补丁只做一件事：把**判定时看到的卡片原文 + 当时的规则**按天落一份旁路 jsonl。
+- 不改判定、不改点击、不改配置、不改账本；
+- 只写 `logs/cardtext-YYYYMMDD.jsonl`，默认 7 天自动清；
+- 字段：`ts/day/stage/post/name/uid/card/ok/why/must/bonus/nots/need`
+  （`stage` = batch 整页判 / gate 单卡闸 / click 点招呼）。
+
+三个挂点（都在 `return orig(...)` 之后，只读不拦）
+------------------------------------------------
+1. `GreetRunner._judge_scan(post, seen)`：`seen` 里就有 `{key: {"card","name"}}`，
+   返回的 `verdicts` 是 `{key: (ok, why)}` —— 一次能把整页判过的卡全存下来。
+2. `GreetRunner._keyword_gate(btn, items, post)`：单卡闸，返回 `(ok, why)`；
+   卡原文用 `loc.card_item_for` + `loc.card_text` 取。
+3. `GreetRunner._greet_btn(...)`：点招呼路径，只在 `ok` / `dup` 时记一笔
+   （`fail` 不记，控制体积）。
+
+规则快照
+--------
+`_reqs(post)` 返回 `(must, bonus, nots, need, alias, mode)`，按 (runner, 岗位) 缓存 60 秒。
+以后配置怎么改，都能知道当时用的是哪套词。
+
+隐私与体积
+----------
+卡片原文含姓名/公司，**只存在本机 logs/**，不上传、不经网络。
+默认单卡截 400 字、单日约 0.4~1.5 MB、保留 7 天。
+
+回滚：删 "cardsnap"，或 BOSS_CARDSNAP=0。
+可调：BOSS_CARDSNAP_MAX（单卡字数，默认 400）、BOSS_CARDSNAP_DAYS（保留天数，默认 7）。
+"""
+import json
+import logging
+import os
+import threading
+import time
+
+log = logging.getLogger("rpa_replica.cardsnap")
+
+STATE = {"rows": 0, "skip": 0, "bad": 0, "cleaned": 0}
+
+_LOCK = threading.Lock()
+_SEEN = set()
+_SEEN_MAX = 80000
+_REQ = {}
+_REQ_TTL = 60.0
+
+_DAY = ["", ""]          # [日期, 文件路径]
+
+
+def _on():
+    return str(os.environ.get("BOSS_CARDSNAP", "1")).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _int(name, default):
+    try:
+        return int(str(os.environ.get(name, default)).strip())
+    except Exception:
+        return default
+
+
+def _max_chars():
+    return max(80, _int("BOSS_CARDSNAP_MAX", 400))
+
+
+def _keep_days():
+    return max(1, _int("BOSS_CARDSNAP_DAYS", 7))
+
+
+def _logdir(obj):
+    gl = getattr(obj, "greet_log", None)
+    p = getattr(gl, "path", "") if gl is not None else ""
+    if p:
+        return os.path.dirname(os.path.abspath(p)) or "."
+    cfg = getattr(obj, "cfg", None)
+    p = getattr(cfg, "log_dir", "") if cfg is not None else ""
+    if p:
+        return p
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs")
+
+
+def _rules(self, post):
+    now = time.time()
+    k = (id(self), str(getattr(post, "post_name", "") or ""))
+    hit = _REQ.get(k)
+    if hit and now - hit[0] < _REQ_TTL:
+        return hit[1]
+    try:
+        r = self._reqs(post)
+    except Exception:
+        r = None
+    if len(_REQ) > 64:
+        _REQ.clear()
+    _REQ[k] = (now, r)
+    return r
+
+
+def _pack(words, cap=80):
+    out = []
+    for w in list(words or [])[:cap]:
+        try:
+            out.append(str(w)[:40])
+        except Exception:
+            continue
+    return out
+
+
+def _uid(self, card):
+    try:
+        u = str(self._card_uid(card) or "")
+    except Exception:
+        u = ""
+    return u
+
+
+def _cleanup(dirpath):
+    cutoff = time.time() - _keep_days() * 86400
+    try:
+        names = os.listdir(dirpath)
+    except OSError:
+        return
+    for fn in names:
+        if not (fn.startswith("cardtext-") and fn.endswith(".jsonl")):
+            continue
+        p = os.path.join(dirpath, fn)
+        try:
+            if os.path.getmtime(p) < cutoff:
+                os.remove(p)
+                STATE["cleaned"] += 1
+        except OSError:
+            continue
+
+
+def _write(self, stage, post, name, card, ok, why):
+    if not _on():
+        return
+    card = str(card or "")
+    if len(card.strip()) < 6:
+        STATE["skip"] += 1
+        return
+    pname = str(getattr(post, "post_name", "") or post or "")[:80]
+    nm = str(name or "").strip()[:40]
+    u = _uid(self, card)
+    key = (stage, pname, u or nm)
+    if key in _SEEN:
+        STATE["skip"] += 1
+        return
+    if len(_SEEN) > _SEEN_MAX:
+        _SEEN.clear()
+    _SEEN.add(key)
+
+    now = time.time()
+    day = time.strftime("%Y%m%d", time.localtime(now))
+    d = _logdir(self)
+    stamp = day + "\0" + d
+    if _DAY[0] != stamp:
+        _DAY[0] = stamp
+        _DAY[1] = os.path.join(d, "cardtext-%s.jsonl" % day)
+        _cleanup(d)
+    row = {"ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+           "day": time.strftime("%Y-%m-%d", time.localtime(now)),
+           "stage": stage, "post": pname, "name": nm, "uid": u,
+           "card": card.replace("\r", " ").replace("\n", " ")[:_max_chars()],
+           "ok": ok if isinstance(ok, bool) else None,
+           "why": str(why or "")[:180]}
+    r = _rules(self, post)
+    if isinstance(r, (tuple, list)) and len(r) >= 4:
+        row["must"] = _pack(r[0])
+        row["bonus"] = _pack(r[1])
+        row["nots"] = _pack(r[2])
+        row["need"] = r[3]
+    try:
+        with _LOCK:
+            with open(_DAY[1], "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        STATE["rows"] += 1
+    except Exception:
+        STATE["bad"] += 1
+
+
+def _snap_batch(self, post, seen, verdicts):
+    if not _on() or not isinstance(seen, dict) or not isinstance(verdicts, dict):
+        return
+    for key, ent in list(seen.items()):
+        card = name = ""
+        if isinstance(ent, dict):
+            card = str(ent.get("card") or "")
+            name = str(ent.get("name") or "")
+        if not card:
+            continue
+        v = verdicts.get(key)
+        if isinstance(v, (tuple, list)) and len(v) >= 2:
+            ok, why = v[0], v[1]
+        elif key in verdicts:
+            ok, why = v, ""
+        else:
+            ok, why = None, "未判定（判定前被剔除）"
+        _write(self, "batch", post, name or key, card, ok, why)
+
+
+def _wrap_judge_scan(orig):
+    def wrapper(self, post, seen, *a, **k):
+        out = orig(self, post, seen, *a, **k)
+        try:
+            _snap_batch(self, post, seen, out)
+        except Exception:
+            STATE["bad"] += 1
+        return out
+
+    wrapper.__name__ = getattr(orig, "__name__", "wrapper")
+    wrapper.__doc__ = getattr(orig, "__doc__", None)
+    return wrapper
+
+
+def _wrap_keyword_gate(orig):
+    def wrapper(self, btn, items=None, post=None, *a, **k):
+        res = orig(self, btn, items, post, *a, **k)
+        try:
+            if isinstance(res, (tuple, list)) and len(res) >= 2:
+                card = ""
+                try:
+                    item = self.loc.card_item_for(btn, items)
+                    card = self.loc.card_text(item) if item is not None else ""
+                except Exception:
+                    card = ""
+                try:
+                    nm = self._name_of(btn, items)
+                except Exception:
+                    nm = ""
+                _write(self, "gate", post, nm, card, res[0], res[1])
+        except Exception:
+            STATE["bad"] += 1
+        return res
+
+    wrapper.__name__ = getattr(orig, "__name__", "wrapper")
+    wrapper.__doc__ = getattr(orig, "__doc__", None)
+    return wrapper
+
+
+def _wrap_greet_btn(orig):
+    def wrapper(self, btn, name, post, items=None, card="", hits_fuzzy=None,
+                *a, **k):
+        res = orig(self, btn, name, post, items, card, hits_fuzzy, *a, **k)
+        try:
+            if res in ("ok", "dup"):
+                _write(self, "click", post, name, card, res == "ok", "click:" + res)
+        except Exception:
+            STATE["bad"] += 1
+        return res
+
+    wrapper.__name__ = getattr(orig, "__name__", "wrapper")
+    wrapper.__doc__ = getattr(orig, "__doc__", None)
+    return wrapper
+
+
+def install(log=print):
+    if not _on():
+        log("[卡片留痕] BOSS_CARDSNAP=0，本次不落卡片原文")
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        log("[卡片留痕] 装不上（不影响跑批）：%s" % exc)
+        return False
+    if getattr(bg.GreetRunner, "_cs_installed", False):
+        return True
+    for meth in ("_judge_scan", "_keyword_gate", "_greet_btn"):
+        if not callable(getattr(bg.GreetRunner, meth, None)):
+            log("[卡片留痕] GreetRunner.%s 不存在（版本对不上），本次不装" % meth)
+            return False
+
+    bg.GreetRunner._judge_scan = _wrap_judge_scan(bg.GreetRunner._judge_scan)
+    bg.GreetRunner._keyword_gate = _wrap_keyword_gate(bg.GreetRunner._keyword_gate)
+    bg.GreetRunner._greet_btn = _wrap_greet_btn(bg.GreetRunner._greet_btn)
+    bg.GreetRunner._cs_installed = True
+
+    try:
+        _cleanup(os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))), "logs"))
+    except Exception:
+        pass
+    log("[卡片留痕] 已装：判定/点招呼时把卡片原文写 logs/cardtext-日期.jsonl"
+        "（单卡 %d 字、留 %d 天、只写本机；BOSS_CARDSNAP=0 可关）"
+        % (_max_chars(), _keep_days()))
+    return True

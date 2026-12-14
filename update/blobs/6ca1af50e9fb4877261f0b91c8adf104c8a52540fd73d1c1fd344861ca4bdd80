@@ -1,0 +1,360 @@
+# -*- coding: utf-8 -*-
+r"""ocrpool —— 常驻 OCR 进程，替掉「每次读年龄都新起一个 PowerShell」。
+
+实机账（2026-12-09，FA 岗位筛选 80.7s）：
+  抽屉 11.8s / 勾选 18.8s / **年龄 44.1s** / 确定 6.1s
+年龄那 44 秒里，日志显示：
+  第 1 次读 lo 花 13s，之后每次读 ~3s，修正一轮 12s。
+原因：ocr.ocr_dir 每次都 subprocess 起 PowerShell → Add-Type 两套程序集 →
+TryCreateFromLanguage 建引擎 → 才 Recognize。第一次还带 Windows OCR 组件的
+冷加载，所以 13s；之后每次 3s 里有一大半是这一套固定开销。
+
+这个池只改「怎么调 OCR」，不改任何识别算法/尺度/阈值：
+  - 常驻一个 powershell -File ocr_server.ps1，循环读 stdin 的请求；
+  - 引擎按语言缓存，一次加载反复用；
+  - 图像放大/识别/输出格式与旧 ps1 完全同一段代码，结果文本逐字节同源；
+  - 请求失败/超时/进程没了 → 立刻回落原 ocr.ocr_dir（行为不变，只是慢）；
+  - 空闲 10 分钟自动退出，下次再按需拉起。
+
+回滚：删 "ocrpool"，或 BOSS_OCRPOOL=0（也可 BOSS_OCRPOOL_IDLE 改空闲秒数）。
+"""
+import os
+import queue
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+_PS_NAME = "boss_ocr_server_v1.ps1"
+_PS_TEXT = r'''
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType=WindowsRuntime]
+$null = [Windows.Storage.StorageFile, Windows.Foundation, ContentType=WindowsRuntime]
+$null = [Windows.Globalization.Language, Windows.Foundation, ContentType=WindowsRuntime]
+$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+function Await($op, $t) {
+  $task = $asTask.MakeGenericMethod($t).Invoke($null, @($op))
+  $task.Wait(-1) | Out-Null
+  $task.Result
+}
+$engines = @{}
+function GetEngine($lang) {
+  if (-not $engines.ContainsKey($lang)) {
+    $ln = [Windows.Globalization.Language]::new($lang)
+    $e = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($ln)
+    if ($null -eq $e) { throw ('no OCR engine for ' + $lang) }
+    $engines[$lang] = $e
+  }
+  return $engines[$lang]
+}
+
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line) { break }
+  if ($line -eq 'QUIT') { break }
+  if ($line.Trim() -eq '') { continue }
+  try {
+    $p = $line.Split('|')
+    if ($p.Count -lt 5) { throw 'bad request' }
+    $Dir = $p[0]; $Pattern = $p[1]; $Scale = [int]$p[2]; $Lang = $p[3]; $Out = $p[4]
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $engine = GetEngine $Lang
+    $sb = New-Object System.Text.StringBuilder
+    $files = @(Get-ChildItem -Path $Dir -Filter $Pattern | Sort-Object Name)
+    $n = 0; $tot = 0
+    foreach ($f in $files) {
+      $src = [System.Drawing.Image]::FromFile($f.FullName)
+      $bigW = [int]($src.Width * $Scale); $bigH = [int]($src.Height * $Scale)
+      $bmp = New-Object System.Drawing.Bitmap $bigW, $bigH
+      $g = [System.Drawing.Graphics]::FromImage($bmp)
+      $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+      $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+      $g.DrawImage($src, (New-Object System.Drawing.Rectangle 0, 0, $bigW, $bigH))
+      $g.Dispose(); $src.Dispose()
+      $tmp = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), 'ocrb_' + [guid]::NewGuid().ToString('N').Substring(0,8) + '.png')
+      $bmp.Save($tmp, [System.Drawing.Imaging.ImageFormat]::Png)
+      $bmp.Dispose()
+      $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($tmp)) ([Windows.Storage.StorageFile])
+      $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+      $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+      $frame = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+      $res = Await ($engine.RecognizeAsync($frame)) ([Windows.Media.Ocr.OcrResult])
+      [void]$sb.AppendLine('###PAGE ' + $f.Name)
+      $cnt = 0
+      foreach ($ln in $res.Lines) {
+        $x0 = [double]::MaxValue; $y0 = [double]::MaxValue
+        foreach ($wd in $ln.Words) {
+          $br = $wd.BoundingRect
+          if ($br.X -lt $x0) { $x0 = $br.X }
+          if ($br.Y -lt $y0) { $y0 = $br.Y }
+        }
+        [void]$sb.AppendLine(('{0}|{1}|{2}' -f [int]($y0 / $Scale), [int]($x0 / $Scale), $ln.Text))
+        $cnt++
+      }
+      $tot += $cnt
+      $n++
+      $stream.Dispose()
+      Remove-Item $tmp -ErrorAction SilentlyContinue
+    }
+    $header = 'FILES=' + $n + ' LINES=' + $tot + ' MS=' + $sw.ElapsedMilliseconds
+    [System.IO.File]::WriteAllText($Out, ($header + [Environment]::NewLine + $sb.ToString()), (New-Object System.Text.UTF8Encoding $false))
+    Write-Output ('###DONE ' + $sw.ElapsedMilliseconds)
+  } catch {
+    Write-Output ('###ERR ' + ($_.Exception.Message -replace '[\r\n]+', ' '))
+  }
+  [Console]::Out.Flush()
+}
+'''
+
+_CREATE_NO_WINDOW = 0x08000000
+
+
+def _on():
+    try:
+        return str(os.environ.get("BOSS_OCRPOOL", "1")).strip() != "0"
+    except Exception:
+        return True
+
+
+def _idle_s():
+    try:
+        return max(60, int(os.environ.get("BOSS_OCRPOOL_IDLE", "600")))
+    except Exception:
+        return 600
+
+
+def _script_path():
+    p = os.path.join(tempfile.gettempdir(), _PS_NAME)
+    try:
+        if os.path.isfile(p):
+            with open(p, "rb") as f:
+                if f.read() == _PS_TEXT.encode("ascii"):
+                    return p
+        tmp = p + ".tmp-%d" % os.getpid()
+        with open(tmp, "wb") as f:
+            f.write(_PS_TEXT.encode("ascii"))
+        os.replace(tmp, p)
+    except Exception:
+        return p
+    return p
+
+
+class _Pool(object):
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.proc = None
+        self.q = None
+        self.reader = None
+        self.last = 0.0
+        self.dead_until = 0.0
+        self.lang = ""
+        self.reaper = None
+
+    # ---------- 进程 ----------
+    def _spawn(self):
+        try:
+            from rpa_replica import ocr as _ocr
+            ps = _ocr._ps_exe()
+        except Exception:
+            ps = None
+        if not ps:
+            raise RuntimeError("找不到 PowerShell")
+        path = _script_path()
+        self.proc = subprocess.Popen(
+            [ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-File", path],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+            errors="replace", bufsize=1,
+            creationflags=_CREATE_NO_WINDOW)
+        self.q = queue.Queue()
+        p = self.proc
+        # 线程持有自己的队列引用：_kill() 会把 self.q 置 None，
+        # 泵线程结束时若还走 self.q 就会 AttributeError（NoneType.put）。
+        # 同时也避免旧泵把 None 塞进重启后的新队列。
+        q = self.q
+
+        def _pump():
+            try:
+                for ln in p.stdout:
+                    q.put(ln.rstrip("\r\n"))
+            except Exception:
+                pass
+            q.put(None)
+
+        self.reader = threading.Thread(target=_pump, name="ocrpool-read",
+                                       daemon=True)
+        self.reader.start()
+        self.last = time.time()
+        self._start_reaper()
+
+    def _upto(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def _kill(self):
+        p, self.proc = self.proc, None
+        self.q = None
+        if p is not None:
+            try:
+                p.kill()
+            except Exception:
+                pass
+            try:
+                p.wait(timeout=3)
+            except Exception:
+                pass
+
+    def _start_reaper(self):
+        if self.reaper is not None and self.reaper.is_alive():
+            return
+
+        def _loop():
+            while True:
+                time.sleep(30)
+                try:
+                    if (self.proc is not None and self.proc.poll() is None
+                            and time.time() - self.last > _idle_s()):
+                        with self.lock:
+                            if (self.proc is not None
+                                    and time.time() - self.last > _idle_s()):
+                                self._kill()
+                except Exception:
+                    pass
+
+        self.reaper = threading.Thread(target=_loop, name="ocrpool-reap",
+                                       daemon=True)
+        self.reaper.start()
+
+    # ---------- 请求 ----------
+    def call(self, dir_path, pattern, scale, lang, timeout):
+        with self.lock:
+            if time.time() < self.dead_until:
+                raise RuntimeError("ocrpool 熔断中")
+            if not self._upto():
+                self._kill()
+                try:
+                    self._spawn()
+                except Exception as exc:
+                    self.dead_until = time.time() + 30
+                    raise RuntimeError("ocrpool 起不来：%s" % exc)
+            out = os.path.join(tempfile.gettempdir(),
+                               "ocrpool_out_%d.txt" % os.getpid())
+            line = "%s|%s|%d|%s|%s" % (dir_path, pattern, int(scale), lang, out)
+            try:
+                self.proc.stdin.write(line + "\n")
+                self.proc.stdin.flush()
+                end = time.time() + max(5.0, float(timeout)) + 3.0
+                while True:
+                    left = end - time.time()
+                    if left <= 0:
+                        raise RuntimeError("ocrpool 超时")
+                    try:
+                        resp = self.q.get(timeout=left)
+                    except queue.Empty:
+                        raise RuntimeError("ocrpool 超时")
+                    if resp is None:
+                        raise RuntimeError("ocrpool 退出了")
+                    if resp.startswith("###DONE"):
+                        self.last = time.time()
+                        ms = 0
+                        try:
+                            ms = int(resp.split()[1])
+                        except Exception:
+                            ms = 0
+                        break
+                    if resp.startswith("###ERR"):
+                        self.last = time.time()
+                        raise RuntimeError(resp[6:].strip() or "ocr 失败")
+            except Exception:
+                self._kill()
+                self.dead_until = time.time() + 30
+                raise
+            from rpa_replica import ocr as _ocr
+            with open(out, "r", encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            try:
+                os.remove(out)
+            except Exception:
+                pass
+            meta, pages = _ocr.parse_out(text)
+            try:
+                meta["wall_ms"] = int(ms)
+            except Exception:
+                pass
+            return (pages, meta)
+
+    def prewarm(self, lang="zh-Hans-CN"):
+        d = tempfile.mkdtemp(prefix="ocrpool_warm_")
+        try:
+            # 64x32 24bpp 全白 BMP：只为把引擎加载起来，不判任何内容
+            w, h = 64, 32
+            row = b"\xff" * (w * 3)
+            if len(row) % 4:
+                row += b"\x00" * (4 - len(row) % 4)
+            pix = row * h
+            import struct
+
+            hdr = struct.pack("<2sIHHI", b"BM", 14 + 40 + len(pix), 0, 0,
+                              14 + 40)
+            ih = struct.pack("<IiiHHIIiiII", 40, w, h, 1, 24, 0, len(pix),
+                             2835, 2835, 0, 0)
+            with open(os.path.join(d, "page_0.bmp"), "wb") as f:
+                f.write(hdr + ih + pix)
+            self.call(d, "page_*.bmp", 2, lang, 20.0)
+        except Exception:
+            pass
+        finally:
+            try:
+                for x in os.listdir(d):
+                    os.remove(os.path.join(d, x))
+                os.rmdir(d)
+            except Exception:
+                pass
+
+
+_POOL = _Pool()
+_ORIG = {"fn": None}
+_WARMED = {"done": False}
+
+
+def ocr_dir_pooled(dir_path, pattern="page_*.png", scale=2,
+                   lang="zh-Hans-CN", timeout=8.0):
+    if _ORIG["fn"] is not None:
+        try:
+            return _POOL.call(dir_path, pattern, scale, lang, timeout)
+        except Exception:
+            return _ORIG["fn"](dir_path, pattern, scale=scale, lang=lang,
+                               timeout=timeout)
+    from rpa_replica import ocr
+    return ocr.ocr_dir(dir_path, pattern, scale=scale, lang=lang,
+                       timeout=timeout)
+
+
+def install(log=print):
+    if not _on():
+        log("[OCR池] BOSS_OCRPOOL=0，本次不接管")
+        return False
+    try:
+        from rpa_replica import ocr
+        if getattr(ocr, "_ocrpool_wrapped", False):
+            return True
+        _ORIG["fn"] = ocr.ocr_dir
+        ocr.ocr_dir = ocr_dir_pooled
+        ocr._ocrpool_wrapped = True
+    except Exception as exc:
+        log("[OCR池] 装不上（不影响跑批）：%s" % exc)
+        return False
+
+    # 不在 install 阶段预热：不拉线程、不起 PowerShell。
+    # 首次真实 ocr_dir 请求走到 _Pool.call → _upto() 为假 → _spawn() 惰性拉起。
+    log("[OCR池] 已接管 ocr_dir：首次 OCR 惰性拉起、引擎一次加载，空闲 %ds 退出"
+        % _idle_s())
+    return True

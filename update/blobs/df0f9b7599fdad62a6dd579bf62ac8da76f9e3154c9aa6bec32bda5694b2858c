@@ -1,0 +1,173 @@
+# -*- coding: utf-8 -*-
+"""ageslider.py —— 年龄滑杆/滑轨的滚轮步进（2026-11-30）。
+
+用户原话（2026-11-30）：
+    「筛选条件的时候，年龄选不上去，会出现界面往下滑的情况」
+
+复现（本机真实冻结界面，`probe\\_probe_filter_geom3.py`）
+--------------------------------------------------------
+把真 `BossGreetApp` 摆起来、停到「岗位设置 → ② 筛选条件」，滚到底，
+在 ⑧ 双头滑杆上滚一格：
+
+    wheel up on q:  yview (0.658, 1.0) -> (0.623, 0.965)   # 页面往上滑
+    vals=(26, 35)                                          # 年龄一格没动
+
+根因不在滑杆本身，在页面：`_build_filter_tab` 里
+`pv.bind_all('<MouseWheel>', _pwheel)` —— `bind_all` 挂在所有控件上，
+指针只要在筛选页画布里，滚轮就滚页面。滑杆自己没有滚轮绑定，
+于是「指针悬在年龄滑杆上滚滚轮」= 整页上下滑、年龄纹丝不动；
+页面一滑，滑杆还可能滑出视野，看起来就是「年龄选不上去」。
+
+做法（只包控件，不改冻结 pyc）
+------------------------------
+① 给 `dual_slider.DualSlider` 的每个实例绑 `<MouseWheel>`（控件级先于 bind_all）：
+   按指针离哪个把手近，那个把手 ±1 岁；走的是滑杆自己的 `_apply`，
+   ⑥ 两条滑轨/标签/「有未保存改动」都跟着走；
+② 给 `ttk.Scale` 绑 `<MouseWheel>`：只认 from=16 / to=46 的年龄滑轨，±1 岁；
+③ 两种都 `return "break"` —— 截断页面那条 `bind_all`，页面不再跟着滑；
+   不是年龄控件就返回 None，滚空白处照旧滚页面；
+④ 勾着「不限」时滑杆置灰：滚轮跟按下一样「一滚就醒」（自动取消「不限」）；
+⑤ 滚轮按 120 累积（触控板小数 delta 不会一下飞到底），到顶/到底不越界。
+
+回滚：删 `"ageslider"` 或 `BOSS_AGESLIDER=0`。
+"""
+import os
+
+AGE_FROM = 16
+AGE_TO = 46
+NOTCH = 120
+
+
+def _off():
+    return str(os.environ.get("BOSS_AGESLIDER", "1")).strip().lower() in (
+        "0", "off", "no", "false")
+
+
+def _steps(w, evt):
+    """把滚轮 delta 累积成「走几岁」。正数 = 往上滚 = 加。"""
+    try:
+        d = int(getattr(evt, "delta", 0) or 0)
+    except Exception:
+        d = 0
+    if d == 0:
+        return 0
+    acc = int(getattr(w, "_age_wheel_acc", 0) or 0)
+    if acc and (acc > 0) != (d > 0):
+        acc = 0                       # 换方向：别让上一下的余量抵掉这一下
+    acc += d
+    n = int(acc / NOTCH)
+    w._age_wheel_acc = acc - n * NOTCH
+    return n
+
+
+def _dual_wheel(w, ds):
+    def handler(evt):
+        try:
+            n = _steps(w, evt)
+            if not n:
+                return "break"        # 还在攒格子：吞掉，页面别滚
+            if not getattr(w, "_enabled", True):
+                cb = getattr(w, "_wake", None)
+                if cb is None:
+                    return "break"
+                cb()                  # 「不限」时一滚就醒
+                if not getattr(w, "_enabled", False):
+                    return "break"
+            width = max(1, int(w.winfo_width()))
+            lo, hi = w._vals()
+            try:
+                px = int(evt.x)                    # 事件自带的控件内坐标最准
+            except Exception:
+                px = -1
+            if not (0 <= px <= width):
+                px = int(w.winfo_pointerx()) - int(w.winfo_rootx())
+            xlo = ds.val_to_x(lo, width, w.floor, w.top)
+            xhi = ds.val_to_x(hi, width, w.floor, w.top)
+            drag = "lo" if abs(px - xlo) <= abs(px - xhi) else "hi"
+            cur = lo if drag == "lo" else hi
+            want = max(int(w.floor), min(int(w.top), int(round(cur)) + n))
+            if want == int(round(cur)):
+                return "break"        # 到顶/到底：吞掉，页面也别滚
+            x = ds.val_to_x(want, width, w.floor, w.top)
+            w._drag = drag
+            try:
+                w._apply(x)
+            finally:
+                w._drag = None
+            return "break"
+        except Exception:
+            return "break"            # 出问题也优先保住「别滚页面」
+    return handler
+
+
+def _scale_wheel(w, ttk):
+    def handler(evt):
+        try:
+            if not isinstance(w, ttk.Scale):
+                return None
+            if int(float(w.cget("from"))) != AGE_FROM or int(float(w.cget("to"))) != AGE_TO:
+                return None           # 不是年龄滑轨：交给页面滚
+            n = _steps(w, evt)
+            if not n:
+                return "break"
+            lo, hi = float(w.cget("from")), float(w.cget("to"))
+            cur = float(w.get())
+            want = max(lo, min(hi, cur + n))
+            if want != cur:
+                w.set(want)
+            return "break"
+        except Exception:
+            return None
+    return handler
+
+
+def install(log=print):
+    if _off():
+        log("[ageslider] BOSS_AGESLIDER=0，跳过")
+        return False
+    try:
+        import tkinter as tk
+        from tkinter import ttk
+    except Exception as exc:
+        log("[ageslider] 装不上（没有 tkinter）：%s" % exc)
+        return False
+    if getattr(tk.Misc, "_ageslider_wrapped", False):
+        return False
+
+    try:
+        from . import dual_slider as ds
+    except Exception:
+        try:
+            import dual_slider as ds      # 冻结程序在 _build_filter_tab 里 import dual_slider
+        except Exception as exc:
+            log("[ageslider] 找不到 dual_slider（只包 ⑥ 两条滑轨）：%s" % exc)
+            ds = None
+
+    n_dual = 0
+    if ds is not None:
+        orig_dual_init = ds.DualSlider.__init__
+
+        def dual_init(self, *a, **k):
+            orig_dual_init(self, *a, **k)
+            try:
+                self.bind("<MouseWheel>", _dual_wheel(self, ds), "+")
+            except Exception:
+                pass
+
+        ds.DualSlider.__init__ = dual_init
+        n_dual = 1
+
+    orig_scale_init = ttk.Scale.__init__
+
+    def scale_init(self, *a, **k):
+        orig_scale_init(self, *a, **k)
+        try:
+            self.bind("<MouseWheel>", _scale_wheel(self, ttk), "+")
+        except Exception:
+            pass
+
+    ttk.Scale.__init__ = scale_init
+    tk.Misc._ageslider_wrapped = True
+    log("[ageslider] 年龄滑杆/滑轨已接管滚轮：悬在上面滚 = ±1 岁，页面不再跟着滑"
+        "（滚空白处照旧滚页面）%s" % ("" if n_dual else "；双头滑杆没包上"))
+    return True

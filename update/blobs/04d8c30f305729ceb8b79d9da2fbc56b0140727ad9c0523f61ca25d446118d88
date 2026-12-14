@@ -1,0 +1,22 @@
+# -*- coding: utf-8 -*-
+"""日志回传.py —— 薄壳：本体在 rpa_replica/logship.py（更新通道只发 rpa_replica/*.py）。
+
+双击、`检查更新.pyw`、`自动巡检.pyw`、`配置跨网络.pyw` 都还按这个名字调用，
+所以这里把 logship 的公开名和内部名原样搬出来（`ls._send_mail` 这类也在），
+CLI 入口原样转发。回滚：把 logship.py 的内容贴回本文件即可。
+"""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+from rpa_replica import logship as _ls  # noqa: E402
+
+for _k, _v in vars(_ls).items():
+    if not _k.startswith("__"):
+        globals()[_k] = _v
+
+if __name__ == "__main__":
+    sys.exit(_ls.main())

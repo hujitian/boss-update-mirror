@@ -1,0 +1,568 @@
+# -*- coding: utf-8 -*-
+"""majorcat —— 「专业」目录（大类 → 专业类）与选择模型。
+
+2026-12-02 操作者要求：
+  · 所有专业都能选，像 BOSS「修改筛选专业」弹层里那样；
+  · 界面别乱：单独一个选择器，大类下拉、小类列表、已选可增可减；
+  · 不同岗位各选各的；1K/虚拟机也能用。
+
+BOSS 的弹层目录是服务端下发的，客户端文件里没有明文（asar 也是加密容器），
+所以这里两条腿：
+  1) SEED：内置快照（14 个门类 + 常见专业类），第一次打开就能选；
+  2) LIVE：logs/专业目录.json —— 跑批时点一次「从客户端刷新」，按当前 BOSS
+     弹层逐个大类扫一遍，拿到什么存什么，以后优先用这份精确目录。
+选中的名字如果不在目录里，UI 会标出来，不会悄悄设不上。
+"""
+import io
+import json
+import os
+import threading
+import time
+from collections import OrderedDict
+
+MAX_MAJORS = 5          # BOSS 弹层硬上限（第 6 个会弹「最多选择5个专业」）
+# 2026-12-03 操作者原话：「怎么还可以选这么多的，要按照5个来的啊」——
+# 界面跟 BOSS 同口径，一次最多 5 个，不再「界面上随便勾、跑批只设前 5 个」。
+# 旧方案里存的超过 5 个：打开选择器时保留前 5 个并明确提示，确定后写回 5 个。
+UI_MAX_MAJORS = MAX_MAJORS
+UNSET = ('不限', '全部', '不限 ', '')
+LIVE_NAME = '专业目录.json'
+LOCK = threading.RLock()
+
+# 14 个门类（2026-12-01 真机 UIA dump 实测顺序，左栏从上到下）
+CATS = ('文史哲类', '体育学', '语言类', '服务类', '公安类', '军事学',
+        '经管类', '法学', '教育学', '理学', '工学', '农学', '医学', '艺术学')
+
+# 内置快照：只放真机 dump 里见过的名字，不猜（猜错会「设不上」）。
+# 工学/经管类/文史哲类/法学/语言类 是 2026-12-01 实测；别的门类空着，
+# 由「从客户端刷新目录」补齐 —— 宁可让操作者点一次，也不给假名字。
+SEED = OrderedDict([
+    ('文史哲类', ('历史学类', '秘书学类', '新闻传播类', '哲学类', '汉语文学类')),
+    ('体育学', ()),
+    ('语言类', ('外国文学类',)),
+    ('服务类', ()),
+    ('公安类', ()),
+    ('军事学', ()),
+    ('经管类', ('财会类', '电子商务类', '房地产类', '工商管理类', '工业工程类',
+              '公共管理类', '鉴定典当类', '管理工程类', '金融学类', '经济学类',
+              '经济贸易类', '酒店管理类', '旅游管理类', '农业经济类',
+              '图书情报类', '物流管理类', '物业管理类', '医药经济类')),
+    ('法学', ('马克思类', '民族学类', '社会学类', '政治学类')),
+    ('教育学', ()),
+    ('理学', ()),
+    ('工学', ('安全科学类', '兵器类', '材料类', '测绘类', '船舶海洋类', '地质类',
+            '电力电气类', '电子信息类', '纺织类', '风景园林类', '航空航天类',
+            '核工程类', '化学化工类', '环境科学类', '机械类', '计算机类',
+            '交通运输类', '控制科学类', '矿业类', '力学类', '林业工程类',
+            '能源动力类', '农业工程类', '汽车制造类', '轻工类', '生物技术类',
+            '食品科学类', '水利类', '铁路类', '土木建筑类', '仪器类', '制药类',
+            '自动化类')),
+    ('农学', ()),
+    ('医学', ()),
+    ('艺术学', ()),
+])
+
+# 内置全量目录快照（2026-12-14 真机重扫：14 门类 / 145 个专业）。
+# 新机器还没有 logs/专业目录.json 时用它兜底，避免只退回 61 项的 SEED；
+# 点一次「从客户端刷新」会写 live，live 永远是权威。不猜名字。
+BUILTIN_SCAN = OrderedDict([
+    ('文史哲类', (
+        '历史学类', '马克思类', '秘书学类', '民族学类', '社会学类', '外国文学类', '新闻传播类', '哲学类',
+        '政治学类', '汉语文学类',
+    )),
+    ('体育学', (
+        '体育学类', '运动康复类',
+    )),
+    ('语言类', (
+        '阿拉伯语', '韩语', '德语', '俄语', '法语', '汉语', '葡萄牙语', '日语', '手语', '泰语',
+        '西班牙语', '小语种', '意大利语', '英语',
+    )),
+    ('服务类', (
+        '殡葬服务类', '餐饮类', '乘务类', '宠物服务类', '婚庆服务类', '家政服务类', '礼仪服务类', '美容美发类',
+        '汽车服务类',
+    )),
+    ('公安类', (
+        '公安技术类', '司法技术类',
+    )),
+    ('军事学', (
+        '军事学类',
+    )),
+    ('经管类', (
+        '财会类', '电子商务类', '房地产类', '工商管理类', '工业工程类', '公共管理类', '鉴定典当类', '管理工程类',
+        '金融学类', '经济学类', '经济贸易类', '酒店管理类', '旅游管理类', '农业经济类', '图书情报类', '物流管理类',
+        '物业管理类', '医药经济类',
+    )),
+    ('法学', (
+        '法学类',
+    )),
+    ('教育学', (
+        '教育学类',
+    )),
+    ('理学', (
+        '地理学类', '海洋科学类', '科学技术类', '气象类', '生物科学类', '数学类', '天文学类', '统计学类',
+        '物理学类', '心理学类',
+    )),
+    ('工学', (
+        '安全科学类', '兵器类', '材料类', '测绘类', '船舶海洋类', '地质类', '电力电气类', '电子信息类',
+        '纺织类', '风景园林类', '航空航天类', '核工程类', '化学化工类', '环境科学类', '机械类', '计算机类',
+        '交通运输类', '控制科学类', '矿业类', '力学类', '林业工程类', '能源动力类', '农业工程类', '汽车制造类',
+        '轻工类', '生物技术类', '食品科学类', '水利类', '铁路类', '土木建筑类', '仪器类', '制药类', '自动化类',
+    )),
+    ('农学', (
+        '草学类', '动物生产类', '动物医学类', '林学类', '农业信息类', '水产类', '植物生产类', '自然保护类',
+    )),
+    ('医学', (
+        '病理学类', '超声医学类', '儿科类', '耳鼻咽喉类', '法医学类', '妇产科类', '公共卫生类', '骨科类',
+        '护理学类', '基础医学类', '营养保健类', '精神卫生类', '康复类', '口腔医学类', '临床医学类', '麻醉学类',
+        '内科类', '皮肤病类', '外科类', '眼科类', '医疗器械类', '药学类', '医学技术类', '医学美容类',
+        '医学实验类', '医学影像类', '中西医类', '中药学类', '中医学类', '重症医学类',
+    )),
+    ('艺术学', (
+        '美术学类', '设计学类', '舞蹈类', '戏剧影视类', '艺术理论类', '音乐类',
+    )),
+])
+
+# BOSS 网格名和芯片名不一致的（profpick 也维护一份）。
+# 键 = 方案里常见的写法，值 = 弹层网格里可能出现的别名；_norm 把两边归一，
+# 这样老方案里的「安全科学与工程类」也能落到网格里的「安全科学类」。
+ALIASES = {
+    '管理科学与工程类': ('管理工程类',),
+    '安全科学与工程类': ('安全科学类',),
+    '汉语文学类': ('中国语言文学类',),
+    '外国文学类': ('外国语言文学类',),
+    '新闻传播类': ('新闻传播学类',),
+    '马克思类': ('马克思主义理论类',),
+    # 2026-12-02：抽屉快捷芯片「电气电力类」/ 弹层网格「电力电气类」，两种写法都认。
+    '电力电气类': ('电气电力类',),
+    '电气电力类': ('电力电气类',),
+}
+
+_CANON = {}
+for _k, _al in ALIASES.items():
+    _CANON[_k] = _k
+    for _n in _al:
+        _CANON[_n] = _k
+
+
+def appdir_of(mod_file):
+    try:
+        return os.path.dirname(os.path.dirname(os.path.abspath(mod_file)))
+    except Exception:
+        return os.environ.get('BOSS_APPDIR') or os.getcwd()
+
+
+def live_path(appdir):
+    return os.path.join(appdir, 'logs', LIVE_NAME)
+
+
+def _norm(n):
+    n = str(n).strip()
+    return _CANON.get(n, n)
+
+
+def load_live(appdir):
+    """读客户端扫出来的精确目录；没有/坏了返回 None。"""
+    try:
+        with io.open(live_path(appdir), encoding='utf-8') as f:
+            d = json.load(f)
+        cats = d.get('cats') or []
+        out = OrderedDict()
+        for row in cats:
+            c = str(row.get('cat') or '').strip()
+            subs = [str(x).strip() for x in (row.get('subs') or []) if str(x).strip()]
+            # 2026-12-13：扫到但读空的门类也要保留（空元组），否则 load() 会
+            # 把它当「没扫到」退回 SEED —— 语言类会凭空出现「外国文学类」
+            # 这种弹层里根本点不中的幽灵项。live 是权威，空就是空。
+            if c:
+                out[c] = tuple(dict.fromkeys(subs))
+        return out or None
+    except Exception:
+        return None
+
+
+def load(appdir=None):
+    """返回 (catalog, source)：source = 'live' / 'seed'。
+
+    live 里扫到的大类**以 live 为准**（不掺内置名字，避免「幽灵专业项」）；
+    没扫到的门类才用内置快照补，保证第一次打开也有东西可选。
+    """
+    live = load_live(appdir) if appdir else None
+    if live:
+        merged = OrderedDict()
+        for c in list(live.keys()) + [x for x in SEED if x not in live]:
+            subs = live.get(c)
+            if subs is None:
+                subs = SEED.get(c, ())
+            merged[c] = tuple(dict.fromkeys(str(s).strip() for s in subs if str(s).strip()))
+        return merged, 'live'
+    # 2026-12-14：新机还没有 logs/专业目录.json 时，退回内置全量扫描快照
+    # （14 门类 145 项，真机读出来的），而不是只有 61 项的 SEED ——
+    # 否则换机后「军事学类/美术学类」会直接报「客户端目录里没有」。
+    if BUILTIN_SCAN:
+        return (OrderedDict((c, tuple(v)) for c, v in BUILTIN_SCAN.items()),
+                'builtin')
+    return OrderedDict((c, tuple(v)) for c, v in SEED.items()), 'seed'
+
+
+def save_live(appdir, catalog, extra=None):
+    p = live_path(appdir)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    rows = [{'cat': c, 'subs': list(v)} for c, v in catalog.items()]
+    d = {'version': 1,
+         'scanned_at': time.strftime('%Y-%m-%d %H:%M:%S'),
+         'cats': rows}
+    if extra:
+        d.update(extra)
+    tmp = p + '.tmp'
+    with io.open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(d, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, p)
+    return p
+
+
+def all_subs(catalog):
+    out = []
+    for c, subs in catalog.items():
+        for s in subs:
+            if s not in out:
+                out.append(s)
+    return out
+
+
+def cat_of(catalog, name):
+    """某个专业类属于哪个大类；找不到返回 None。"""
+    want = _norm(name)
+    for c, subs in catalog.items():
+        for s in subs:
+            if _norm(s) == want or s == name:
+                return c
+    return None
+
+
+def unknown(catalog, names):
+    """names 里目录中没有的（UI 标红提示用）。"""
+    known = {_norm(s) for s in all_subs(catalog)}
+    return [n for n in names if _norm(n) not in known]
+
+
+class Selection(object):
+    """已选专业（按 BOSS 芯片语义：最多 5 个，可增可减，顺序稳定）。"""
+
+    def __init__(self, names=(), max_n=MAX_MAJORS):
+        self.max_n = max_n
+        self.names = []
+        for n in names or []:
+            self.add(n, quiet=True)
+
+    def add(self, name, quiet=False):
+        """加入一个；满了返回 False（quiet=True 不抛错）。"""
+        n = str(name or '').strip()
+        if not n or n in UNSET:
+            return False
+        if n in self.names:
+            return True
+        if len(self.names) >= self.max_n:
+            return False
+        self.names.append(n)
+        return True
+
+    def remove(self, name):
+        n = str(name or '').strip()
+        if n in self.names:
+            self.names.remove(n)
+            return True
+        return False
+
+    def clear(self):
+        self.names = []
+
+    def replace(self, names):
+        self.names = []
+        dropped = []
+        for n in names or []:
+            if not self.add(n):
+                if str(n).strip() not in UNSET:
+                    dropped.append(str(n).strip())
+        return dropped
+
+    def full(self):
+        return len(self.names) >= self.max_n
+
+    def __len__(self):
+        return len(self.names)
+
+    def __contains__(self, n):
+        return str(n).strip() in self.names
+
+    def chips(self):
+        return list(self.names)
+
+
+# ---------------------------------------------------------------- 客户端扫描
+def scan_from_client(main, log=print, cats=None, per_cat_scrolls=2):
+    """扫当前 BOSS「修改筛选专业」弹层，返回 OrderedDict(门类 -> [专业类...])。
+
+    弹层结构：左栏 14 个门类；点左栏把右边网格切到该门类。
+    2026-12-07 实机（2560x1600@150%）纠正了 2026-12-01 的旧结论：**每个门类的
+    全部专业类一屏就读完**（工学 33 / 医学 30 / 理学 10 / 语言类 14），
+    滚轮落在标题行上连滚 2 次两屏一模一样。所以做法就是最朴素的那条：
+      1) 逐个门类点一下，读当前这一屏；
+      2) 读到空、或者读到的还是**上一个门类那一屏**（点击被弹层吞掉）就补点一次；
+      3) 只有网格真顶到弹层下沿（别的分辨率/窗口高度）才滚，滚不出新名字立刻收手；
+      4) 收尾按「别家门类的首项」截断，防止滚屏兜底把下一个门类串进来。
+    不管成败，最后都用「取消」关弹层 —— 以前中途抛异常弹层会一直留在客户端上，
+    下一次扫描直接把它当成「已经开着」。
+
+    2026-12-07 提速：原来每门类无条件滚 2 次（每次滚完再整树读一遍），
+    14 个门类白花 154 秒；现在按几何判断「是不是真没读完」，实测 0 次滚轮，
+    每门类只读 1 遍树。左栏门类矩形也从开头那遍树里缓存下来（弹层不会动）。
+
+    需要 BOSS 以 --force-renderer-accessibility 启动（正式程序会自己带；
+    手动开的客户端 UIA 是空的，会明确报错，不会乱点）。
+    """
+    from . import profpick as pp
+
+    nodes = pp._nodes(main, keep_empty=True)
+    if not pp._picker_open(nodes):
+        # 2026-12-07：原来用 _edit_btn —— 它只看当前视口。不同岗位抽屉小节
+        # 多少不一样，「专业」那一行经常被滚到视口外，于是扫描直接报
+        # 「抽屉里没找到」。改用 _find_edit：先回顶，再一屏屏往下找，
+        # 粗翻找不到再按 1 格慢翻一遍（和 apply_majors 走同一条路）。
+        #
+        # 同一天量到的事实（probe\_open_picker_probe.py）：弹层**点一次就开**，
+        # 但要点完 7.1 秒 _picker_open 才变 True。这里原来只 sleep(0.8) 就判死，
+        # 所以第一次真扫直接抛「点了『修改筛选专业』但弹层没出来」—— 不是 BOSS
+        # 没带无障碍参数，是等得不够。统一走 pp._open_picker（9 秒 × 3 轮）。
+        if not pp._open_picker(main, log):
+            raise RuntimeError('点了「修改筛选专业」但弹层没出来（UIA 没内容？'
+                               'BOSS 可能不是带无障碍参数启动的）')
+        nodes = pp._nodes(main, keep_empty=True)
+    present = [n for n, _r, _e in nodes]
+    todo = [c for c in (cats or CATS) if c in present]
+    if not todo:
+        raise RuntimeError('弹层左栏一个门类都没认出来（UIA 空）')
+
+    # 左栏是固定列表，弹层不挪窝 —— 矩形从开头那遍树里缓存，省 14 遍整树读。
+    cat_rects = {c: r for c, r in pp._cats(nodes)}
+
+    def _click_cat(c, fresh=False):
+        cr = None if fresh else cat_rects.get(c)
+        if cr is None:
+            cr = pp._cat(pp._nodes(main, keep_empty=True), c)
+        if cr is None:
+            return False
+        pp._click_rect(main, cr)
+        time.sleep(0.45)
+        return True
+
+    def _read():
+        """读当前这一屏：返回 (名字列表, 是否顶到弹层下沿)。"""
+        ns = pp._nodes(main, keep_empty=True)
+        items = pp._grid_all(ns)
+        box = pp._popup_box(ns)
+        y1 = box[2] if box else None
+        if not items:
+            return [], False
+        ys = sorted({int(r[1]) for _n, r in items})
+        bottom = ys[-1]
+        if len(ys) >= 2:
+            pitch = min(b - a for a, b in zip(ys, ys[1:]))
+        else:
+            pitch = (items[0][1][3] - items[0][1][1]) * 3
+        truncated = bool(y1 is not None and (y1 - bottom) < pitch * 1.5)
+        return [n for n, _r in items], truncated
+
+    def _read_stable(settle=0.35, timeout=2.6):
+        """连续两次读到同一屏才算数。
+
+        2026-12-14 实机：点完门类 0.45s 就读，会抓到切换动画的中间态——
+        体育学只读到 ['设计学类']，然后被当成体育学的目录写进 LIVE，
+        「设计学类」跑批时实际点到的是上一屏。这里要求两次间隔
+        >= settle 的读取完全一致；只有 1 项时再多等一轮才认。
+        """
+        end = time.time() + timeout
+        last, last_t = None, 0.0
+        while True:
+            got, tr = _read()
+            now = time.time()
+            if got and got == last and (now - last_t) >= settle:
+                if len(got) > 1 or (now - last_t) >= settle * 2:
+                    return got, tr
+            if got != last:
+                last, last_t = got, now
+            if now >= end:
+                return got, tr
+            time.sleep(0.2)
+
+    def _read_change(before, timeout=3.2):
+        """点完门类，等到网格内容真的换掉再认。
+
+        2026-12-14 实机：点击生效可能滞后 0.45s 以上，`_read_stable` 会把
+        「上一门类那屏」当成稳定结果收下，后面每个门类都慢一拍（公安类
+        读到的还是体育学那屏，连补点也一路串下去）。这里要求读到的屏
+        与点击前不同，且连续两次一致才返回。
+        """
+        end = time.time() + timeout
+        last = None
+        while True:
+            got, tr = _read()
+            if got and got != before:
+                if got == last:
+                    return got, tr
+                last = got
+            if time.time() >= end:
+                return _read_stable(0.25, 0.6)
+            time.sleep(0.2)
+
+    out = OrderedDict()
+    prev = None
+    seen = []          # 所有读过的屏；任何一屏重现都说明点击被吞或动画没完
+    # 上一次扫描（live 优先）当先验：某门类读到的东西和它零重合、
+    # 或者只剩 1 项而先验有一堆，都按「没切过去」处理。
+    try:
+        prior, _src = load(appdir_of(__file__))
+    except Exception:
+        prior = OrderedDict()
+    try:
+        for c in todo:
+            if not _click_cat(c):
+                log('[专业目录] %s：左栏点不到，跳过' % c)
+                out[c] = []
+                continue
+            before = seen[-1] if seen else None
+            got, truncated = (_read_change(before) if before
+                              else _read_stable())
+            # 2026-12-03 实机：「理学」第一下点击会被弹层吞掉，网格还是上一屏。
+            # 2026-12-14：不再只跟上一屏比 —— 任何读过的屏重现都算没切过去。
+            if not got or got in seen:
+                log('[专业目录] %s：%s，补点一次'
+                    % (c, '第一下没切过去' if not got else '读到的还是读过的屏'))
+                _click_cat(c, fresh=True)
+                got, truncated = _read_change(got)
+            # 与快照/上次扫描对不上，或者读到的更像别的门类那一屏：再补点一次。
+            prior_c = set(prior.get(c) or ())
+            seed = set(SEED.get(c) or ()) | prior_c
+            suspect = bool(seed) and (not (set(got) & seed)
+                                      or (len(got) <= 1 < len(prior_c)))
+            if got and suspect:
+                best, score = None, 0
+                for c2, subs in list(SEED.items()) + list(prior.items()):
+                    sc = len(set(got) & set(subs))
+                    if sc > score:
+                        best, score = c2, sc
+                log('[专业目录] %s：读到 %d 个但与快照零重合/明显偏少%s，补点一次'
+                    % (c, len(got),
+                       ('（更像 %s 那一屏）' % best) if best else ''))
+                _click_cat(c, fresh=True)
+                got2, tr2 = _read_change(got)
+                if got2:
+                    got, truncated = got2, tr2
+            # 本次读到的比上次扫描少（UIA 节点没暴露/懒渲染）：按上次扫描补齐。
+            # 2026-12-14 实机：艺术学 6 项只读到 4 项（舞蹈类/戏剧影视类缺失），
+            # 两读都一样稳定，不是动画问题。少读名字比串别家名字安全 ——
+            # 补进来的项在设置时会被抽屉核对挡下，不会静默设错。
+            if prior_c and (not got or set(got) < prior_c):
+                miss = [n for n in (prior.get(c) or ()) if n not in got]
+                if miss:
+                    log('[专业目录] %s：本次少读到 %s，按上次扫描补齐'
+                        % (c, '/'.join(miss)))
+                got = list(prior.get(c) or ())
+                truncated = False
+            if got and suspect and not (set(got) & seed):
+                # 补点后还是不像本门类：宁可记 0 也不把别家的专业挂到这门类头上
+                best = max(((c2, len(set(got) & set(subs)))
+                            for c2, subs in SEED.items()),
+                           key=lambda kv: kv[1])
+                if best[0] != c and best[1] >= 2:
+                    log('[专业目录] %s：读到的是 %s 那一屏，记 0 个（防串门类）'
+                        % (c, best[0]))
+                    seen.append(got)
+                    prev = got
+                    out[c] = []
+                    continue
+                log('[专业目录] %s：仍与快照零重合，按读到内容记录'
+                    '（服务端可能改过名）' % c)
+            if got and prior_c and len(got) <= 1 < len(prior_c):
+                log('[专业目录] %s：补点后仍只有 %d 项（上次 %d 项），记 0 个'
+                    % (c, len(got), len(prior_c)))
+                seen.append(got)
+                prev = got
+                out[c] = []
+                continue
+            if not got:
+                log('[专业目录] %s：补点后网格还是空的，记 0 个' % c)
+                out[c] = []
+                continue
+            if prev is not None and got == prev:
+                log('[专业目录] %s：补点后还是上一门类那一屏，记 0 个'
+                    '（不把上一门类的专业记到这个门类头上）' % c)
+                out[c] = []
+                continue
+            # 兜底：别的分辨率/窗口高度下一屏可能读不全，才滚。滚不动立刻收手。
+            for _k in range(max(0, int(per_cat_scrolls))):
+                if not truncated:
+                    break
+                try:
+                    box = pp._grid_box(pp._nodes(main, keep_empty=True))
+                except Exception:
+                    box = None
+                if not box or not pp._wheel(main, box, 2):
+                    break
+                time.sleep(0.3)
+                new, truncated = _read()
+                new = [n for n in new if n not in got]
+                if not new:
+                    break
+                got.extend(new)
+            prev = got
+            seen.append(got)
+            out[c] = got
+            log('[专业目录] %s：%d 个' % (c, len(got)))
+
+        # 去串门类：滚屏兜底可能把下一个门类的段首带进来。任一门类的首项如果
+        # 出现在别的门类中间，就从那儿截断（只认首项，不认中间项，误伤最小）。
+        firsts = {}
+        for c, v in out.items():
+            if v:
+                firsts.setdefault(v[0], c)
+        for c, v in out.items():
+            cut = len(v)
+            for i, n in enumerate(v):
+                if i > 0 and n in firsts and firsts[n] != c:
+                    cut = i
+                    break
+            if cut < len(v):
+                log('[专业目录] %s：截掉串进来的 %d 个（%s 起）'
+                    % (c, len(v) - cut, v[cut]))
+                out[c] = v[:cut]
+    finally:
+        # 2026-12-07：以前扫描中途抛异常就没人关弹层，弹层会一直留在客户端上，
+        # 下一次扫描直接把它当「已经开着」。现在无论成败都用「取消」收尾。
+        try:
+            pp._close_picker(main, False, log)
+        except Exception as exc:
+            log('[专业目录] 关弹层失败（可能还开着，请手动关）：%r' % (exc,))
+    return out
+
+
+def _grid_names(main):
+    """读弹层右栏网格当前可见的专业类名（按阅读顺序）。
+
+    2026-12-07：判据统一到 profpick._grid_all（纯几何），这里只做转发。
+    之前这里自己写了一套判据，前后换过三版，每一版都在这台机器上丢数据：
+
+      * v1「跳过 is_offscreen」—— 这个 UIA provider 把弹层里**所有**节点都标成
+        offscreen，等于把 100% 的网格项都跳过，网格整个读空。
+      * v2「列频次」—— 初始那屏只有 6 个专业类，x=1777 / x=2045 两列各只出现
+        1 次，频次 <2 就整列被扔。
+      * v3「抽屉行剔除 + 名字以『类』结尾」—— 抽屉污染是挡住了，但**语言类
+        整个门类被清空**：语言类的专业类是 英语/日语/法语… 这种 2~4 字的语言名，
+        一个都不带「类」（2026-12-07 实机 dump 确认，4 行 14 个）。
+        更糟的是 load() 会把空门类悄悄退回 SEED 的「外国文学类」——
+        界面上能选，弹层里根本点不中。
+
+    真正的判据是几何：网格列 = 弹层框内最上面一行、列间距 >=150px 的那些 x；
+    网格行 = 整行节点都落在网格列上的行。抽屉内容列很密，过不了这一关。
+    """
+    from . import profpick as pp
+    return [n for n, _r in pp._grid_all(pp._nodes(main, keep_empty=True))]

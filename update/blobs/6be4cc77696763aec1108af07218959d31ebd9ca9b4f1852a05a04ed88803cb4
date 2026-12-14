@@ -1,0 +1,198 @@
+# -*- coding: utf-8 -*-
+r"""跑批心跳日志（第 119 个补丁，v2.16.05）—— 只写日志，不改任何行为。
+
+为什么加它
+==========
+操作者 2026-12-07：「这部分在日志里面做好详细记载，我们跑完再修复吧」。
+P0-C（122 秒卡死）、P0-D（重建列表 385.7 秒零收益）现在只能靠事后猜：
+`跑批诊断-*.json` 是一堆快照、`progress.json` 只记「现在第几步」，
+**中间那 122 秒里程序到底卡在哪一步、卡了多久，日志里没有时间线**。
+
+做法：一个 daemon 线程，跑批期间每 30 秒往 app-*.log 写一行：
+
+    [心跳] 第 29 步 · 本步 41 秒 · 全批 6 分 12 秒 · 岗位 3/12 · 名单 15 个
+           · 今日 28 · 客户端 1737x993 可见 · 风控 真实0/可疑0
+
+判断「在跑」用 batchguard 的磁盘心跳（progress.json / live.json），不猜。
+**不碰客户端、不点、不写任何文件**（除了日志本身）。
+回滚：删 PATCHES 里的 "diagbeat"，或 BOSS_DIAGBEAT=0。
+"""
+
+import os
+import threading
+import time
+
+STATE = {"lines": 0, "started": False, "last_step": None, "step_since": 0.0}
+
+MARK = "[心跳]"
+EVERY = 30.0
+
+
+def _on():
+    v = os.environ.get("BOSS_DIAGBEAT", "1")
+    return str(v).strip().lower() not in ("0", "", "false", "no", "off")
+
+
+def _appdir():
+    d = os.environ.get("BOSS_APPDIR")
+    if d and os.path.isdir(d):
+        return d
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _json(rel):
+    import io
+    import json
+    try:
+        return json.load(io.open(os.path.join(_appdir(), rel), encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _say(msg):
+    try:
+        import logging
+        logging.getLogger("rpa_replica.boss_greet").info(msg)
+        return
+    except Exception:
+        pass
+    try:
+        from rpa_replica import acctscope
+        acctscope._say(msg, "info")
+    except Exception:
+        try:
+            print(msg)
+        except Exception:
+            pass
+
+
+def _mmss(sec):
+    try:
+        s = int(max(0, sec))
+    except Exception:
+        return "?"
+    if s < 60:
+        return "%d 秒" % s
+    return "%d 分 %02d 秒" % (s // 60, s % 60)
+
+
+def _client():
+    try:
+        from rpa_replica import whoami, win32 as w32
+        hwnd = whoami._client_hwnd()
+        if not hwnd:
+            return "客户端 没找到"
+        rc = w32.window_rect(hwnd)
+        vis = "可见" if w32.is_window_visible(hwnd) else "不可见"
+        try:
+            cov = "被挡" if w32.is_covered(hwnd) else "未挡"
+        except Exception:
+            cov = "?"
+        return "客户端 %dx%d %s/%s" % (int(rc[2] - rc[0]), int(rc[3] - rc[1]),
+                                       vis, cov)
+    except Exception:
+        return "客户端 ?"
+
+
+def _line():
+    d = _json(os.path.join("logs", "progress.json")) or {}
+    step = d.get("step") or {}
+    no = step.get("no")
+    plan = d.get("plan") or {}
+    rows = plan.get("rows") or []
+    idx = d.get("current_post_index") or 0
+    started = str(d.get("started_at") or "")
+    total = 0.0
+    try:
+        if started:
+            total = time.time() - time.mktime(
+                time.strptime(started, "%Y-%m-%d %H:%M:%S"))
+    except Exception:
+        pass
+    # 「本步多久」：步号变了就重置，没变就累加 —— 卡死时这一项会一直涨
+    now = time.time()
+    if no != STATE["last_step"]:
+        STATE["last_step"] = no
+        STATE["step_since"] = now
+    step_s = now - (STATE["step_since"] or now)
+    names = 0
+    try:
+        from rpa_replica import acctpost
+        nm = acctpost._get(acctpost._greet(acctpost.STATE.get("cfg")),
+                           "post_names", None)
+        names = len(nm) if isinstance(nm, list) else 0
+    except Exception:
+        pass
+    quota = ""
+    try:
+        from rpa_replica import quota
+        s = quota.STATE or {}
+        quota = "风控 真实%s/可疑%s" % (s.get("real", 0), s.get("suspect", 0))
+    except Exception:
+        pass
+    # progress.json 的 current_post_index 本身已经是 1 起的，别再 +1：
+    # 2026-12-10 诊断包出现过「岗位 6/5」这种丢人计数。只做 0..len 夹紧。
+    try:
+        cur = int(idx or 0)
+    except Exception:
+        cur = 0
+    if rows:
+        cur = min(max(cur, 0), len(rows))
+    else:
+        cur = 0
+    return ("%s 第 %s 步 · 本步 %s · 全批 %s · 岗位 %s/%s · 名单 %d 个 · %s · %s"
+            % (MARK, no if no is not None else "?",
+               _mmss(step_s), _mmss(total),
+               cur, len(rows), names,
+               _client(), quota or "风控 ?"))
+
+
+def _running():
+    """现在是不是真有一批在跑（只读 batchguard 的磁盘心跳）。
+
+    `batchguard._batch_running()` 返回 **(bool, 说明) 元组**，不是 bool ——
+    直接 `bool(fn())` 恒真，心跳会一直在没跑批的时候也打。
+    """
+    try:
+        from rpa_replica import batchguard
+        fn = getattr(batchguard, "_batch_running", None)
+        r = fn() if callable(fn) else False
+        return bool(r[0]) if isinstance(r, tuple) else bool(r)
+    except Exception:
+        return False
+
+
+def _loop():
+    while True:
+        try:
+            time.sleep(EVERY)
+            if not _running():
+                STATE["last_step"] = None
+                continue
+            _say(_line())
+            STATE["lines"] += 1
+        except Exception:
+            time.sleep(EVERY)
+
+
+def install(log=print):
+    if not _on():
+        log("%s BOSS_DIAGBEAT=0，不装（跑批时没有 30 秒心跳）" % MARK)
+        return False
+    if STATE["started"]:
+        return False
+    try:
+        t = threading.Thread(target=_loop, name="diagbeat", daemon=True)
+        t.start()
+        STATE["started"] = True
+        log("%s 已装：跑批期间每 30 秒一行时间线（卡死时「本步」会一直涨）" % MARK)
+        return True
+    except Exception as exc:
+        log("%s 装不上（不影响跑批）：%r" % (MARK, exc))
+        return False
+
+
+def uninstall():
+    STATE.update({"lines": 0, "started": False, "last_step": None,
+                  "step_since": 0.0})
+    return True

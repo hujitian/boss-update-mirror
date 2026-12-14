@@ -1,0 +1,709 @@
+# -*- coding: utf-8 -*-
+"""quiet.py —— 后台安静模式（2026-11-23）。
+
+用户诉求（2026-11-23）：
+
+> 「有什么办法可以让他在后台打招呼不影响我鼠标键盘」
+> 「有没有什么办法解决」
+
+## 实测结论（不是猜的）
+
+| 客户端 | 前台时 UIA 树 | 后台（失焦）时 UIA 树 |
+|---|---|---|
+| **手动开的**（命令行里没有 `--force-renderer-accessibility`） | 631 条 | **0 条** ← 一个字读不到 |
+| **程序自己拉起的**（带两个标志） | 18 条 | **18 条** ← 一直活着 |
+
+（2026-11-23 实测：另起一个带标志的独立实例当对照，它的窗口从头到尾没在前台过，
+树照样在；你那 8 个进程一个没动。）
+
+所以根因是**一条**，不是一堆：
+
+    程序复用了你手动开的那只客户端 → 那只没带无障碍标志 → Chromium 失焦就不建
+    无障碍树 → 程序读不到任何东西 → 只好抢前台 → 抢前台就顶掉你正在用的窗口。
+
+Chromium 的无障碍树是「用到了才建」的；`--force-renderer-accessibility` +
+`--disable-features=CalculateNativeWinOcclusion` 就是让它**不用焦点也建**。
+
+## 打扰你的其实有两条，不是一条
+
+1. **抢前台**（`SetForegroundWindow` / `BringWindowToTop` / `AttachThreadInput`）——
+   把你正在用的窗口顶掉、打断你打字。最大的一条。
+2. **物理鼠标键盘**（`SendInput` / `SetCursorPos`）—— 挪你的鼠标指针、转你的
+   滚轮、把 PageDown 打进你的聊天框。物理输入打给的是**当前前台窗口**，
+   不是 BOSS，所以它落在谁身上完全看当时谁在前台。
+
+第 2 条的关键洞察：**字节码里本来就有后台安全的路，只是物理那条排在前面。**
+
+| 动作 | 现成的后台安全做法 | 位置 |
+|---|---|---|
+| 刷新列表 F5 | `post_key(hwnd, F5)`（PostMessage，带扫描码） | `_reload_list_page` |
+| 点「打招呼」 | UIA `Invoke`（不动鼠标、不用焦点） | `_click_greet` |
+| 滚列表 | 键盘 PageUp/PageDown（`press(33/34)`） | `_scroll_cards_raw` |
+| 点卡片 / 切岗位 | **没有** —— 只有物理 `win32.click` | `_open_card` / `open_post_dropdown` |
+
+而且列表**只认键盘**：
+
+> 「这个列表没有 ScrollPattern（实测 UIA 里翻遍了也没有），鼠标滚轮在这个
+> Electron 窗口上也不灵，只有键盘 PageUp / PageDown 真的动」
+
+（`_scroll_top` 的注释，实测记录）
+
+所以本补丁干三件事：
+
+1. **认得出客户端带没带无障碍标志**（读主进程命令行）。带 → 安静模式生效；
+   不带 → 照旧抢前台（不抢就真的读不到，是干不成活的），但**明确告诉用户怎么办**。
+2. **安静模式下不抢前台**：包 `GreetRunner._ensure_front` 和
+   `BossLocator._front_ready`，带标志时直接跳过。
+3. **物理输入改成「定向投递」**：把 `win32` 的 click / move_to / wheel /
+   press / hotkey / type_text 全部改成 **PostMessage 直接投给 BOSS 窗口**
+   （见 `quietinput.py`）—— 不抢前台、不动你的鼠标指针、不经过系统键盘。
+
+## 自检 + 自动降级（不拿你的跑批做实验）
+
+定向投递在**别的** Chromium 版本上不一定认。安静模式第一次生效时做一次自检：
+拿「岗位选择器」试点一下 —— 它的效果最好认（点开就是一堆岗位项），
+而且本来每切一次岗位就要点它，副作用可控。
+
+* 自检通过 → 安静模式生效，全程不碰你的鼠标键盘。
+* 自检不通过 → **自动降级**回「抢前台 + 物理点击」（跟以前一模一样），
+  并在日志和报告里写清楚降级了。程序不会瘫。
+
+配置开关（都写在 `config.json` → `greet` 下）：
+
+* `quiet_background`（true/false，默认 true）—— 整个后台安静模式。
+* `quiet_input`（true/false，默认 true）—— 只关「物理输入改定向投递」这一条，
+  抢前台照旧。定向投递出问题、又还想继续用后台模式时用它单独关。
+
+（字节码的 `GreetConfig` 不认未知键，所以这两个开关由本模块自己读 config.json。）
+
+## 不做什么
+
+· 不改点招呼的方式（本来就是 UIA Invoke）。
+· 不改关键词、阈值、判定 —— 一条都不改。
+· 不动账本、不动客户端状态。
+· 客户端没带标志时，安静模式自动退化成「照旧抢前台」，不会把程序搞坏。
+"""
+import io
+import json
+import os
+import time
+
+APPDIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CFG_PATH = os.path.join(APPDIR, "config.json")
+
+A11Y_FLAG = "--force-renderer-accessibility"
+OCCLUSION_FLAG = "--disable-features=CalculateNativeWinOcclusion"
+
+# 统计（进程级）
+#   下面这几个是**调用次数**；带 phys_ 前缀的是**真的发出去了物理动作**的次数。
+STATS = {"click": 0, "move_to": 0, "wheel": 0, "press": 0,
+         "set_foreground": 0, "quiet_skip": 0,
+         "phys_click": 0, "phys_move": 0, "phys_wheel": 0, "phys_press": 0,
+         "post_click": 0, "post_key": 0, "post_wheel": 0}
+_last_report = dict(STATS)
+
+# 安静模式状态机
+STATE = {
+    "a11y": False,      # 客户端带了无障碍标志（后台读得到树）
+    "probed": False,    # 自检做过了没有
+    "probe_ok": False,  # 自检结果
+    "probe_tries": 0,   # 自检试了几次（测不出来就别一直试）
+    "degraded": False,  # 已降级（自检没过 / 手动关）
+}
+CURRENT_LOC = None     # 当前的 BossLocator（自检要用）
+
+# 自检时的等待（点开下拉要等它渲染出来；关掉也要等）
+PROBE_WAIT_OPEN = 1.6
+PROBE_WAIT_CLOSE = 0.8
+
+_cfg_cache = {"mtime": 0, "bg": True, "inp": True}
+
+
+def _cfg_flags():
+    """读 config.json 的 greet.quiet_background / greet.quiet_input。按 mtime 缓存。"""
+    try:
+        mt = os.path.getmtime(CFG_PATH)
+    except Exception:
+        return (True, True)
+    if _cfg_cache["mtime"] != mt:
+        bg, inp = True, True
+        try:
+            with io.open(CFG_PATH, encoding="utf-8") as fh:
+                data = json.load(fh)
+            g = data.get("greet") or {}
+            bg = bool(g.get("quiet_background", True))
+            inp = bool(g.get("quiet_input", True))
+        except Exception:
+            bg, inp = True, True
+        _cfg_cache["mtime"] = mt
+        _cfg_cache["bg"] = bg
+        _cfg_cache["inp"] = inp
+    return (_cfg_cache["bg"], _cfg_cache["inp"])
+
+
+def _quiet_cfg():
+    """后台安静模式总开关。"""
+    return _cfg_flags()[0]
+
+
+def _quiet_input_cfg():
+    """「物理输入改定向投递」这一个开关。"""
+    return _cfg_flags()[1]
+
+
+def quiet_enabled():
+    return _quiet_cfg() and _quiet_input_cfg()
+
+
+def quiet_active():
+    """真正在生效的状态：开关开了 + 客户端带标志 + 自检没判死 + 没降级。"""
+    return bool(quiet_enabled() and STATE["a11y"]
+                and not STATE["degraded"])
+
+
+def _client_cmdline(pid):
+    try:
+        import psutil
+        return list(psutil.Process(int(pid)).cmdline())
+    except Exception:
+        return []
+
+
+def client_a11y_state(hwnd):
+    """这只客户端带没带无障碍标志。返回 (带标志?, 原因)。
+
+    找不到就按「没带」处理 —— 宁可老实地抢前台，也不要在读不到树的时候硬撑。
+    """
+    try:
+        from . import win32
+        pid = win32.window_pid(hwnd)
+    except Exception:
+        return (False, "拿不到客户端 pid")
+    if not pid:
+        return (False, "拿不到客户端 pid")
+    cmd = _client_cmdline(pid)
+    if not cmd:
+        return (False, "读不到客户端命令行")
+    joined = " ".join(cmd)
+    has_a11y = A11Y_FLAG in joined
+    has_occ = OCCLUSION_FLAG in joined
+    if has_a11y and has_occ:
+        return (True, "两个标志都在")
+    if has_a11y:
+        return (True, "有 %s（缺遮挡标志）" % A11Y_FLAG)
+    return (False, "命令行里没有 %s" % A11Y_FLAG)
+
+
+# ================================================================ 定向投递
+def _qi():
+    from . import quietinput
+    return quietinput
+
+
+def _degrade(log=print, why=""):
+    """自检没过 → 降级回「抢前台 + 物理点击」。"""
+    if STATE["degraded"]:
+        return
+    STATE["degraded"] = True
+    msg = ("[安静模式] 自检没过（%s）：后台点不动客户端 —— 已自动降级成"
+           "「抢前台 + 物理点击」，行为跟以前一样，不会把你的鼠标键盘弄丢。"
+           % (why or "PostMessage 投递进去没反应"))
+    try:
+        log(msg)
+    except Exception:
+        pass
+    try:
+        from . import boss_greet
+        boss_greet.log.warning("%s", msg)
+    except Exception:
+        pass
+
+
+def _probe(log=print):
+    """后台点击到底能不能用？返回 True / False / None（还测不了）。
+
+    拿「岗位选择器」试：点开就是一堆岗位项，关掉就没了 —— 效果最好认，
+    而且本来每切一次岗位就要点它，副作用可控。
+    """
+    loc = CURRENT_LOC
+    if loc is None:
+        return None
+    try:
+        el = loc.post_selector()
+    except Exception:
+        el = None
+    if el is None:
+        return None                      # 页面还没画出来，不算失败
+    try:
+        r = el.rect
+    except Exception:
+        return None
+    cx = (r[0] + r[2]) // 2
+    cy = (r[1] + r[3]) // 2
+    qi = _qi()
+    hwnd = qi.CURRENT_HWND
+    if not hwnd:
+        return False
+    if not qi.post_click(hwnd, cx, cy):
+        return False
+    time.sleep(PROBE_WAIT_OPEN)
+    try:
+        items = loc.post_items()
+    except Exception:
+        items = []
+    if not items:
+        return False                     # 点了没反应 = 不认 PostMessage
+    # 关掉，恢复原状（这个浮层留着会盖住页面，下一次点击就落到它身上）
+    qi.post_click(hwnd, cx, cy)
+    time.sleep(PROBE_WAIT_CLOSE)
+    try:
+        left = loc.post_items()
+    except Exception:
+        left = []
+    if left:
+        qi.post_click(hwnd, cx, cy)
+        time.sleep(PROBE_WAIT_CLOSE)
+    return True
+
+
+def _maybe_probe(log=print, force=False):
+    """自检（整个进程基本只做一次）。返回 True / False / None（还测不了）。
+
+    拿「岗位选择器」试点：点开就是一堆岗位项，关掉就没了 —— 效果最好认，
+    而且本来每切一次岗位就要点它，副作用可控。
+
+    force=True 的地方是「点下拉之前」—— 那一刻岗位选择器一定在，成功率最高。
+    其它地方（_ensure_front）只是碰碰运气，试几次还不行就不试了，
+    别为了自检把每个动作都拖慢。
+    """
+    if STATE["probed"]:
+        return STATE["probe_ok"]
+    if not force and STATE.get("probe_tries", 0) >= 3:
+        return None
+    STATE["probe_tries"] = int(STATE.get("probe_tries", 0)) + 1
+    v = _probe(log)
+    if v is None:
+        return None                      # 页面还没画出来，下一次再试
+    STATE["probed"] = True
+    STATE["probe_ok"] = bool(v)
+    if v:
+        log("[安静模式] 自检通过：后台点击有效 —— 全程不碰你的鼠标键盘")
+    else:
+        _degrade(log, "PostMessage 点下去没反应")
+    return bool(v)
+
+
+def _remember(loc_or_runner, hwnd):
+    """记住当前客户端窗口 + 定位器（定向投递都要用）。"""
+    qi = _qi()
+    if hwnd:
+        qi.set_hwnd(hwnd)
+    if loc_or_runner is not None and hasattr(loc_or_runner, "post_selector"):
+        globals()["CURRENT_LOC"] = loc_or_runner
+
+
+def _wrap_redirect(mod, name, handler):
+    """给 win32 的一个函数装「定向投递」版。
+
+    handler(orig, *args, **kwargs) —— 自己决定要不要调 orig。
+    """
+    orig = getattr(mod, name, None)
+    if orig is None or getattr(orig, "_quiet_redirected", False):
+        return False
+
+    def f(*a, **k):
+        return handler(orig, *a, **k)
+
+    f.__name__ = name
+    f.__doc__ = getattr(orig, "__doc__", None)
+    f._quiet_redirected = True
+    f._quiet_counted = True
+    setattr(mod, name, f)
+    return True
+
+
+def _install_redirectors(log=print):
+    """把物理输入全部改成「投给 BOSS 窗口的消息」。"""
+    try:
+        from . import win32
+    except Exception as exc:
+        log("[安静模式] 定向投递装不上（不影响跑批）：%s" % exc)
+        return False
+
+    def _h_click(orig, *a, **k):
+        STATS["click"] += 1
+        if not quiet_active():
+            return orig(*a, **k)
+        qi = _qi()
+        hwnd = qi.CURRENT_HWND
+        if not hwnd:
+            return orig(*a, **k)
+        if not STATE["probed"]:
+            _maybe_probe(log)
+            if STATE["degraded"]:
+                return orig(*a, **k)
+        x = a[0] if len(a) > 0 else k.get("x")
+        y = a[1] if len(a) > 1 else k.get("y")
+        button = k.get("button", a[2] if len(a) > 2 else "left")
+        times = k.get("times", a[3] if len(a) > 3 else 1)
+        interval = k.get("interval", a[4] if len(a) > 4 else 0.05)
+        if qi.post_click(hwnd, x, y, button, times, interval):
+            STATS["post_click"] += 1
+            return None
+        return orig(*a, **k)
+
+    def _h_move_to(orig, *a, **k):
+        STATS["move_to"] += 1
+        if not quiet_active():
+            return orig(*a, **k)
+        qi = _qi()
+        x = a[0] if len(a) > 0 else k.get("x")
+        y = a[1] if len(a) > 1 else k.get("y")
+        qi.post_move(qi.CURRENT_HWND, x, y)
+        return None                       # 真指针一动不动
+
+    def _h_wheel(orig, *a, **k):
+        STATS["wheel"] += 1
+        if not quiet_active():
+            return orig(*a, **k)
+        qi = _qi()
+        delta = a[0] if len(a) > 0 else k.get("delta", -120)
+        times = a[1] if len(a) > 1 else k.get("times", 1)
+        qi.post_wheel(qi.CURRENT_HWND, delta, times)
+        STATS["post_wheel"] += 1
+        return None
+
+    def _h_press(orig, *a, **k):
+        STATS["press"] += 1
+        if not quiet_active():
+            return orig(*a, **k)
+        qi = _qi()
+        name = a[0] if len(a) > 0 else k.get("name")
+        times = a[1] if len(a) > 1 else k.get("times", 1)
+        delay = k.get("delay", a[2] if len(a) > 2 else 0.03)
+        hwnd = qi.CURRENT_HWND
+        if not hwnd or not qi.vk_of(name):
+            return orig(*a, **k)           # 不认识的键 → 老老实实走原路
+        for _ in range(max(1, int(times or 1))):
+            qi.post_key(hwnd, name)
+            time.sleep(delay)
+        STATS["post_key"] += 1
+        return None
+
+    def _h_hotkey(orig, *a, **k):
+        if not quiet_active():
+            return orig(*a, **k)
+        qi = _qi()
+        names = list(a) if a else list(k.get("names") or ())
+        if len(names) == 1 and isinstance(names[0], (list, tuple)):
+            names = list(names[0])
+        if not names or not qi.CURRENT_HWND:
+            return orig(*a, **k)
+        qi.post_hotkey(qi.CURRENT_HWND, names)
+        STATS["post_key"] += 1
+        return None
+
+    def _h_type_text(orig, *a, **k):
+        if not quiet_active():
+            return orig(*a, **k)
+        qi = _qi()
+        text = a[0] if len(a) > 0 else k.get("text", "")
+        if not text or not qi.CURRENT_HWND:
+            return orig(*a, **k)
+        qi.post_text(qi.CURRENT_HWND, text)
+        return None
+
+    def _h_set_foreground(orig, *a, **k):
+        STATS["set_foreground"] += 1
+        if not quiet_active():
+            return orig(*a, **k)
+        qi = _qi()
+        qi.STATS["no_foreground"] += 1
+        return False                       # 老实说：没抢，也不会真去抢
+
+    def _h_show_window(orig, *a, **k):
+        """ShowWindow 是第三条暗路：SW_SHOWMAXIMIZED / SW_RESTORE 本身就会激活窗口。
+
+        `ensure_maximized`（点基准坐标之前）、`restore_boss_window`（还原窗口）
+        都走这里。安静模式下**不改窗口状态**（定向投递用 UIA 坐标，不需要最大化），
+        只有真正最小化时才用 SW_SHOWNOACTIVATE 还原（还原但不激活）。
+        """
+        if not quiet_active():
+            return orig(*a, **k)
+        hwnd = a[0] if len(a) > 0 else k.get("hwnd")
+        try:
+            from . import win32 as _w
+            if _w.window_is_minimized(hwnd):
+                rest = a[2:] if len(a) > 2 else ()
+                return orig(hwnd, 4, *rest, **k)      # SW_SHOWNOACTIVATE
+        except Exception:
+            pass
+        return None
+
+    ok = True
+    for nm, handler in (("click", _h_click), ("move_to", _h_move_to),
+                        ("wheel", _h_wheel), ("press", _h_press),
+                        ("hotkey", _h_hotkey), ("type_text", _h_type_text),
+                        ("set_foreground", _h_set_foreground),
+                        ("show_window", _h_show_window)):
+        if not _wrap_redirect(win32, nm, handler):
+            ok = False
+    if ok:
+        log("[安静模式] 已装：物理鼠标键盘全部改成投递给客户端窗口"
+            "（不抢前台、不动你的指针、不经过系统键盘）")
+    return ok
+
+
+def install(log=print):
+    """装上后台安静模式。返回 True = 装上了。"""
+    try:
+        from . import boss_greet
+    except Exception as exc:
+        log("[安静模式] 装不上（不影响跑批）：%s" % exc)
+        return False
+
+    cls = getattr(boss_greet, "GreetRunner", None)
+    loc_cls = getattr(boss_greet, "BossLocator", None)
+    if cls is None:
+        log("[安静模式] 找不到 GreetRunner（版本对不上？）")
+        return False
+
+    glog = getattr(boss_greet, "log", None)
+
+    def _log_info(fmt, *args):
+        if glog is not None:
+            try:
+                glog.info(fmt, *args)
+                return
+            except Exception:
+                pass
+        try:
+            log(fmt % args if args else fmt)
+        except Exception:
+            pass
+
+    def _log_warn(fmt, *args):
+        if glog is not None:
+            try:
+                glog.warning(fmt, *args)
+                return
+            except Exception:
+                pass
+        try:
+            log(fmt % args if args else fmt)
+        except Exception:
+            pass
+
+    # ---------- ① 物理输入改成定向投递 ----------
+    if not getattr(cls, "_quiet_redirect_installed", False):
+        _install_redirectors(log)
+        cls._quiet_redirect_installed = True
+
+    # ---------- ② 不抢前台（只有客户端带标志时才敢）----------
+    if not getattr(cls, "_quiet_nosteal_installed", False):
+        _orig_ensure_front = cls._ensure_front
+
+        def _ensure_front_quiet(self, *a, **k):
+            try:
+                hwnd = int(getattr(self, "hwnd", 0) or 0)
+                _remember(getattr(self, "loc", None), hwnd)
+                if _quiet_cfg():
+                    ok, why = client_a11y_state(hwnd)
+                    if not ok:
+                        # self.hwnd 可能是换新/重启前的旧句柄 —— 拿旧句柄去读
+                        # 命令行当然读不到，会误判成「没带标志」然后白抢前台。
+                        # 重新按进程找一次真窗口再判。
+                        try:
+                            real = int(getattr(boss_greet,
+                                               "find_boss_window", lambda: 0)())
+                        except Exception:
+                            real = 0
+                        if real and real != hwnd:
+                            hwnd = real
+                            try:
+                                self.hwnd = hwnd
+                            except Exception:
+                                pass
+                            _remember(getattr(self, "loc", None), hwnd)
+                            ok, why = client_a11y_state(hwnd)
+                            if ok:
+                                _log_info("[安静模式] 绑定的窗口句柄是旧的，"
+                                          "已改绑到 %s（%s）", hwnd, why)
+                    if ok:
+                        STATE["a11y"] = True
+                        STATE["a11y_confirmed"] = True
+                        _maybe_probe(log)   # 页面没画出来就下次再测
+                        # 树在后台也活着（实测：带标志的实例失焦时读数一模一样）
+                        STATS["quiet_skip"] += 1
+                        self._quiet_skipped = int(
+                            getattr(self, "_quiet_skipped", 0) or 0) + 1
+                        if not getattr(self, "_quiet_told", False):
+                            self._quiet_told = True
+                            _log_info("[安静模式] 客户端带无障碍标志（%s）"
+                                      "—— 后台读得到树，不再抢你的前台",
+                                      why)
+                        return None
+                    # 一次读不到命令行**不能**把已经确认过的状态打回去。
+                    # 2026-11-23 真机踩过：偶发读到空壳窗的 pid → 这里把
+                    # a11y 设成 False → 之后所有拦截全部失效 → 又抢前台了。
+                    # 只要这只客户端曾被确认带标志，就保持 True。
+                    if not STATE.get("a11y_confirmed"):
+                        STATE["a11y"] = False
+                    if not STATE["a11y"] and not getattr(self, "_quiet_warned",
+                                                         False):
+                        self._quiet_warned = True
+                        msg = ("[安静模式] 这只客户端**没带** %s —— "
+                               "Chromium 失焦就不建无障碍树，后台读不到任何东西，"
+                               "只能照旧抢前台（会顶掉你正在用的窗口）。"
+                               "要真正后台跑：把现在这只 BOSS 关掉，"
+                               "让程序自己拉一只带标志的（可能需要你扫一次码）。"
+                               "（当前命令行：%s）"
+                               % (A11Y_FLAG, why))
+                        _log_warn("%s", msg)
+                        try:
+                            self.summary.details.append(
+                                "安静模式没生效：客户端没带 %s，"
+                                "后台跑不了（会抢前台）。关掉这只让程序自己拉一只。"
+                                % A11Y_FLAG)
+                        except Exception:
+                            pass
+            except Exception as exc:
+                _log_info("[安静模式] 判断标志失败（照旧抢前台）：%s", exc)
+            return _orig_ensure_front(self, *a, **k)
+
+        _ensure_front_quiet.__name__ = "_ensure_front"
+        _ensure_front_quiet.__doc__ = getattr(_orig_ensure_front, "__doc__", None)
+        cls._ensure_front = _ensure_front_quiet
+        cls._quiet_nosteal_installed = True
+        log("[安静模式] 已装：客户端带无障碍标志时不再抢前台")
+
+    # ---------- ③ 前台守卫：定向投递不需要前台 ----------
+    # 字节码里 open_post_dropdown 每次点之前都要问「抢到前台了吗」，抢不到就
+    # 跳过点击（点了也是点在别人身上）。改成定向投递之后，点的是 BOSS 自己的
+    # 消息队列，被谁盖住都不相干 —— 所以安静模式下直接放行。
+    if loc_cls is not None and not getattr(loc_cls,
+                                           "_quiet_front_installed", False):
+        _orig_front_ready = loc_cls._front_ready
+
+        def _front_ready_quiet(self, *a, **k):
+            try:
+                hwnd = int(getattr(self, "hwnd", 0) or 0)
+                _remember(self, hwnd)
+                if quiet_enabled():
+                    ok, why = client_a11y_state(hwnd)
+                    if ok:
+                        STATE["a11y"] = True
+                        STATE["a11y_confirmed"] = True
+                        _maybe_probe(log, force=True)   # 自检放这儿：点下拉之前，
+                                            # 岗位选择器一定已经在了
+                        return True
+                    # 同上：确认过的状态不要被偶发失败打回去
+                    if not STATE.get("a11y_confirmed"):
+                        STATE["a11y"] = False
+            except Exception:
+                pass
+            return _orig_front_ready(self, *a, **k)
+
+        _front_ready_quiet.__name__ = "_front_ready"
+        _front_ready_quiet.__doc__ = getattr(_orig_front_ready, "__doc__", None)
+        loc_cls._front_ready = _front_ready_quiet
+        loc_cls._quiet_front_installed = True
+        log("[安静模式] 已装：定向投递不需要抢前台，切岗位不再顶掉你的窗口")
+
+    # ---------- ⑥ 把「抢前台」的最后一条暗路也堵上 ----------
+    # 传 2026-11-23 真机：安静模式自检通过了、win32.set_foreground 也拦了，
+    # 前台还是被 53/60 次抢回去。原因：_ensure_front 走的是
+    # boss_greet._bring_boss_front（SW_RESTORE + SetForegroundWindow +
+    # BringWindowToTop + AttachThreadInput 自己一套），**根本不经过
+    # win32.set_foreground** —— 我拦的那层它绕过去了。
+    # 这里直接包模块级函数。唯一的例外：窗口被最小化 / 跑到屏幕外时要放行，
+    # 否则 Chromium 不渲染，UIA 树一个字都读不到（那就是另一类故障了）。
+    if not getattr(boss_greet, "_quiet_bring_installed", False):
+        _orig_bring = getattr(boss_greet, "_bring_boss_front", None)
+        if _orig_bring is not None:
+            def _bring_boss_front_quiet(hwnd, settle=0.4, *a, **k):
+                if quiet_active():
+                    try:
+                        from . import win32 as _w
+                        if not _w.window_is_minimized(hwnd):
+                            _qi().STATS["no_foreground"] += 1
+                            return None
+                    except Exception:
+                        pass
+                return _orig_bring(hwnd, settle, *a, **k)
+
+            _bring_boss_front_quiet.__name__ = "_bring_boss_front"
+            _bring_boss_front_quiet.__doc__ = getattr(
+                _orig_bring, "__doc__", None)
+            boss_greet._bring_boss_front = _bring_boss_front_quiet
+            boss_greet._quiet_bring_installed = True
+            log("[安静模式] 已装：_bring_boss_front 那条暗路也堵上了"
+                "（最小化时仍会还原，否则读不到树）")
+
+    # ---------- ⑤ 保险：切岗位失败 → 自检一次，不认就降级 ----------
+    # 万一 PostMessage 点击在这个客户端上不认，最先暴露的就是「切岗位失败」。
+    # 那时候立刻自检一次：自检也不过就降级回物理点击，别让一整批岗位都被跳过。
+    if not getattr(cls, "_quiet_postfail_installed", False):
+        _orig_select_post = cls.select_post
+
+        def select_post_quiet(self, post, *a, **k):
+            out = _orig_select_post(self, post, *a, **k)
+            try:
+                if (out is False and quiet_active()
+                        and not STATE["degraded"] and not STATE["probed"]):
+                    _maybe_probe(log)
+            except Exception as exc:
+                _log_info("[安静模式] 切岗位失败后的自检出错：%s", exc)
+            return out
+
+        select_post_quiet.__name__ = "select_post"
+        select_post_quiet.__doc__ = getattr(_orig_select_post, "__doc__", None)
+        cls.select_post = select_post_quiet
+        cls._quiet_postfail_installed = True
+        log("[安静模式] 已装：切岗位失败会自动自检并降级（不会连累一整批岗位）")
+
+    # ---------- ④ 一岗跑完，报这一岗动了你多少次鼠标键盘 ----------
+    if not getattr(cls, "_quiet_report_installed", False):
+        _orig_greet_scanned = cls.greet_scanned
+
+        def greet_scanned_quiet(self, post, target, *a, **k):
+            before = dict(STATS)
+            out = _orig_greet_scanned(self, post, target, *a, **k)
+            try:
+                d_click = STATS["click"] - before["click"]
+                d_move = STATS["move_to"] - before["move_to"]
+                d_wheel = STATS["wheel"] - before["wheel"]
+                d_press = STATS["press"] - before["press"]
+                d_fg = STATS["set_foreground"] - before["set_foreground"]
+                d_skip = STATS["quiet_skip"] - before["quiet_skip"]
+                d_pc = STATS["post_click"] - before["post_click"]
+                d_pk = STATS["post_key"] - before["post_key"]
+                d_pw = STATS["post_wheel"] - before["post_wheel"]
+                pname = str(getattr(post, "post_name", "") or "")
+                if (d_click or d_move or d_wheel or d_press or d_fg or d_skip
+                        or d_pc or d_pk or d_pw):
+                    _log_info(
+                        "[安静模式] 岗位「%s」这一轮：物理点击 %d、"
+                        "移鼠标 %d、滚轮 %d、模拟按键 %d、抢前台 %d"
+                        "（省掉 %d）；定向投递 点击 %d、按键 %d、滚轮 %d",
+                        pname, d_click, d_move, d_wheel, d_press,
+                        d_fg, d_skip, d_pc, d_pk, d_pw)
+                    try:
+                        self.summary.details.append(
+                            "%s：物理点击 %d、移鼠标 %d、滚轮 %d、按键 %d、"
+                            "抢前台 %d（省掉 %d）；定向投递 点击 %d、按键 %d、滚轮 %d"
+                            % (pname, d_click, d_move, d_wheel, d_press,
+                               d_fg, d_skip, d_pc, d_pk, d_pw))
+                    except Exception:
+                        pass
+            except Exception as exc:
+                _log_info("[安静模式] 统计失败（不影响跑批）：%s", exc)
+            return out
+
+        greet_scanned_quiet.__name__ = "greet_scanned"
+        greet_scanned_quiet.__doc__ = getattr(_orig_greet_scanned, "__doc__", None)
+        cls.greet_scanned = greet_scanned_quiet
+        cls._quiet_report_installed = True
+        log("[安静模式] 已装：一岗跑完报这一岗动了你多少次鼠标键盘")
+
+    return True

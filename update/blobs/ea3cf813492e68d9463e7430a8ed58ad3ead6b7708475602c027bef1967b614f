@@ -1,0 +1,125 @@
+# 修复记录-20261118-01 客户端「控制不了」的真因：BSTR 指针被截断
+
+## 症状
+- 09:11 / 09:59 / 10:09 / 10:12 四次跑批，全部在 **[阶段 3/12] 第 16 步「进 boss_打招呼推荐页面（左侧导航「推荐」）」** 挂掉：
+  `OSError: exception: access violation reading 0x0000000073A871D4`（另一次是 `0x000000007360EDD4`）
+- 同批次 `_wait_login` 一路 `布尔=True`（`BOSS 客户端已登录`），第 4/6/8 步坐标点击也都正常执行。
+
+## 走过的弯路（记下来别再踩）
+- 以为是无障碍参数丢了：`greet.launch_args` + 快捷方式都已带 `--force-renderer-accessibility`，
+  抓 `Win32_Process.CommandLine` 确认主进程命令行确实带上了，**不是参数问题**。
+- 以为树被 Chromium 关了：用 **.NET `System.Windows.Automation`** 量，`FindAll(Descendants, Text)` 恒为 0，
+  而 Edge 554/421、ZCode 4052/1133 正常 → 结论一度是「客户端 a11y 坏了」。
+  **这个结论是错的**：.NET UIA 对这只 Electron 客户端读不出东西，属于测量工具的问题。
+- 因此试过：裸 flag 冷启动、`--force-renderer-accessibility=complete`、
+  `SPI_SETSCREENREADER` 系统屏幕阅读器标志（已还原为 False）、
+  WM_GETOBJECT（OBJID_CLIENT / UiaRootObjectId）直捅渲染子窗口 —— 全部无效，因为方向本来就错了。
+- 机器 02:26 重启、09:06 客户端崩溃（`crash-dumps/reports/noDump.txt`）都只是时间上的巧合，不是原因。
+
+## 真因
+用工具**自己那套** `rpa_replica/uia.py`（纯 ctypes 的 IUIAutomation，零第三方依赖）直接问客户端，
+才拿到真相：`find_all(control_type='Text')` → **145 条**，整树 **227 个元素**，`Hyperlink 推荐` 就在里面。
+
+崩的是 **按名字精确查找** 这一条路：
+
+    _oleaut32 = ctypes.oledll.oleaut32          # oledll 默认把返回值当 32 位 HRESULT
+    var.bstrVal = _oleaut32.SysAllocString(...) # 64 位 BSTR 指针被截成 32 位
+
+截断后的指针（形如 `0x73A871D4`）塞进 VARIANT 交给 UIA，Chromium 一解引用就
+`access violation reading 0x0000000073A871D4` —— 日志里那串地址就是这么来的，两次地址不同因为堆地址每次都变。
+
+为什么登录态检测没炸、第 16 步炸：`name_contains` 是「按控件类型 FindAll + Python 里筛名字」（int 条件），
+走到第 16 步才第一次用到 **name 精确匹配 → BSTR 条件**。
+
+## 改动（`D:\recovered\replica\rpa_replica\uia.py`）
+1. `_oleaut32` 由 `ctypes.oledll.oleaut32` 改为 `ctypes.WinDLL('oleaut32')`，并显式声明
+   `SysAllocString.restype = c_void_p` / `argtypes = [c_wchar_p]`、`SysFreeString.argtypes = [c_void_p]`。
+2. `_method(ptr, index, *argtypes)` 原来是 pycdc 留的空壳（`pass # Decompyle incomplete`）——
+   FindFirst/FindAll/GetCurrentPattern 全部走它，补成 vtable 取函数指针：
+   `ctypes.WINFUNCTYPE(c_long, c_void_p, *argtypes)(_vtbl(ptr)[index])`。
+3. `_prop` 整段被 pycdc 打碎（`finally` 里 `return None` 把所有返回值吃掉），重写成
+   BSTR→`ctypes.wstring_at`、I4→`lVal`、BOOL→`bool`，`finally` 只负责 `SysFreeString`。
+4. `name` / `automation_id` / `class_name` 三个 property 是桩（恒返回 `''`），补回 `_prop(...) or ''`。
+5. `find` / `find_all` / `_cond` / `find_all_cond` 的参数默认值丢了（`scope` 默认成了
+   `(None,None,None,None,'descendants')` 这种元组，等价于永远按 children 找），补回 `None` / `'descendants'`。
+6. `find_all` / `find_all_cond` 的 `finally` 里多了一句 `return None`（把 `items` 吃掉），
+   改成 `finally` 只 Release，函数末尾 `return items`。
+
+## 验收
+    D:\Python310\python.exe -I probe\tb_find.py <hwnd>
+    win: <Pane name='BOSS直聘' ... rect=(320, 116, 1600, 924)>
+    ok: <Hyperlink name='推荐' auto_id='' rect=(327, 387, 435, 429)>
+    cond ok: c_void_p(1412951172688)
+
+    D:\Python310\python.exe -I probe\uia_probe.py <hwnd>
+    find_all() -> 227 ；Text count = 145 ；Hyperlink '推荐' 命中
+
+## 遗留
+- 同类截断要全量扫：凡 `oledll` / `windll` 默认 restype 是 `c_int` 而函数返回指针的
+  （`SysAllocString`、`GetForegroundWindow`、`CreateWindowExW`、`OpenProcess`、`ShellExecuteW` …），
+  都要显式 `restype = c_void_p`。光修 uia.py 不够，`win32.py` 也要过一遍。
+- 部署的 `BOSS自动打招呼.exe`（2026-11-17 16:22，v2.12.0）里若也是这份 uia.py，同样带这个 bug，
+  必须在源码修好后重打包才会好。
+
+## 补充：全树 restype 审计（2026-11-18 13:32，直接读原件 pyc 的字节码）
+结论：**uia.py 是唯一的洞**，别处都声明了。
+
+| 模块 | 原件里的 restype/argtypes 声明 |
+|---|---|
+| `rpa_replica/win32.py` | **84 条**（`_declare_signatures()` 一次性声明：GetForegroundWindow / GetWindowDC / CreateCompatibleDC / CreateCompatibleBitmap / SelectObject / OpenProcess / GlobalAlloc / WindowFromPoint / GetAncestor / SendInput … 全带） |
+| `boss_greet_app.py` | 5 条（GetDC / GetDeviceCaps / ReleaseDC / GlobalLock） |
+| `rpa_replica/filter_ui.py` | 4 条（WindowFromPoint / GetAncestor） |
+| `rpa_replica/boss_greet.py` | 3 条（wake_a11y 里的 SendMessageTimeoutW / EnumChildWindows） |
+| `rpa_replica/uia.py` | **0 条** ← 就是这里 |
+
+所以不是“满地都是截断”，是只有这一处漏了；也解释了为什么只有 **按名字精确匹配** 会崩：
+别的调用（Int 条件、坐标点击、截图、剪贴板、进程查询）全都有显式签名。
+
+顺带记一笔不影响结果的：`boss_greet.py` 的 `input_desktop_ok()` 调 `OpenInputDesktop` 没声明 restype，
+但桌面句柄是小整数（0x2c 这种），截断后真假判断仍然成立，暂不动它。
+
+---
+
+# 二、装进程序目录（2026-11-18 13:5x）
+
+## 做了什么
+`D:\7z\BOSS自动打招呼\` 根下现在就是一套可跑的原版字节码 + 修好的 uia.py：
+
+    boss_greet_app.pyc          ← exe 里的同一个入口
+    rpa_replica\*.pyc           ← 42 个模块，与 exe 里 md5 全等（cmp_pyc.py 比对 same=42 diff=0）
+    rpa_replica\uia.py          ← 修复版源码（优先于同名 pyc）
+    dual_slider.pyc             ← 从 exe PYZ 补抽，上一轮漏了
+    tools\recruit_review.pyc    ← 同上（selfcheck 用）
+    boot.pyw                    ← 桌面入口
+
+桌面 `BOSS自动打招呼.lnk` 已从"打开文件夹"改成
+`pythonw.exe "…\boot.pyw"`，工作目录=程序目录，图标仍用 exe 的。
+旧 lnk 备份为 `BOSS自动打招呼.lnk.bak-openfolder`。
+
+## 踩到的坑（值得记）
+1. **上一轮的 pyc 抽取是"按需子集"**，不是全量：GUI 一开就
+   `ModuleNotFoundError: No module named 'dual_slider'`。别再假设"跑批能跑=模块齐"，
+   跑批只走 greet_job→boss_greet，压根不碰 GUI。
+2. 于是自己写了 PyInstaller CArchive/PYZ 解析（`probe\exe_extract_one.py`、
+   `exe_dump_app.py`、`exe_pyz_inventory.py`）：exe 里 1212 个 archive 条目、PYZ 974 个模块，
+   本程序自己的只有 44 个（boss_greet_app + 42×rpa_replica + dual_slider + tools.recruit_review）。
+   `[d]` 资源条目 0 个 —— 所以程序目录里不需要补图片/字体。
+3. `app_dir()` 是 `os.path.dirname(os.path.abspath(__file__))`（非 frozen 分支），
+   **不认识 BOSS_APPDIR**。所以字节码必须放在程序目录根下，
+   放进子目录 `runtime\` 会让它去那儿找 `config.json` 并新建一套空配置。
+4. `pythonw` 下 `sys.stdout` 是 `None`，`print` 会炸；`boot.pyw` 先把它接到
+   `logs\launcher.log` 再 exec 字节码。
+
+## 验收
+    entry_test.py        → 窗口 1.5s 起来：'BOSS 招聘助手  v2.12.0'
+    shortcut_test.py     → 走桌面 .lnk 同样 1.5s 起来，关掉正常
+    smoke_paths.py       → HERE/CONFIG/LOG_DIR/REPO 全部 = D:\7z\BOSS自动打招呼
+    gui_uia_check.py     → uia 走 SourceFileLoader（源码版）；
+                           find(name='推荐') 在隐藏窗口上返回 None 而不是崩
+                           （窗口隐藏时 Chromium 只给 5 个元素，属正常，不是 bug）
+
+## 还没验的
+GUI 里"开始"按钮点下去的那条路没真点过（用户当时在用机器，没去抢前台）。
+跑的引擎与跑批同一条（GreetRunner），但按钮→批次的接线要等一次真实点击才能算验完。
+
+

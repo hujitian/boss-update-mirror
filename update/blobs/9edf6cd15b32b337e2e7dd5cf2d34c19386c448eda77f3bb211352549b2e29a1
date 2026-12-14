@@ -1,0 +1,233 @@
+# -*- coding: utf-8 -*-
+"""跑批统一运行态与时间解析。
+
+所有 watchdog 只读这里的语义，不各自猜 ``paused``、``stopped`` 或
+``progress.json`` 的字段。未知状态不被当作 RUNNING，避免暂停/休息/预览
+被误报成卡死；这个模块不触碰客户端、不改变业务判定。
+"""
+from __future__ import absolute_import
+
+import datetime as _dt
+import json
+import os
+import time
+
+RUNNING = "RUNNING"
+PAUSED = "PAUSED"
+STOPPED = "STOPPED"
+LOCKED = "LOCKED"
+REST = "REST"
+PREVIEW = "PREVIEW"
+UNKNOWN = "UNKNOWN"
+
+_SUPPRESS = frozenset((PAUSED, STOPPED, LOCKED, REST, PREVIEW, UNKNOWN))
+
+
+class Snapshot(object):
+    __slots__ = ("state", "reason", "source", "updated_at")
+
+    def __init__(self, state, reason="", source="", updated_at=None):
+        self.state = str(state or UNKNOWN)
+        self.reason = str(reason or "")
+        self.source = str(source or "")
+        self.updated_at = updated_at
+
+    @property
+    def active(self):
+        return self.state == RUNNING
+
+    @property
+    def suppress_watchdog(self):
+        return self.state in _SUPPRESS
+
+    def as_dict(self):
+        return {"state": self.state, "reason": self.reason,
+                "source": self.source, "updated_at": self.updated_at}
+
+
+def _truth(v):
+    if isinstance(v, str):
+        return v.strip().lower() not in ("", "0", "false", "no", "off", "none", "null")
+    return bool(v)
+
+
+def _text(v):
+    return str(v or "").strip().lower()
+
+
+def _mapping(obj):
+    if isinstance(obj, dict):
+        return obj
+    data = getattr(obj, "data", None)
+    if isinstance(data, dict):
+        return data
+    return {}
+
+
+def _get(obj, *names):
+    data = _mapping(obj)
+    for name in names:
+        if name in data:
+            return data.get(name)
+        try:
+            value = getattr(obj, name)
+        except Exception:
+            value = None
+        if value is not None:
+            return value
+    return None
+
+
+def normalize(value):
+    """把历史模块里的状态词收敛为统一状态。"""
+    s = _text(value)
+    if not s:
+        return ""
+    if s in ("running", "run", "active", "working", "执行中", "运行中"):
+        return RUNNING
+    if s in ("paused", "pause", "暂停", "已暂停", "operator_pause", "risk_paused"):
+        return PAUSED
+    if s in ("stopped", "stop", "stopping", "aborted", "abort", "停止", "已停止", "中止"):
+        return STOPPED
+    if s in ("locked", "lock", "locked_out", "锁定", "已锁定", "zero_gain_locked"):
+        return LOCKED
+    if s in ("rest", "break", "休息", "休息中", "休息时间"):
+        return REST
+    if s in ("preview", "dry_run", "dry-run", "预览", "演练"):
+        return PREVIEW
+    if s in ("unknown", "未知"):
+        return UNKNOWN
+    return ""
+
+
+def _from_object(obj):
+    if obj is None:
+        return None
+    # 显式强状态优先，不能让 status=running 覆盖用户停止。
+    for names, state, reason in (
+        (("aborted", "stop", "stopped", "cancelled", "canceled"), STOPPED, "stop flag"),
+        (("locked", "locked_out", "zero_gain_locked"), LOCKED, "lock flag"),
+        (("resting", "on_rest", "rest"), REST, "rest flag"),
+        (("preview", "dry_run", "dryrun"), PREVIEW, "preview flag"),
+        (("paused", "risk_paused", "operator_paused"), PAUSED, "pause flag"),
+    ):
+        for name in names:
+            if _truth(_get(obj, name)):
+                return Snapshot(state, reason, "object.%s" % name)
+
+    for name in ("runtime_state", "run_state", "batch_state", "state", "status"):
+        value = _get(obj, name)
+        state = normalize(value)
+        if state:
+            return Snapshot(state, "state=%s" % value, "object.%s" % name)
+
+    summary = _get(obj, "summary")
+    if summary is not None and summary is not obj:
+        hit = _from_object(summary)
+        if hit is not None:
+            hit.source = "summary." + hit.source
+            return hit
+
+    evt = _get(obj, "_pause_evt", "pause_evt", "pause_event")
+    if evt is not None:
+        try:
+            if hasattr(evt, "is_set") and not evt.is_set():
+                return Snapshot(PAUSED, "pause event is cleared", "pause_event")
+        except Exception:
+            pass
+    # 真实 GreetRunner 没有统一 status 字段，但工作中的 runner 会同时
+    # 持有 summary/progress；只在这个强信号存在时推断 RUNNING。
+    if not isinstance(obj, dict) and (_get(obj, "progress") is not None
+                                       or _get(obj, "current_post") is not None):
+        return Snapshot(RUNNING, "runner inferred active", "runner")
+    return None
+
+
+def inspect(target=None, *, progress=None, live=None, appdir=None):
+    """返回统一快照；没有明确运行态时返回 UNKNOWN，不猜成 RUNNING。"""
+    hit = _from_object(target)
+    if hit is not None:
+        return hit
+    for obj, source in ((progress, "progress"), (live, "live")):
+        if not isinstance(obj, dict):
+            continue
+        hit = _from_object(obj)
+        if hit is not None:
+            hit.source = source + "." + hit.source
+            return hit
+    if target is None:
+        root = appdir or os.environ.get("BOSS_APPDIR")
+        if root:
+            for filename, source in (("progress.json", "progress"), ("live.json", "live")):
+                try:
+                    with open(os.path.join(root, "logs", filename), "r", encoding="utf-8") as fh:
+                        data = json.load(fh)
+                    hit = _from_object(data)
+                    if hit is not None:
+                        hit.source = source + "." + hit.source
+                        return hit
+                except Exception:
+                    continue
+    return Snapshot(UNKNOWN, "no explicit runtime state", "none")
+
+
+def should_not_judge(target=None, *, progress=None, live=None, appdir=None):
+    """watchdog 是否必须让路。UNKNOWN 也让路，防止误报。"""
+    return inspect(target, progress=progress, live=live, appdir=appdir).suppress_watchdog
+
+
+def parse_timestamp(value, *, now=None):
+    """解析完整/短时间戳，短时间戳按当前日并处理跨午夜。
+
+    支持 epoch、ISO、``YYYY-mm-dd HH:MM:SS[,ms]``、``HH:MM:SS[,ms]``。
+    解析失败返回 None，不把错误时间当作新鲜心跳。
+    """
+    if value is None or value == "":
+        return None
+    now = float(time.time() if now is None else now)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return float(value)
+        except Exception:
+            return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        if raw.endswith("Z"):
+            return _dt.datetime.fromisoformat(raw[:-1] + "+00:00").timestamp()
+        if "T" in raw:
+            return _dt.datetime.fromisoformat(raw).timestamp()
+    except Exception:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S,%f", "%Y-%m-%d %H:%M:%S",
+                "%Y/%m/%d %H:%M:%S,%f", "%Y/%m/%d %H:%M:%S"):
+        try:
+            return time.mktime(time.strptime(raw, fmt)) if "%f" not in fmt else _dt.datetime.strptime(raw, fmt).timestamp()
+        except Exception:
+            continue
+    for fmt in ("%H:%M:%S,%f", "%H:%M:%S"):
+        try:
+            parsed = _dt.datetime.strptime(raw, fmt)
+            base = _dt.datetime.fromtimestamp(now).replace(
+                hour=parsed.hour, minute=parsed.minute, second=parsed.second,
+                microsecond=parsed.microsecond)
+            stamp = base.timestamp()
+            if stamp > now + 60.0:
+                stamp -= 86400.0
+            return stamp
+        except Exception:
+            continue
+    return None
+
+
+def age(value, *, now=None):
+    stamp = parse_timestamp(value, now=now)
+    if stamp is None:
+        return None
+    return max(0.0, float(time.time() if now is None else now) - stamp)
+
+
+__all__ = ["RUNNING", "PAUSED", "STOPPED", "LOCKED", "REST", "PREVIEW",
+           "UNKNOWN", "Snapshot", "age", "inspect", "normalize",
+           "parse_timestamp", "should_not_judge"]

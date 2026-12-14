@@ -1,0 +1,586 @@
+# -*- coding: utf-8 -*-
+"""gainstop.py —— 本岗位「零增益」止损：先续命，续不动才收工（2026-11-27 改）。
+
+用户原话（11-27 17:0x → 23:1x 两次）
+    「我最近一次打150个招呼的时候，好像有100个 好像直接卡了70多分钟，也没打招呼。」
+    「不要收工啊，为什么要收工呢？你收工你还不如重新打呢。」
+
+现场证据（批次 153901-d39e → 停在 16:51:24，日志原样）
+-------------------------------------------------------
+    QE成品工程师（target 100）
+      15:52 开跑 → 16:51 静默，59 分钟
+      判了 553 人 / 19 页，只打成 5 个
+      最后 50 分钟零放行、零打招呼
+
+字节码里确实有止损，但两道都不够快：
+  · `_greet_paged` 的 `empty_rounds >= 20` —— 要连着 20 页（约 500 人）
+    没人放行才收工。QE 那 5 个人稀稀拉拉散在 19 页里，计数器从没到 20。
+  · `_post_timeout` 的墙钟上限按「还要打几次」算：至少 10 分钟 + 每次 90 秒。
+    target=100 时上限约 150 分钟 —— 池子早干了它也认为「时间还早」。
+
+第一版补丁直接「到点收工」，用户当场否掉：**「你收工你还不如重新打呢」**。
+对 —— 11-25 那批 471 人里大头就是「重建列表」带出来的，干挖干等是最差的选择。
+
+现在的行为（续命优先）
+----------------------
+只包三个方法，判定口径一个字不碰：
+
+  ① `_judge_scan(post, seen)`：每判完一轮记一笔（几人 / 放行几个 / 连续几人不中
+     / 距上次放行多久）。日志多一行 `[零增益]`。
+  ② 到线（连续 `BOSS_GAINSTOP_PEOPLE`=120 人 或 `BOSS_GAINSTOP_MIN`=12 分钟
+     没放行）→ **先续命**，三步台阶，每步都要真换成一批人才算数：
+       1. **临时放宽筛选**（relax 补丁：活跃度 +1 档、薪资补左右相邻格）→ 重设筛选，
+          列表重拉；
+       2. 再来一轮零放行 → **放宽第 2 档**（活跃度 +2 档、薪资「不限」）；
+       3. 还不行 → `_rebuild_list` 点「筛选→确定」重拉一遍。
+     合计最多 `BOSS_GAINSTOP_RESCUES`=3 次。
+  ③ 重拉回来如果是同一批人（`_greet_paged` 会读成「这一页一个新面孔都没读到」），
+     字节码下一步就是 `_empty_batch_rescue` 判「列表到底」准备收岗 —— 这里再接一级
+     **F5 重载**（`_reload_list_page`，字节码自己的第 2 级手段：只重画候选人列表、
+     筛选不丢），每岗 `BOSS_GAINSTOP_F5`=1 次。
+  ④ 放宽、重拉、F5 全试过还零放行，或者这一整段干挖累计超过
+     `BOSS_GAINSTOP_TOTAL_MIN`=30 分钟 → 才叫停这一岗（`_post_timeout` 返回
+     True，字节码四处调用方本来就按 True 收工），并把原因写进 summary。
+
+也就是说：**先放宽条件换一批人，再重拉/重画；都换了还没有人，才认这岗干了。**
+放宽只在这次批次、只在这个岗位生效（见 relax.py），配置里的默认条件一个字节不改。
+`quotafill` 那些「没打够就重建再扫」的轮次不会被提前掐掉 —— 本补丁只砍
+「人还在判、一分钟一分钟零产出」的那种空转。
+
+安全性
+------
+* 只在「这一轮一个人都没放行」时累计；放行一个就清零（续命次数也清零）；
+* 续命是一次性的：`_rebuild_list` 返回 False（真到底 / 字节码不让重建 /
+  rebuildcap 已判死）就立刻收工，不会无限重拉；
+* 用户点了停止 / dry-run → 原样放行，不干预；
+* 判定、关键词、必要条件、阈值、词表、筛选、次数、城市、活跃度 —— 全部不碰；
+* 所有开关设 0 → 整个补丁哑火（等于没装）。
+
+回滚
+----
+`bootstrap.PATCHES` 里删掉 "gainstop"（文件留着）；或设
+`BOSS_GAINSTOP_PEOPLE=0` + `BOSS_GAINSTOP_MIN=0`（续命次数也归零）。
+"""
+import os
+import time
+
+try:
+    from . import runtime_state
+except Exception:
+    runtime_state = None
+
+APP_DIR = os.environ.get("BOSS_APPDIR") or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))
+
+
+def _env_int(name, default):
+    try:
+        v = int(str(os.environ.get(name, "")).strip())
+        return v if v >= 0 else default
+    except Exception:
+        return default
+
+
+def _cap_people():
+    return _env_int("BOSS_GAINSTOP_PEOPLE", 120)
+
+
+def _cap_min():
+    return _env_int("BOSS_GAINSTOP_MIN", 12)
+
+
+def _max_rescues():
+    return _env_int("BOSS_GAINSTOP_RESCUES", 3)
+
+
+def _max_f5():
+    return _env_int("BOSS_GAINSTOP_F5", 1)
+
+
+def _total_min():
+    return _env_int("BOSS_GAINSTOP_TOTAL_MIN", 30)
+
+
+def _now():
+    return time.time()
+
+
+def _post_name(post):
+    if post is None:
+        return ""
+    if isinstance(post, str):
+        return post.strip()
+    return str(getattr(post, "post_name", "") or "").strip()
+
+
+def _quota_left(runner):
+    """这一岗还剩几个名额；读不到就按「还有」算（宁可按还有，别提前放弃）。"""
+    try:
+        s = getattr(runner, "summary", None)
+        d = getattr(s, "post_done", None)
+        t = getattr(s, "post_target", None)
+        if d is None or t is None:
+            return 1
+        return max(0, int(t) - int(d))
+    except Exception:
+        return 1
+
+
+def _is_pass(v):
+    """判定值 (打不打, 理由) 里的「打不打」。字符串/布尔都要认。"""
+    try:
+        x = v[0] if isinstance(v, (tuple, list)) else v
+    except Exception:
+        return False
+    if isinstance(x, str):
+        return x.strip() not in ("", "0", "False", "false", "不打", "跳过")
+    return bool(x)
+
+
+# ---------------------------------------------------------------- 词表缺口诊断
+# P1-9（2026-11-29）：零增益到线时，别只说「零放行」，要把**卡片里反复出现、
+# 但词表里一个都没有**的词打出来 —— 激光岗 0/146 那次就是靠肉眼发现「激光」
+# 这个词不在 27 个词里。数据源用 cardsnap 已经落好的 logs/cardtext-*.jsonl
+# （只读；没有这个文件就跳过，不额外去读界面）。
+_STOP = set("""
+经验 负责 熟悉 熟练 掌握 具备 能力 工作 公司 以上 优先 相关 良好 团队 沟通 协作
+本科 大专 硕士 学历 专业 毕业 年龄 活跃 期望 优势 负责 参与 完成 进行 以及 能够
+年以上 三年 五年 两年 一年 使用 了解 精通 独立 项目 产品 技术 要求 岗位 职责
+""".split())
+_RE_CJK = None
+
+
+def _cjk_runs(s):
+    import re
+    global _RE_CJK
+    if _RE_CJK is None:
+        _RE_CJK = re.compile(r"[\u4e00-\u9fff]+|[A-Za-z][A-Za-z0-9+#.\-]{1,15}")
+    return _RE_CJK.findall(s or "")
+
+
+def _tokens(text):
+    """CJK 2~4 字 n-gram + 英文/缩写词。"""
+    out = set()
+    for run in _cjk_runs(text):
+        if run[0].isascii():
+            if len(run) >= 2:
+                out.add(run)
+            continue
+        n = len(run)
+        for k in (2, 3, 4):
+            if n < k:
+                break
+            for i in range(0, n - k + 1):
+                out.add(run[i:i + k])
+    return out
+
+
+def _covered(tok, rules):
+    """这个词是不是已经被词表覆盖（互为子串都算覆盖）。"""
+    for r in rules:
+        if not r:
+            continue
+        rl = str(r).lower()
+        tl = tok.lower()
+        if tl in rl or rl in tl:
+            return True
+    return False
+
+
+def _kwgap_report(pname, log=None, topn=15, max_cards=400):
+    """扫本岗最近的卡片，把「高频但词表没有」的词打出来。返回 [(词, 次数)]。"""
+    import io
+    import json
+    import os
+    import time
+    d = os.path.join(APP_DIR, "logs")
+    paths = []
+    for off in (0, 1):
+        day = time.strftime("%Y%m%d", time.localtime(time.time() - off * 86400))
+        p = os.path.join(d, "cardtext-%s.jsonl" % day)
+        if os.path.isfile(p):
+            paths.append(p)
+    if not paths:
+        if log:
+            log("[零增益·词表] 没有 cardtext-*.jsonl（cardsnap 没开），跳过词表缺口诊断")
+        return []
+    cards = []
+    rules = set()
+    for p in paths:
+        try:
+            with io.open(p, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        continue
+                    if str(rec.get("post") or "") != pname:
+                        continue
+                    for k in ("must", "bonus", "not"):
+                        for w in (rec.get(k) or []):
+                            if w:
+                                rules.add(str(w))
+                    txt = str(rec.get("card") or "")
+                    if txt:
+                        cards.append(txt)
+        except Exception:
+            continue
+    cards = cards[-max_cards:]
+    if not cards:
+        if log:
+            log("[零增益·词表] 本岗今天没有卡片留痕（%s），跳过词表缺口诊断" % pname)
+        return []
+    df = {}
+    for txt in cards:
+        for tok in _tokens(txt):
+            if len(tok) == 2 and tok in _STOP:
+                continue
+            if tok.isdigit():
+                continue
+            df[tok] = df.get(tok, 0) + 1
+    need = max(3, int(len(cards) * 0.05))
+    cand = [(t, n) for t, n in df.items()
+            if n >= need and not _covered(t, rules) and t not in _STOP]
+    cand.sort(key=lambda x: (-x[1], x[0]))
+    cand = cand[:topn]
+    if log:
+        if cand:
+            log("[零增益·词表] 岗位「%s」%d 张卡片里反复出现、词表里没有的词（按出现人数）：%s"
+                " —— 想放行就挑真相关的加进「加分项」，别照抄"
+                % (pname, len(cards),
+                   "、".join("%s(%d)" % (t, n) for t, n in cand)))
+        else:
+            log("[零增益·词表] 岗位「%s」%d 张卡片里没找到明显缺的词（词表不算窄，"
+                "可能是这个岗真没人了）" % (pname, len(cards)))
+    try:
+        out = os.path.join(d, "词表缺口-%s-%s.md"
+                           % (pname.replace("/", "_").replace(" ", "")[:24],
+                              time.strftime("%Y%m%d-%H%M%S")))
+        with io.open(out, "w", encoding="utf-8") as fh:
+            fh.write("# 词表缺口 · %s\n\n- 生成：%s\n- 卡片：%d 张\n"
+                     "- 现有词表：%s\n\n| 词 | 出现人数 |\n|---|---|\n"
+                     % (pname, time.strftime("%Y-%m-%d %H:%M:%S"), len(cards),
+                        "、".join(sorted(rules)[:80]) or "（没读到）"))
+            for t, n in cand:
+                fh.write("| %s | %d |\n" % (t, n))
+        if log:
+            log("[零增益·词表] 明细已写 %s" % out)
+    except Exception:
+        pass
+    return cand
+
+
+def _state(runner, pname):
+    st = getattr(runner, "_gs_state", None)
+    if not isinstance(st, dict) or st.get("post") != pname:
+        st = {"post": pname, "people": 0, "passes": 0, "dead": 0,
+              "last_pass": _now(), "z0": 0.0, "rescues": 0, "f5": 0,
+              "rl_try": 0, "stop": False, "t0": _now()}
+        runner._gs_state = st
+    return st
+
+
+def install(log=print):
+    """装上空转止损（续命版）。返回 True = 装上了。"""
+    try:
+        from . import boss_greet
+    except Exception as exc:
+        log("[零增益] 装不上（不影响跑批）：%s" % exc)
+        return False
+
+    cls = getattr(boss_greet, "GreetRunner", None)
+    if cls is None:
+        log("[零增益] 找不到 GreetRunner（版本对不上？）")
+        return False
+
+    glog = getattr(boss_greet, "log", None)
+
+    def _info(fmt, *args):
+        for fn in (getattr(glog, "info", None), log if callable(log) else None):
+            try:
+                if fn is not None:
+                    fn(fmt % args if args else fmt)
+                    return
+            except Exception:
+                continue
+
+    def _warn(fmt, *args):
+        for fn in (getattr(glog, "warning", None), getattr(glog, "info", None),
+                   log if callable(log) else None):
+            try:
+                if fn is not None:
+                    fn(fmt % args if args else fmt)
+                    return
+            except Exception:
+                continue
+
+    def _detail(self, text):
+        try:
+            self.summary.details.append(text)
+            return
+        except Exception:
+            pass
+        try:
+            self.summary.details.append(text)
+        except Exception:
+            pass
+
+    def _try_rescue(self, post, pname, st, why):
+        """先重建列表换一批人；真换不动才判这岗干了。返回 True = 还能接着挖。"""
+        max_r = _max_rescues()
+        tmin = _total_min()
+        if st["z0"] and tmin and (_now() - st["z0"]) >= tmin * 60:
+            _warn("[零增益止损] 岗位「%s」这一段干挖已经 %.0f 分钟（上限 %d 分钟）"
+                  " —— %s，本岗位收工，接着跑下一个",
+                  pname, (_now() - st["z0"]) / 60.0, tmin, why)
+            _detail(self, "%s：零增益收工 —— 干挖 %.0f 分钟（上限 %d 分钟），%s"
+                    % (pname, (_now() - st["z0"]) / 60.0, tmin, why))
+            st["stop"] = True
+            return False
+        if max_r and st["rescues"] < max_r:
+            st["rescues"] += 1
+            # 第一招：临时放宽筛选（活跃度/薪资，只这一次）—— 换出来的是「同一岗位
+            # 但条件松一档」的人，比空重建有用；放宽不了（没方案/已到顶）才走重建。
+            relax = getattr(self, "_rl_step", None)
+            if callable(relax):
+                try:
+                    if relax(post, why):
+                        st["dead"] = 0
+                        st["last_pass"] = _now()
+                        _info("[零增益·续命] 岗位「%s」已临时放宽一档并重设筛选，接着挖"
+                              "（第 %d/%d 次）", pname, st["rescues"], max_r)
+                        return True
+                except Exception as exc:
+                    _info("[零增益·续命] 放宽筛选失败（接着试重建）：%s", exc)
+            _warn("[零增益·续命] 岗位「%s」%s —— 不忙着收工，先重建列表换一批人"
+                  "（第 %d/%d 次）", pname, why, st["rescues"], max_r)
+            ok = False
+            try:
+                ok = bool(self._rebuild_list(post, "零增益续命", 0))
+            except Exception as exc:
+                _info("[零增益·续命] 重建列表失败：%s", exc)
+            if ok:
+                st["dead"] = 0
+                st["last_pass"] = _now()
+                try:
+                    self._scroll_top()
+                except Exception:
+                    pass
+                _info("[零增益·续命] 岗位「%s」列表已重拉，滚回顶部接着挖"
+                      "（这岗续了 %d 次）", pname, st["rescues"])
+                return True
+            _info("[零增益·续命] 岗位「%s」重建没成功（真到底 / 不允许重建），"
+                  "不再重拉", pname)
+        # 续不动：认这岗干了
+        _warn("[零增益止损] 岗位「%s」续命 %d 次仍零放行（%s）—— 本岗位收工，"
+              "接着跑下一个（BOSS_GAINSTOP_PEOPLE / _MIN / _RESCUES 可调）",
+              pname, st["rescues"], why)
+        _detail(self, "%s：零增益收工 —— 续命 %d 次仍零放行，%s"
+                % (pname, st["rescues"], why))
+        st["stop"] = True
+        return False
+
+    # ---------- ① 每判完一轮，记一笔收支；到线先续命 ----------
+    if not getattr(cls, "_gs_judge_installed", False):
+        _orig_judge = cls._judge_scan
+
+        def _judge_scan_gainstop(self, post, seen, *a, **k):
+            # 原判定必须在 try 外面：放里面会把原方法的异常吞掉再判一遍。
+            out = _orig_judge(self, post, seen, *a, **k)
+            if runtime_state is not None:
+                try:
+                    if runtime_state.should_not_judge(self):
+                        _info("[零增益] 运行态暂停/停止/锁定/休息/预览，" \
+                              "本轮不累计零增益")
+                        return out
+                except Exception:
+                    pass
+            try:
+                if _cap_people() == 0 and _cap_min() == 0:
+                    return out
+                pname = _post_name(post) or "（当前岗）"
+                st = _state(self, pname)
+                if st["stop"]:
+                    return out
+                n = len(out or {})
+                okn = sum(1 for v in (out or {}).values() if _is_pass(v))
+                st["people"] += n
+                st["passes"] += okn
+                if okn > 0:
+                    if st["dead"]:
+                        _info("[零增益] 岗位「%s」恢复了：这一轮 %d 人放行 %d 个"
+                              "（前面连着 %d 人零放行，清了；续命次数也清零）",
+                              pname, n, okn, st["dead"])
+                    st["dead"] = 0
+                    st["z0"] = 0.0
+                    st["rescues"] = 0
+                    st["f5"] = 0
+                    st["last_pass"] = _now()
+                    return out
+                if n <= 0:
+                    return out
+                st["dead"] += n
+                if not st["z0"]:
+                    st["z0"] = _now()
+                mins = (_now() - st["last_pass"]) / 60.0
+                _info("[零增益] 岗位「%s」这一轮 %d 人零放行 —— 连续 %d 人、"
+                      "%.0f 分钟没打成（续命线 %d 人 / %d 分钟）",
+                      pname, n, st["dead"], mins,
+                      _cap_people() or 0, _cap_min() or 0)
+                hit_p = bool(_cap_people() and st["dead"] >= _cap_people())
+                hit_t = bool(_cap_min() and mins >= _cap_min())
+                if hit_p or hit_t:
+                    why = ("连续 %d 人零放行（%d 人线）" % (st["dead"], _cap_people())
+                           if hit_p else
+                           "%.0f 分钟没打成（%d 分钟线）" % (mins, _cap_min()))
+                    # 零增益到线：先把「卡片里高频但词表没有的词」打出来，
+                    # 一岗只做一次（诊断只读，不影响续命/收工）
+                    if not st.get("kwgap"):
+                        st["kwgap"] = 1
+                        try:
+                            _kwgap_report(pname, _info)
+                        except Exception as exc:
+                            _info("[零增益·词表] 诊断失败（不影响跑批）：%s", exc)
+                    _try_rescue(self, post, pname, st, why)
+            except Exception as exc:
+                _info("[零增益] 记账失败（不影响跑批）：%s", exc)
+            return out
+
+        _judge_scan_gainstop.__name__ = "_judge_scan"
+        _judge_scan_gainstop.__doc__ = getattr(_orig_judge, "__doc__", None)
+        cls._judge_scan = _judge_scan_gainstop
+        cls._gs_judge_installed = True
+        log("[零增益] 已装：连续 %d 人 / %d 分钟零放行 → 先重建续命 %d 次，"
+            "续不动才收工" % (_cap_people(), _cap_min(), _max_rescues()))
+
+    # ---------- ② 重建回来还是同一批人：再接一级 F5 重载 ----------
+    # 字节码 `_empty_batch_rescue(post, round_no)` 的语义：True = 救回来了、重扫这一页；
+    # False = 画面正常、就是列表到底 → 调用方收岗。重拉列表之后 `walked` 会把人全跳过，
+    # 这里读成「0 新面孔」，正好落到 False 分支 —— 在那之前插一级 F5。
+    if not getattr(cls, "_gs_rescue_installed", False):
+        _orig_rescue = getattr(cls, "_empty_batch_rescue", None)
+
+        if _orig_rescue is not None:
+            def _empty_batch_rescue_gain(self, post, round_no, *a, **k):
+                out = _orig_rescue(self, post, round_no, *a, **k)
+                if out:
+                    return out
+                try:
+                    if _cap_people() == 0 and _cap_min() == 0:
+                        return out
+                    if getattr(self, "dry_run", False):
+                        return out
+                    pname = _post_name(post) or "（当前岗）"
+                    st = _state(self, pname)
+                    if st["stop"]:
+                        return out
+                    left = _quota_left(self)
+                    if left <= 0:
+                        return out          # 名额已经打满：字节码说到底是到底
+                    # 第一招：列表到底但名额没满 —— 先把活跃度降一档换人（增量切档）
+                    relax = getattr(self, "_rl_step", None)
+                    if callable(relax) and st["rl_try"] < _max_rescues() \
+                            and st["rescues"] < _max_rescues():
+                        # 先试着放宽；**成功了才计一次续命**。
+                        # 以前是先 `st["rescues"] += 1` 再调 relax —— relax 已经放到头
+                        # 返回 False 时，这次续命额度就白扣了。
+                        st["rl_try"] += 1
+                        _warn("[零增益·续命] 岗位「%s」列表到底、名额还差 %s 个 —— "
+                              "不忙着收工，先把活跃度降一档换人（试第 %d/%d 次）",
+                              pname, left if left < 999 else "若干",
+                              st["rl_try"], _max_rescues())
+                        try:
+                            if relax(post, "列表到底但名额还没满"):
+                                st["rescues"] += 1
+                                st["dead"] = 0
+                                st["last_pass"] = _now()
+                                _info("[零增益·续命] 岗位「%s」活跃度已降一档，重扫这一页"
+                                      "（这岗续了 %d 次）", pname, st["rescues"])
+                                return True
+                        except Exception as exc:
+                            _info("[零增益·续命] 降活跃度失败（接着试 F5）：%s", exc)
+                    # 第二招：F5 重载（只对「干挖期」有意义）
+                    if st["dead"] <= 0:
+                        return out
+                    if st["f5"] >= _max_f5():
+                        return out
+                    reload_page = getattr(self, "_reload_list_page", None)
+                    if not callable(reload_page):
+                        return out
+                    st["f5"] += 1
+                    _warn("[零增益·续命] 岗位「%s」重拉列表后还是那批人（连续 %d 人零放行）"
+                          " —— 不忙着收工，再按一次 F5 重载这一页（第 %d/%d 次）",
+                          pname, st["dead"], st["f5"], _max_f5())
+                    ok = False
+                    try:
+                        ok = bool(reload_page(post, 0))
+                    except Exception as exc:
+                        _info("[零增益·续命] F5 重载失败：%s", exc)
+                    if not ok:
+                        _info("[零增益·续命] 岗位「%s」F5 重载没成，这一级作废", pname)
+                        return out
+                    st["dead"] = 0
+                    st["last_pass"] = _now()
+                    _info("[零增益·续命] 岗位「%s」页面重画了，重扫这一页接着挖"
+                          "（这岗 F5 第 %d 次）", pname, st["f5"])
+                    return True
+                except Exception as exc:
+                    _info("[零增益·续命] F5 判断失败（按原逻辑继续）：%s", exc)
+                    return out
+
+            _empty_batch_rescue_gain.__name__ = "_empty_batch_rescue"
+            _empty_batch_rescue_gain.__doc__ = getattr(_orig_rescue, "__doc__", None)
+            cls._empty_batch_rescue = _empty_batch_rescue_gain
+        cls._gs_rescue_installed = True
+        log("[零增益] 已装：重拉回来还是老面孔 → 再按一级 F5 重载")
+
+    # ---------- ③ 续不动了，才让字节码收这一岗 ----------
+    if not getattr(cls, "_gs_timeout_installed", False):
+        _orig_timeout = cls._post_timeout
+
+        def _post_timeout_gainstop(self, post, *a, **k):
+            # 字节码原本的岗位超时先跑：它说的「到点」优先。
+            try:
+                if _orig_timeout(self, post, *a, **k):
+                    return True
+            except Exception:
+                pass
+            try:
+                if _cap_people() == 0 and _cap_min() == 0:
+                    return False
+                if getattr(self, "dry_run", False):
+                    return False
+                st = _state(self, _post_name(post) or "（当前岗）")
+                return bool(st["stop"])
+            except Exception:
+                return False
+
+        _post_timeout_gainstop.__name__ = "_post_timeout"
+        _post_timeout_gainstop.__doc__ = getattr(_orig_timeout, "__doc__", None)
+        cls._post_timeout = _post_timeout_gainstop
+        cls._gs_timeout_installed = True
+        log("[零增益] 已装：只有续命用尽才收这一岗（单段干挖上限 %d 分钟）"
+            % _total_min())
+
+    # ---------- ④ 换岗清零（每个岗位各算各的） ----------
+    if not getattr(cls, "_gs_reset_installed", False):
+        _orig_scanned = getattr(cls, "greet_scanned", None)
+
+        def greet_scanned_gainstop(self, post, *a, **k):
+            try:
+                self._gs_state = {"post": _post_name(post) or "（当前岗）",
+                                  "people": 0, "passes": 0, "dead": 0,
+                                  "last_pass": _now(), "z0": 0.0, "rescues": 0,
+                                  "f5": 0, "rl_try": 0, "stop": False, "t0": _now()}
+            except Exception:
+                pass
+            return _orig_scanned(self, post, *a, **k)
+
+        if _orig_scanned is not None:
+            greet_scanned_gainstop.__name__ = "greet_scanned"
+            greet_scanned_gainstop.__doc__ = getattr(_orig_scanned, "__doc__", None)
+            cls.greet_scanned = greet_scanned_gainstop
+        cls._gs_reset_installed = True
+        log("[零增益] 已装：换岗把计数与续命次数清零")
+
+    return True

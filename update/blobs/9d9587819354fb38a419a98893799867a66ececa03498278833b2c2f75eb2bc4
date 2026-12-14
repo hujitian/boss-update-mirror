@@ -1,0 +1,196 @@
+# -*- coding: utf-8 -*-
+"""rebuildcap.py —— 「重建列表」的收支对账与止损（2026-11-27）。
+
+用户原话（11-27 00:4x，批次还在跑）：
+    「我打50个，而且是这样长连续的长长时间打不同的岗位的话，那肯定当中会有
+      一些卡死的地方啊。」
+
+现场证据（批次 001944-647c，日志原样）
+-------------------------------------
+    00:21:44  【重建列表】完成：用时 8.4 秒，条件 12 → 12 条，本岗第 1 次重建（上限 20 次）
+    00:24:28  岗中重启完成（内存超阈值，白屏自救第 4 级）
+    00:25:43  第 3 次 … 00:31:07 第 8 次 … 00:34:25 第 11 次 … 00:38:14 第 13 次
+    30 次「[白屏检测] 状态=开始」，13 次重建全是「条件 12 → 12 条」
+
+也就是说：18 分钟里重建 13 次、每次 5~15 秒，条件回回一样（12→12），内存从
+2.5G 涨到 2.9G，触发 2 次整只客户端换新。重建本身是字节码里「滚不动了就把列表
+重拉一遍」的正规路子（11-25 那批 471 人里大头就是重建带出来的），不能一刀切；
+但**重建之后一个人都没判出来还继续重建**，就是纯空转。
+
+这个补丁做什么
+--------------
+只包 `GreetRunner._rebuild_list(post, why, idx, …)`，加三件东西，判定口径一个字
+不碰：
+
+  ① **收支对账**：每次重建记一笔「上次重建之后账本涨没涨」。账本
+     (`logs/greet_log.jsonl`) 只在判完一个人时追加一行，所以「文件没长」= 这段
+     时间一个人都没判出来。日志里多一行 `[重建收支]`，以后看时间线就知道每次
+     重建值不值。
+  ② **无收益止损**：连着 2 次重建一个都没判出来 → 本岗按「真到底」处理，
+     后续重建直接返回 False（调用方原路收工 / 走 endurance 的换页签、F5 阶梯）。
+     默认值可用 `BOSS_REBUILD_NOGAIN` 调。
+  ③ **防呆上限**：同岗重建次数从字节码的 20 收到 12（`BOSS_REBUILD_CAP` 可调）。
+     正常岗用不到 12 次；真需要时把这个值调大。
+
+安全性
+------
+* 只在 `_rebuild_list` 上做判断，不改 `_scroll_cards` / `_greet_approved` 的循环；
+* 返回 False 的语义跟字节码「这次没重建成功」完全一致，调用方本来就要处理；
+* dry-run、用户点了停止、锁屏 → 一律原样放行（不干预）；
+* 判定阈值、关键词、必要条件、词表、筛选、次数、点击节奏 —— 全部不碰。
+
+回滚
+----
+`bootstrap.PATCHES` 里删掉 "rebuildcap"（文件留着）；或设
+`BOSS_REBUILD_CAP=0` + `BOSS_REBUILD_NOGAIN=0` 两个都关掉。
+"""
+import os
+
+APP_DIR = os.environ.get("BOSS_APPDIR") or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))
+LEDGER = os.path.join(APP_DIR, "logs", "greet_log.jsonl")
+
+
+def _env_int(name, default):
+    try:
+        v = int(str(os.environ.get(name, "")).strip())
+        return v if v >= 0 else default
+    except Exception:
+        return default
+
+
+def _cap():
+    return _env_int("BOSS_REBUILD_CAP", 12)
+
+
+def _nogain():
+    return _env_int("BOSS_REBUILD_NOGAIN", 2)
+
+
+def _ledger_size():
+    """账本现在多大；读不到返回 None（读不到时不做任何判断）。"""
+    try:
+        return os.path.getsize(LEDGER)
+    except Exception:
+        return None
+
+
+def _post_name(post):
+    if post is None:
+        return ""
+    if isinstance(post, str):
+        return post.strip()
+    return str(getattr(post, "post_name", "") or "").strip()
+
+
+def _state(runner, pname):
+    st = getattr(runner, "_rc_state", None)
+    if not isinstance(st, dict) or st.get("post") != pname:
+        st = {"post": pname, "count": 0, "size": None, "streak": 0,
+              "blocked": False, "said": False}
+        runner._rc_state = st
+    return st
+
+
+def install(log=print):
+    """装上重建止损。返回 True = 装上了。"""
+    try:
+        from . import boss_greet
+    except Exception as exc:
+        log("[重建止损] 装不上（不影响跑批）：%s" % exc)
+        return False
+
+    cls = getattr(boss_greet, "GreetRunner", None)
+    if cls is None:
+        log("[重建止损] 找不到 GreetRunner（版本对不上？）")
+        return False
+    if getattr(cls, "_rc_installed", False):
+        return True
+
+    glog = getattr(boss_greet, "log", None)
+
+    def _info(fmt, *args):
+        for fn in (getattr(glog, "info", None), log if callable(log) else None):
+            try:
+                if fn is not None:
+                    fn(fmt % args if args else fmt)
+                    return
+            except Exception:
+                continue
+
+    def _warn(fmt, *args):
+        for fn in (getattr(glog, "warning", None), getattr(glog, "info", None),
+                   log if callable(log) else None):
+            try:
+                if fn is not None:
+                    fn(fmt % args if args else fmt)
+                    return
+            except Exception:
+                continue
+
+    orig = cls._rebuild_list
+
+    def _rebuild_list_capped(self, post, why, idx, *a, **k):
+        # dry-run / 用户点了停止：原样放行
+        try:
+            if getattr(self, "dry_run", False):
+                return orig(self, post, why, idx, *a, **k)
+            gate = getattr(self, "_stop_gate", None)
+            if callable(gate):
+                try:
+                    gate()
+                except Exception:
+                    return orig(self, post, why, idx, *a, **k)
+        except Exception:
+            pass
+
+        pname = _post_name(post) or "（当前岗）"
+        try:
+            st = _state(self, pname)
+            size = _ledger_size()
+
+            # ① 收支对账：上次重建之后账本长没长
+            if size is not None and st["size"] is not None:
+                if size < st["size"]:            # 跨零点换文件了
+                    st["streak"] = 0
+                elif size == st["size"]:
+                    st["streak"] += 1
+                    _info("[重建收支] 岗位「%s」上次重建之后一个新人都没判出来"
+                          "（连着 %d 次）", pname, st["streak"])
+                else:
+                    st["streak"] = 0
+            if size is not None:
+                st["size"] = size
+
+            cap = _cap()
+            nogain = _nogain()
+
+            # ② 无收益止损
+            if nogain and st["streak"] >= nogain and not st["blocked"]:
+                st["blocked"] = True
+                _warn("[重建止损] 岗位「%s」连着 %d 次重建一个新人都没判出来 —— "
+                      "这岗的池子已经挖空了，不再重建，按「真到底」收工"
+                      "（换页签/F5 那几级照旧会试）", pname, st["streak"])
+            # ③ 防呆上限
+            if st["blocked"] or (cap and st["count"] >= cap):
+                if not st["said"]:
+                    st["said"] = True
+                    _warn("[重建止损] 岗位「%s」已重建 %d 次（上限 %s），这次不再重建",
+                          pname, st["count"], cap or "无上限")
+                return False
+
+            out = orig(self, post, why, idx, *a, **k)
+            if out:
+                st["count"] += 1
+            return out
+        except Exception as exc:
+            _info("[重建止损] 判断失败（按原逻辑继续，不影响跑批）：%s", exc)
+            return orig(self, post, why, idx, *a, **k)
+
+    _rebuild_list_capped.__name__ = "_rebuild_list"
+    _rebuild_list_capped.__doc__ = getattr(orig, "__doc__", None)
+    cls._rebuild_list = _rebuild_list_capped
+    cls._rc_installed = True
+    log("[重建止损] 已装：重建做收支对账，连着 %d 次没判出人就停；同岗最多 %d 次"
+        "（BOSS_REBUILD_NOGAIN / BOSS_REBUILD_CAP 可调）" % (_nogain(), _cap()))
+    return True

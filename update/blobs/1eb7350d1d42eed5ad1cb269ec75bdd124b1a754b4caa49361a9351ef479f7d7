@@ -1,0 +1,732 @@
+# -*- coding: utf-8 -*-
+"""dupkey.py —— 去重键升级：同名不同卡不再误杀（2026-11-28）。
+
+反编译核对出来的事实（不是猜）
+------------------------------
+* 账本 `logs/greet_log.jsonl` 字段：`ts/day/post/name/result/batch/elapsed`，
+  可选 `uid/reason/stage/hits/cross`。
+* `result=="ok"` 的行：`name` 来自 `_card_key(name, card)` —— **有名字时就是姓名**；
+  `uid` 来自 `_card_uid(card)` = `aijudge.card_fp(card)`，是整张卡去掉易变段
+  （「刚刚活跃」「继续沟通」这类角标）后的 sha1 前 20 位，公司/职位/薪资/技能都在里面。
+  实测 9,475 条 ok 行 uid 全是 20 位十六进制，`uid == name` 的 **0 条**。
+* `uid == name` 的 69,881 条全是 **skip** 行 —— `_record_skip` 把 `_card_key` 的返回值
+  当 uid 写进去，所以「uid == name」这句话只对 skip 行成立，跟去重判定无关。
+* 去重判定按姓名杀人的有 **两处**：
+  ① `GreetLog.seen(post, name)`（点招呼前）只比对 name（result=="ok" + post + name），
+     从来没看 uid；
+  ② `recycleaware` 在 `_judge_scan` 里用 `gl.names(post)` 按姓名把整页候选剔掉 ——
+     连关键词/AI 判定都不做，这是 11.1% 的大头。
+  张伟@A 打过之后，张伟@B 在这两处都会被当成同一个人。
+
+本补丁怎么做（不改账本结构、不改 name 字段）
+--------------------------------------------
+1. 包 `GreetRunner._card_key(name, card)`：趁手里有卡片原文，用 `self._card_uid(card)`
+   算当前卡指纹，连同姓名、公司存进**线程上下文**（5 秒有效、用一个清一个）。
+   包 `GreetRunner._name_of(btn, items)`：greet_loop 那条路先有姓名、后才有卡，
+   这里只记「这张卡是谁」的占位，指纹等 `seen` 真要判定时再读 —— 同岗同姓名
+   一条记录都没有的（绝大多数卡片），一次卡都不多读。
+2. 包 `GreetLog.seen(post, name)`：同 post 同姓名、result=="ok" 的记录逐条比 uid：
+   - 两边都有 uid：相同 = 同一张卡 → **拦**；不同 = 同名不同卡 → **放行**（记证据行）。
+   - 老记录没有 uid：按原样拦（兼容旧账本，查不到绝不放行）。
+   - 当前卡没读到正文 / 没指纹 / 姓名对不上：直接走原逻辑（宁可少放，不错放）。
+3. 包 `_judge_scan` + `GreetLog.names`：整页判定前那道姓名剔除，在 `_judge_scan`
+   窗口里把 `names()` 换成按卡精确的 `_NameSet` —— 同名不同卡的候选不再被提前剔掉，
+   同一个卡的照旧剔（省掉整段判定）。退出窗口立刻还原成普通 set。
+4. 包 `GreetLog.append`：ok 行落账后，把 `(ts/post/name/uid/company)` 追加到旁路文件
+   `logs/dupkey-YYYYMMDD.jsonl`（**只加文件，不动账本**），给以后加 company 字段和人工核对用。
+5. 包 `_preview_dup`：一键准备预览时没有卡片原文，**先清空上下文**，保持原来的姓名判定
+   —— 预览只会低估，不会高估。
+
+为什么这比「姓名 + 公司首词」更稳
+----------------------------------
+uid 是整张卡的指纹，公司本来就在指纹里；同名同公司但换了在招岗位，也会被当成不同卡 ——
+那在 BOSS 上本来就是两条不同的在招记录，本来就该分别打招呼。公司字符串照样落旁路，方便人看。
+`company_of()` 只做「认得出就记、认不出留空」，**不参与拦截判定**。
+
+实测依据：9,475 条 ok 行里同一 (post, name) 出现两个不同 uid 的只有 3 组 —— 也就是说
+同一个人卡片改到指纹变化的概率 ≈ 0.03%，而误杀率是 11.1%，两个数量级。
+
+回滚：删 "dupkey"，或 BOSS_DUPKEY=0。
+旧账本（没有 uid 的行）默认继续拦：`BOSS_DUPKEY_LEGACY=free` 可改成放行（默认 block）。
+"""
+from collections import deque
+from contextlib import contextmanager
+import json
+import logging
+import tempfile
+import os
+import re
+import threading
+import time
+
+log = logging.getLogger("rpa_replica.dupkey")
+
+_TLS = threading.local()
+
+STATE = {"seen": 0, "ctx": 0, "same": 0, "free": 0, "legacy": 0,
+         "nofp": 0, "appended": 0, "bad": 0, "scan_drop": 0, "scan_free": 0}
+
+# card_fp("") 的结果：卡片一个字都没读到时的共用指纹，绝不能拿来比
+_EMPTY_FP = 'da39a3ee5e6b4b0d3255'
+_EMPTY_FPS = (_EMPTY_FP, _EMPTY_FP[:18])  # 兼容旧账本的短指纹
+
+# 卡片上下文（姓名 + 卡片指纹）的存活时间。
+# 单人打招呼耗时 p90=4.83s / max=5.19s（01-跑批诊断），以前 5.0 秒卡在 p90
+# 边上，最慢的那一截会因为上下文过期拿不到指纹 → 退回按姓名拦（偶发误杀）
+# 且 dupkey-*.jsonl 漏写。15 秒足够覆盖「读名字 → 判定 → 点招呼 → 记账」整段。
+_TTL = 15.0
+
+# 公司名：整段以公司后缀结尾；前面允许中文/字母/数字/括号/间隔号
+_CO = re.compile(
+    r"[\u4e00-\u9fa5A-Za-z0-9（）()·\-]{2,28}"
+    r"(?:有限责任公司|股份有限公司|有限公司|集团|控股|分公司|子公司|"
+    r"科技|医疗|生物|电子|精密|实业|研究院|研究所|事务所|医院|工厂|厂)\s*$")
+
+_SPLIT = re.compile(r"[|\n\r\t]+")
+
+
+def _on(name, default="1"):
+    return str(os.environ.get(name, default)).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+# 重复率只度量本岗“可确认已联系 / 新确认成功”的唯一卡片，不拿 skip、
+# 同名、按钮消失或简历读取失败凑分母。会话内仅保留指纹，不落候选数据。
+_REPEAT_DEFAULT = dict(window=30, percent=80, stop=False)
+
+
+def _settings_path():
+    base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
+    return os.path.join(base, 'BOSS招聘助手', 'repeat-policy.json')
+
+
+def _policy(window, percent, stop):
+    for value, low, high in ((window, 5, 500), (percent, 1, 100)):
+        if not str(value).strip().isdigit() or not low <= int(value) <= high:
+            raise ValueError('窗口须为 5–500 的整数，阈值须为 1–100 的整数。')
+    if type(stop) is not bool:
+        raise ValueError('停止选项无效')
+    return dict(window=int(window), percent=int(percent), stop=stop)
+
+
+def _load_policy():
+    try:
+        with open(_settings_path(), encoding='utf-8') as f:
+            return _policy(**json.load(f))
+    except FileNotFoundError:
+        return dict(_REPEAT_DEFAULT)
+
+
+def _save_policy(window, percent, stop):
+    import shutil
+    data = _policy(window, percent, stop)
+    path = _settings_path()
+    folder = os.path.dirname(path)
+    os.makedirs(folder, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=folder,
+                                     delete=False) as f:
+        temp = f.name
+        json.dump(data, f)
+    try:
+        if os.path.isfile(path):
+            shutil.copy2(path, path + '.bak')
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def show_repeat_settings(parent):
+    import tkinter as tk
+    from tkinter import ttk, messagebox
+    try:
+        p = _load_policy()
+    except (OSError, ValueError, TypeError):
+        messagebox.showwarning('重复率', '原设置不可读，请检查后重新保存。', parent=parent)
+        p = _REPEAT_DEFAULT
+    win = tk.Toplevel(parent)
+    win.title('重复率设置')
+    win.transient(parent.winfo_toplevel())
+    box = ttk.Frame(win, padding=16)
+    box.pack(fill='both', expand=True)
+    box.columnconfigure(1, weight=1)
+    n = tk.StringVar(win, str(p['window']))
+    pct = tk.StringVar(win, str(p['percent']))
+    halt = tk.BooleanVar(win, p['stop'])
+    for idx, (label, value) in enumerate((('最近有效卡片数（5–500）', n),
+                                         ('已联系占比阈值（1–100%）', pct))):
+        ttk.Label(box, text=label).grid(row=idx, column=0, sticky='w', pady=5)
+        ttk.Entry(box, textvariable=value, width=9).grid(row=idx, column=1, sticky='ew')
+    ttk.Checkbutton(box, variable=halt, text='达到阈值停止本批（不勾选则只记日志）').grid(
+        row=2, columnspan=2, sticky='w', pady=8)
+    ttk.Label(box, text='每岗单独统计，样本满窗后生效。\n已联系 ÷（已联系 + 新确认），同卡只计一次。\n身份不明和未通过筛选不计入。下批生效。',
+              justify='left').grid(row=3, columnspan=2, sticky='w', pady=6)
+
+    def save():
+        try:
+            _save_policy(n.get(), pct.get(), halt.get())
+        except (ValueError, OSError) as exc:
+            messagebox.showerror('未保存', str(exc), parent=win)
+            return
+        win.destroy()
+
+    ttk.Button(box, text='取消', command=win.destroy).grid(row=4, column=0, sticky='w', pady=8)
+    ttk.Button(box, text='保存', command=save).grid(row=4, column=1, sticky='e')
+    win.bind('<Escape>', lambda event: win.destroy())
+    return win
+
+
+class RepeatWindow:
+    def __init__(self, policy):
+        self.policy = policy
+        self.window = deque()
+        self.seen = set()
+        self.duplicates = self.unknown = 0
+        self.above = False
+
+    def add(self, uid, result):
+        if (result not in ('ok', 'dup') or not isinstance(uid, str)
+                or not re.fullmatch('[0-9a-f]{20}', uid) or uid in _EMPTY_FPS):
+            self.unknown += 1
+            return False
+        if uid in self.seen:
+            return False
+        self.seen.add(uid)
+        n = self.policy['window']
+        if len(self.window) == n:
+            self.duplicates -= self.window.popleft()
+        self.window.append(result == 'dup')
+        self.duplicates += self.window[-1]
+        now = len(self.window) == n and 100 * self.duplicates >= n * self.policy['percent']
+        crossed = now and not self.above
+        self.above = now
+        return crossed
+
+    def describe(self):
+        size = len(self.window)
+        return '已联系 %d/%d（%.1f%%），窗口 %d，阈值 %d%%，身份不明事件 %d' % (
+            self.duplicates, size, 100 * self.duplicates / max(1, size),
+            self.policy['window'], self.policy['percent'], self.unknown)
+
+
+def _post_name(post):
+    return str(getattr(post, 'post_name', post if isinstance(post, str) else '') or '').strip()
+
+
+@contextmanager
+def repeat_scope(runner, post):
+    """沿用岗位入口；跨重试保留去重集合，换批清空。线程上下文只用于账本回调。"""
+    prior = getattr(_TLS, 'repeat', None)
+    if not _on('BOSS_DUPKEY'):
+        _TLS.repeat = None
+        try:
+            yield None
+        finally:
+            _TLS.repeat = prior
+        return
+    name = _post_name(post)
+    batch = (getattr(runner, 'batch_id', None), id(getattr(runner, 'summary', None)))
+    if getattr(runner, '_dk_batch', None) != batch:
+        try:
+            runner._dk_policy = _load_policy()
+        except (OSError, TypeError, ValueError):
+            from . import boss_greet as bg
+            raise bg.Aborted('重复率设置不可读，请重新保存后再开批')
+        runner._dk_batch = batch
+        runner._dk_windows = {}
+    windows = runner._dk_windows
+    if name not in windows:
+        windows[name] = RepeatWindow(runner._dk_policy)
+    win = windows[name]
+    _TLS.repeat = (runner, name, win)
+    win.saved_this_call = 0  # 与唯一指纹数分开，专用于中止时补回未合并的成功行
+    _kill()
+    try:
+        yield win
+    finally:
+        _TLS.repeat = prior
+        _kill()
+        if win.seen or win.unknown:
+            log.info('[重复率] %s', win.describe())
+
+
+def _observe(post, uid, result, runner=None):
+    active = getattr(_TLS, 'repeat', None)
+    if not active:
+        return
+    owner, name, win = active
+    if (runner is not None and owner is not runner) or not name or name != _post_name(post):
+        return
+    if not win.add(uid, result):
+        return
+    why = '[重复率] ' + win.describe()
+    log.warning('%s；%s', why, '停止本批' if win.policy['stop'] else '仅提醒')
+    if win.policy['stop']:
+        from . import boss_greet as bg
+        # 成功写账时不能打断原程序的进度合并；下一安全点会检查 aborted。
+        if not getattr(owner.summary, 'aborted', False):
+            owner._risk_abort_why = why
+            owner.summary.aborted = True
+            if hasattr(owner.summary, 'details'):
+                owner.summary.details.append(why)
+        if result == 'dup':
+            raise bg.Aborted(getattr(owner, '_risk_abort_why', '') or why)
+
+
+def observe_panel(runner, post, name, card, result):
+    if not getattr(_TLS, 'repeat', None):
+        return
+    uid = ''
+    if name and isinstance(card, str) and len(card.strip()) >= 12:
+        try:
+            uid = runner._card_uid(card)
+        except Exception:
+            pass
+    _observe(post, uid, result, runner)
+
+
+def _legacy_free():
+    return str(os.environ.get("BOSS_DUPKEY_LEGACY", "block")).strip().lower() in (
+        "free", "1", "allow", "open")
+
+
+def _index(gl):
+    """{post: {name: [uid...]}}，只算 result=="ok"。增量建：新追加的行只处理尾巴。"""
+    rows = gl._ensure()
+    idx = getattr(gl, "_dk_idx", None)
+    n = int(getattr(gl, "_dk_idx_n", 0) or 0)
+    if idx is None:
+        idx, n = {}, 0
+    if len(rows) < n:            # 账本被外部重写过：从头来
+        idx, n = {}, 0
+    for rec in rows[n:]:
+        try:
+            if str(rec.get("result", "ok")) != "ok":
+                continue
+            nm = str(rec.get("name", "")).strip()
+            if not nm:
+                continue
+            p = str(rec.get("post", "")).strip()
+            idx.setdefault(p, {}).setdefault(nm, []).append(
+                str(rec.get("uid", "")).strip())
+        except Exception:
+            continue
+    gl._dk_idx = idx
+    gl._dk_idx_n = len(rows)
+    return idx
+
+
+def _uids_of(gl, post, name):
+    try:
+        return (_index(gl).get(str(post or "").strip()) or {}).get(
+            str(name or "").strip()) or []
+    except Exception:
+        STATE["bad"] += 1
+        return []
+
+
+class _NameSet(set):
+    """`GreetLog.names()` 的按卡精确版：`in` 问的是「这个卡是不是本岗打过的那张」。
+
+    只在本补丁的 `_judge_scan` 上下文里用；外面调 `names()` 还是原样返回普通 set。
+    """
+
+    __slots__ = ("_post", "_gl", "_hit")
+
+    def __init__(self, plain, post, gl):
+        super().__init__(plain)
+        self._post = str(post or "").strip()
+        self._gl = gl
+        self._hit = {}
+
+    def __contains__(self, key):
+        if not super().__contains__(key):
+            return False
+        if key in self._hit:
+            return self._hit[key]
+        ans = self._decide(key)
+        self._hit[key] = ans
+        return ans
+
+    def _decide(self, key):
+        batch = getattr(_TLS, "batch", None)
+        if not isinstance(batch, dict):
+            return True
+        ent = batch.get(key)
+        card = ""
+        if isinstance(ent, dict):
+            card = str(ent.get("card") or "")
+        if not card:
+            STATE["legacy"] += 1
+            return True                       # 没读到卡：老办法
+        try:
+            from . import aijudge
+            fp = str(aijudge.card_fp(card) or "")
+        except Exception:
+            STATE["bad"] += 1
+            return True
+        if not fp or fp in _EMPTY_FPS:
+            STATE["legacy"] += 1
+            return True
+        uids = _uids_of(self._gl, self._post, key)
+        if not uids:
+            return False
+        if fp in uids:
+            STATE["same"] += 1
+            STATE["scan_drop"] += 1
+            _observe(self._post, fp, 'dup')
+            return True
+        if any(not u for u in uids) and not _legacy_free():
+            STATE["legacy"] += 1
+            STATE["scan_drop"] += 1
+            return True
+        STATE["free"] += 1
+        STATE["scan_free"] += 1
+        try:
+            _TLS.freed.append(str(ent.get("name") or key))
+        except Exception:
+            pass
+        return False
+
+
+def _wrap_judge_scan(orig):
+    """整页判定之前的那道「以前打过就剔掉」：改成按卡指纹剔，不再按姓名剔。
+
+    recycleaware 的 `_judge_scan` 用 `gl.names(post)` 按姓名剔；本补丁把 `names()`
+    在这个上下文里换成 `_NameSet`，于是「同名不同卡」不会被剔。
+    """
+
+    def wrapper(self, post, seen, *a, **k):
+        _TLS.batch = seen if isinstance(seen, dict) else None
+        _TLS.post = str(getattr(post, "post_name", "") or "").strip()
+        _TLS.freed = []
+        try:
+            return orig(self, post, seen, *a, **k)
+        finally:
+            freed = list(getattr(_TLS, "freed", []) or [])
+            if freed:
+                log.info("[去重键] 岗位「%s」这一批 %d 人里，%d 个以前打过的只是同名、"
+                         "卡片指纹不同 —— 不剔，照常判定（%s%s）",
+                         getattr(_TLS, "post", "") or "?", len(seen or {}),
+                         len(freed), "、".join(freed[:3]),
+                         "…" if len(freed) > 3 else "")
+            _TLS.batch = None
+            _TLS.post = ""
+            _TLS.freed = []
+
+    wrapper.__name__ = getattr(orig, "__name__", "wrapper")
+    wrapper.__doc__ = getattr(orig, "__doc__", None)
+    return wrapper
+
+
+def _wrap_names(orig):
+    def wrapper(self, post=None, *a, **k):
+        plain = orig(self, post, *a, **k)
+        if not isinstance(plain, set) or not plain:
+            return plain
+        if not isinstance(getattr(_TLS, "batch", None), dict):
+            return plain
+        return _NameSet(plain, post, self)
+
+    wrapper.__name__ = getattr(orig, "__name__", "wrapper")
+    wrapper.__doc__ = getattr(orig, "__doc__", None)
+    return wrapper
+
+
+def _ctx():
+    c = getattr(_TLS, "cur", None)
+    if c is None:
+        c = _TLS.cur = {}
+    return c
+
+
+def _put(name, uid, company):
+    _ctx().update(name=name or "", uid=uid or "", company=company or "",
+                  at=time.time(), used=False, thunk=None)
+
+
+def _put_thunk(name, thunk):
+    """只有姓名时的占位：卡原文等 `seen` 真要判定时再读（没重名就一次都不读）。"""
+    _ctx().update(name=name or "", uid="", company="",
+                  at=time.time(), used=False, thunk=thunk)
+
+
+def _resolve(c):
+    """把占位变成指纹；读不到卡片/太短/空指纹都算失败。"""
+    if c.get("uid"):
+        return True
+    thunk = c.get("thunk")
+    if not thunk:
+        return False
+    c["thunk"] = None          # 读完立刻放掉元素引用
+    try:
+        self, btn, items = thunk
+        card = self._card_of(btn, items)
+    except Exception:
+        STATE["bad"] += 1
+        return False
+    raw = str(card or "").strip()
+    if len(raw) < 12:
+        return False
+    try:
+        uid = str(self._card_uid(card) or "")
+    except Exception:
+        STATE["bad"] += 1
+        return False
+    if not uid or uid in _EMPTY_FPS:
+        return False
+    c["uid"] = uid
+    try:
+        c["company"] = company_of(card, c.get("name") or "")
+    except Exception:
+        c["company"] = ""
+    return True
+
+
+def _take(name):
+    """取当前卡上下文；姓名对不上、过期、已用过都不给（指纹可以晚点补）。"""
+    c = getattr(_TLS, "cur", None)
+    if not c or c.get("used"):
+        return None
+    if (c.get("name") or "") != (name or ""):
+        return None
+    if not c.get("uid") and not c.get("thunk"):
+        return None
+    if time.time() - float(c.get("at") or 0) > _TTL:
+        return None
+    c["used"] = True
+    return c
+
+
+def _peek():
+    c = getattr(_TLS, "cur", None)
+    if not c or not c.get("uid"):
+        return None
+    if time.time() - float(c.get("at") or 0) > _TTL:
+        return None
+    return c
+
+
+def _kill():
+    c = getattr(_TLS, "cur", None)
+    if c:
+        c["used"] = True
+        c["thunk"] = None
+
+
+def company_of(card, name=""):
+    """从卡片原文里认公司名。认不出返回 ''（只给旁路用，不参与拦截）。"""
+    try:
+        raw = str(card or "")
+    except Exception:
+        return ""
+    who = str(name or "").strip()
+    for seg in _SPLIT.split(raw):
+        seg = seg.strip()
+        if not seg or len(seg) > 40:
+            continue
+        if who and seg == who:
+            continue
+        # 「公司 · 职位」/「公司-职位」取前半段
+        head = re.split(r"[·•\-\s]{1,3}", seg)[0].strip()
+        for cand in (head, seg):
+            if _CO.search(cand or ""):
+                return cand[:24]
+    return ""
+
+
+def _wrap_card_key(orig):
+    def wrapper(self, name, card, *a, **k):
+        try:
+            raw = str(card or "").strip()
+            if len(raw) >= 12:
+                try:
+                    uid = str(self._card_uid(card) or "")
+                except Exception:
+                    uid = ""
+                if uid and uid not in _EMPTY_FPS:
+                    _put(str(name or "").strip(), uid, company_of(card, name))
+                    STATE["ctx"] += 1
+        except Exception:
+            STATE["bad"] += 1
+        return orig(self, name, card, *a, **k)
+
+    wrapper.__name__ = getattr(orig, "__name__", "wrapper")
+    wrapper.__doc__ = getattr(orig, "__doc__", None)
+    return wrapper
+
+
+def _wrap_name_of(orig):
+    """greet_loop 那条路先算姓名再算 key：先把「这张卡是谁」记下来，
+    指纹等 `seen` 真要判定时再算（没重名就一次卡都不多读）。"""
+    def wrapper(self, btn, items, *a, **k):
+        nm = orig(self, btn, items, *a, **k)
+        try:
+            nm = str(nm or "").strip()
+            if nm:
+                _put_thunk(nm, (self, btn, items))
+        except Exception:
+            STATE["bad"] += 1
+        return nm
+
+    wrapper.__name__ = getattr(orig, "__name__", "wrapper")
+    wrapper.__doc__ = getattr(orig, "__doc__", None)
+    return wrapper
+
+
+def _wrap_seen(orig):
+    def wrapper(self, post, name, *a, **k):
+        STATE["seen"] += 1
+        cur = _take(str(name or "").strip())
+        if not cur:
+            STATE["nofp"] += 1
+            return orig(self, post, name, *a, **k)
+        p = str(post or "").strip()
+        nm = str(name or "").strip()
+        try:
+            uids = _uids_of(self, p, nm)
+        except Exception:
+            cur["thunk"] = None
+            return orig(self, post, name, *a, **k)
+        # 同岗同姓名一条都没有 -> 不读卡，直接走原逻辑
+        if not uids:
+            # 卡不用读了，顺手把占位里的 (self, btn, items) 放掉 —— 否则那一屏的
+            # UIA Element 会被线程局部存储钉住，直到下一张卡覆盖它。
+            cur["thunk"] = None
+            return orig(self, post, name, *a, **k)
+        if not _resolve(cur):
+            STATE["nofp"] += 1
+            return orig(self, post, name, *a, **k)
+        same_uid = 0
+        diff_uid = 0
+        legacy = sum(1 for u in uids if not u)
+        diff_posts = []
+        for ru in uids:
+            if not ru:
+                continue
+            if ru == cur["uid"]:
+                same_uid += 1
+            else:
+                diff_uid += 1
+                if len(diff_posts) < 3:
+                    diff_posts.append(ru[:8])
+        if same_uid:
+            STATE["same"] += 1
+            _observe(p, cur['uid'], 'dup')
+            return True
+        if legacy and not _legacy_free():
+            STATE["legacy"] += 1
+            return True
+        if legacy and _legacy_free() and not diff_uid:
+            # 开关放开：只有「旧账本同姓名」这一条命中，放行并留证据
+            STATE["free"] += 1
+            log.info("[去重键] 「%s」旧账本只有姓名、没有卡片指纹 —— BOSS_DUPKEY_LEGACY=free，放行",
+                     nm)
+            return False
+        if diff_uid:
+            STATE["free"] += 1
+            log.info("[去重键] 「%s」同名但卡片指纹不同（旧 %d 条 %s / 本次 %s，公司 %s）"
+                     "—— 不是同一张卡，放行",
+                     nm, diff_uid, "/".join(diff_posts), cur["uid"][:8],
+                     cur.get("company") or "没认出来")
+            return False
+        return orig(self, post, name, *a, **k)
+
+    wrapper.__name__ = getattr(orig, "__name__", "wrapper")
+    wrapper.__doc__ = getattr(orig, "__doc__", None)
+    return wrapper
+
+
+def _wrap_preview_dup(orig):
+    def wrapper(self, post, name, *a, **k):
+        _kill()          # 预览没有卡片原文，绝不拿上一个人的指纹顶
+        return orig(self, post, name, *a, **k)
+
+    wrapper.__name__ = getattr(orig, "__name__", "wrapper")
+    wrapper.__doc__ = getattr(orig, "__doc__", None)
+    return wrapper
+
+
+def _wrap_append(orig):
+    def wrapper(self, *a, **k):
+        rec = orig(self, *a, **k)
+        try:
+            if isinstance(rec, dict) and str(rec.get("result", "")) == "ok":
+                active = getattr(_TLS, 'repeat', None)
+                if active:
+                    runner, name, win = active
+                    bid = getattr(runner, 'batch_id', None)
+                    if name and name == _post_name(rec.get('post')) and (not bid or rec.get('batch') == bid):
+                        win.saved_this_call += 1
+                        _observe(name, rec.get('uid'), 'ok', runner)
+                cur = _peek()
+                if cur and cur.get("uid") == str(rec.get("uid", "")).strip():
+                    day = time.strftime("%Y%m%d")
+                    path = os.path.join(os.path.dirname(getattr(self, "path", "") or "."),
+                                        "dupkey-%s.jsonl" % day)
+                    row = {"ts": rec.get("ts"), "post": rec.get("post"),
+                           "name": rec.get("name"), "uid": rec.get("uid"),
+                           "company": cur.get("company") or ""}
+                    with open(path, "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    STATE["appended"] += 1
+        except Exception:
+            STATE["bad"] += 1
+        return rec
+
+    wrapper.__name__ = getattr(orig, "__name__", "wrapper")
+    wrapper.__doc__ = getattr(orig, "__doc__", None)
+    return wrapper
+
+
+def _wrap_drop(orig):
+    """换新/F5/重建前把缓存断掉时，顺手把占位里的元素引用也放掉。"""
+    def wrapper(self, *a, **k):
+        _kill()
+        return orig(self, *a, **k)
+
+    wrapper.__name__ = getattr(orig, "__name__", "wrapper")
+    wrapper.__doc__ = getattr(orig, "__doc__", None)
+    return wrapper
+
+
+def install(log=print):
+    if not _on("BOSS_DUPKEY"):
+        log("[去重键] BOSS_DUPKEY=0，本次按老办法（只比姓名）")
+        return False
+    try:
+        from . import boss_greet as bg
+        from .greet_log import GreetLog
+    except Exception as exc:
+        log("[去重键] 装不上（不影响跑批）：%s" % exc)
+        return False
+    if getattr(GreetLog, "_dk_installed", False):
+        return True
+    for meth in ("_card_key", "_name_of", "_preview_dup"):
+        orig = getattr(bg.GreetRunner, meth, None)
+        if not callable(orig):
+            log("[去重键] GreetRunner.%s 不存在（版本对不上），本次不装" % meth)
+            return False
+    for meth in ("seen", "append", "names"):
+        if not callable(getattr(GreetLog, meth, None)):
+            log("[去重键] GreetLog.%s 不存在（版本对不上），本次不装" % meth)
+            return False
+
+    bg.GreetRunner._card_key = _wrap_card_key(bg.GreetRunner._card_key)
+    bg.GreetRunner._name_of = _wrap_name_of(bg.GreetRunner._name_of)
+    bg.GreetRunner._preview_dup = _wrap_preview_dup(bg.GreetRunner._preview_dup)
+    drop = getattr(bg.GreetRunner, "_drop_read_cache", None)
+    if callable(drop):
+        bg.GreetRunner._drop_read_cache = _wrap_drop(drop)
+    GreetLog.seen = _wrap_seen(GreetLog.seen)
+    GreetLog.append = _wrap_append(GreetLog.append)
+    GreetLog.names = _wrap_names(GreetLog.names)
+    js = getattr(bg.GreetRunner, "_judge_scan", None)
+    if callable(js):
+        bg.GreetRunner._judge_scan = _wrap_judge_scan(js)
+    GreetLog._dk_installed = True
+
+    log("[去重键] 已装：同名同卡才拦，同名不同卡放行（uid 指纹比姓名严）；"
+        "旧账本无 uid 的仍拦%s；证据落 logs/dupkey-日期.jsonl；BOSS_DUPKEY=0 可关"
+        % ("（BOSS_DUPKEY_LEGACY=free 已放开）" if _legacy_free() else ""))
+    return True

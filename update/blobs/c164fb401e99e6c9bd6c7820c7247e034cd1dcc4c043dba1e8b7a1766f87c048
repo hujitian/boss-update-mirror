@@ -1,0 +1,267 @@
+# -*- coding: utf-8 -*-
+"""ageinput.py —— 年龄「直接输入」一行（2026-12-03）。
+
+用户原话：「年龄还是要调好几次」。
+
+根因（2026-12-03 多分辨率实测，probe\\_test_ui_multires_1203.py）
+----------------------------------------------------------------
+⑧ 双头滑杆点哪里都是「抓离点击点最近的那个把手」：
+    16~46 共 30 岁、控件 760px，先点 25（下限），再点 33 想设上限 ——
+    33 离 25 只有 8 岁、离 46 有 13 岁，于是**下限被拖到 33**，上限还是 46。
+用户得再点一次、或者去拖，看起来就是「年龄要调好几次」。
+⑥ 两条滑轨点轨道能一次跳到位，但滚轮/微调仍是一格 1 岁。
+
+做法（只包界面，不改冻结 pyc）
+------------------------------
+在 ⑧ 那个 labelframe 里、双头滑杆下面加一行：
+    年龄直接输：[16] — [46] 岁（回车/离开输入框生效；勾着「不限」会自动取消）
+两个 Spinbox 绑的就是 ⑥/⑧ 共用的 lo/hi 变量，输入后两边一起动；
+输入越界夹回 16~46，下限高于上限时把下限压到上限。
+不碰判定、词表、阈值；BOSS_AGEINPUT=0 可关。
+"""
+
+import os
+import sys
+import tkinter as tk
+from tkinter import ttk
+
+AGE_FLOOR = 16
+AGE_TOP = 60          # 与 BOSS 当前 16–60/不限口径一致。
+
+
+def _off():
+    return str(os.environ.get("BOSS_AGEINPUT", "1")).strip().lower() in (
+        "0", "off", "no", "false")
+
+
+def install(log=print):
+    if _off():
+        log("[ageinput] BOSS_AGEINPUT=0，跳过")
+        return False
+    from rpa_replica import ui_theme
+
+    if getattr(ui_theme, "_ageinput_wrapped", False):
+        return False
+    orig = ui_theme.apply
+
+    def apply2(root, scale=1.0, *a, **k):
+        out = orig(root, scale, *a, **k)
+        try:
+            mod = sys.modules.get("__main__")
+            cls = getattr(mod, "BossGreetApp", None) if mod is not None else None
+            if cls is not None and not getattr(cls, "_ageinput", False):
+                cls._ageinput = True
+                s = scale or 1.0
+
+                base_sync = getattr(cls, "_sync_nav", None)
+                if base_sync is not None:
+                    def sync_nav(self, *a2, **k2):
+                        res = base_sync(self, *a2, **k2)
+                        try:
+                            _arm(self, s, log)
+                        except Exception as exc:
+                            log("[ageinput] 入口没装上（不影响别的）：%s" % exc)
+                        return res
+
+                    cls._sync_nav = sync_nav
+
+                base_render = getattr(cls, "_fp_render", None)
+                if base_render is not None:
+                    def render(self, spec, *a2, **k2):
+                        res = base_render(self, spec, *a2, **k2)
+                        try:
+                            self.root.after(120, lambda: _arm(self, s, log))
+                        except Exception:
+                            pass
+                        return res
+
+                    cls._fp_render = render
+
+                log("[ageinput] 已挂：⑧ 下面加「年龄直接输」，回车/离开即生效")
+        except Exception as exc:
+            try:
+                log("[ageinput] 挂载失败（不影响主程序）：%s" % exc)
+            except Exception:
+                pass
+        return out
+
+    ui_theme.apply = apply2
+    ui_theme._ageinput_wrapped = True
+    return True
+
+
+def _arm(app, scale, log):
+    """幂等：每个 ⑧ 控件只挂一次；切岗位重建后按控件 id 重新挂。"""
+    q = getattr(app, "_age_quick", None)
+    d = (getattr(app, "_fp_sliders", {}) or {}).get("年龄")
+    if q is None or not isinstance(d, dict):
+        return
+    if not all(k in d for k in ("lo", "hi", "any")):
+        return
+    if getattr(app, "_ageinput_key", None) == id(q):
+        return
+    try:
+        if not q.winfo_exists():
+            return
+    except Exception:
+        return
+    master = q.master
+    if master is None:
+        return
+    app._ageinput_key = id(q)
+
+    # 切岗位/重建会换一整套控件；旧行如果留着，它的 FocusOut 还会拿旧变量
+    # 往当前 dd 里写（现场：输入 25-33 被上一行改回 26-35）。先拆旧行/旧 trace。
+    old_row = getattr(app, "_ageinput_row", None)
+    if old_row is not None:
+        try:
+            old_row.destroy()
+        except Exception:
+            pass
+    for var, name in getattr(app, "_ageinput_traces", None) or ():
+        try:
+            var.trace_remove("write", name)
+        except Exception:
+            pass
+    app._ageinput_traces = []
+
+    s = float(scale or 1.0)
+    F = ("Microsoft YaHei UI", 10)
+    row = tk.Frame(master, bg="#f6f8fc")
+    row.pack(side="top", fill="x", padx=12, pady=(0, 8))
+    app._ageinput_row = row
+
+    tk.Label(row, text="年龄直接输：", bg="#f6f8fc", fg="#333",
+             font=F).pack(side="left")
+    v_lo = tk.StringVar(value="%d" % int(round(float(d["lo"].get()))))
+    v_hi = tk.StringVar(value="%d" % int(round(float(d["hi"].get()))))
+    sp_lo = ttk.Spinbox(row, from_=AGE_FLOOR, to=AGE_TOP, width=4,
+                        textvariable=v_lo, font=F, justify="center")
+    sp_lo.pack(side="left")
+    tk.Label(row, text="—", bg="#f6f8fc", fg="#333", font=F).pack(side="left",
+                                                                  padx=4)
+    sp_hi = ttk.Spinbox(row, from_=AGE_FLOOR, to=AGE_TOP, width=4,
+                        textvariable=v_hi, font=F, justify="center")
+    sp_hi.pack(side="left")
+    tk.Label(row, text="岁", bg="#f6f8fc", fg="#333", font=F).pack(side="left",
+                                                                  padx=(4, 8))
+    tip = tk.Label(row, text="回车/离开输入框生效；一次到位，勾着「不限」会自动取消",
+                   bg="#f6f8fc", fg="#6b7280",
+                   font=("Microsoft YaHei UI", 9))
+    tip.pack(side="left")
+
+    def _num(sv, fallback):
+        try:
+            return int(round(float(str(sv.get()).strip())))
+        except Exception:
+            return fallback
+
+    def _cur():
+        """调用时再取当前页的 ⑧ 和变量表。
+
+        2026-12-03 实测：切章/重建后冻结界面会换一整套 DoubleVar，_arm 那一刻
+        抓到的 d["lo"] 是旧对象（写它等于写进废纸篓）。所以这里每次都重新取。
+        """
+        dd = (getattr(app, "_fp_sliders", {}) or {}).get("年龄") or {}
+        qq = getattr(app, "_age_quick", None)
+        if not dd or qq is None:
+            return qq, None
+        return qq, dd
+
+    def apply_edit(_e=None):
+        qq, dd = _cur()
+        if qq is not q:
+            return "break"      # 旧行的迟到事件：不许写当前页
+        if not dd:
+            return "break"
+        base_lo = int(round(float(dd["lo"].get())))
+        base_hi = int(round(float(dd["hi"].get())))
+        lo = _num(v_lo, base_lo)
+        hi = _num(v_hi, base_hi)
+        lo = max(AGE_FLOOR, min(AGE_TOP, lo))
+        hi = max(AGE_FLOOR, min(AGE_TOP, hi))
+        if lo > hi:
+            lo = hi                      # 下限不能压过上限，压回上限
+        try:
+            if bool(dd["any"].get()):
+                dd["any"].set(False)     # 和拖滑杆一样：一动就取消「不限」
+        except Exception:
+            pass
+        try:
+            dd["lo"].set(float(lo))
+            dd["hi"].set(float(hi))
+        except Exception:
+            pass
+        v_lo.set("%d" % lo)
+        v_hi.set("%d" % hi)
+        # ⑥ 两条滑轨的「xx 岁」标签在冻结界面的 _fp_slider_sync 里刷新；变量是
+        # 当前页那一套（_cur 现取），所以这里调它不会再把旧方案值写回来。
+        try:
+            app._fp_slider_sync("年龄")
+        except Exception:
+            pass
+        log("[ageinput] 年龄直接设为 %d-%d 岁" % (lo, hi))
+        return "break"
+
+    for w in (sp_lo, sp_hi):
+        w.bind("<Return>", apply_edit)
+        w.bind("<FocusOut>", apply_edit)
+        w.bind("<KP_Enter>", apply_edit)
+
+    # 滑杆动了，输入框跟着回显（变量 trace + 定时兜底，防重建后变量换对象）
+    state = {"last": None}
+
+    def _sync_view(*_a):
+        _q, dd = _cur()
+        if not dd:
+            return
+        try:
+            cur = (int(round(float(dd["lo"].get()))),
+                   int(round(float(dd["hi"].get()))))
+        except Exception:
+            return
+        # dd 没变但输入框里的数和 dd 不一样 = 人正在输入，别用 400ms 定时器
+        # 把人刚敲的 25-33 刷回旧值 26-35（2026-12-04 现场）。
+        if state["last"] == cur:
+            try:
+                shown = (_num(v_lo, cur[0]), _num(v_hi, cur[1]))
+            except Exception:
+                shown = cur
+            if shown != cur:
+                return
+        state["last"] = cur
+        try:
+            v_lo.set("%d" % cur[0])
+            v_hi.set("%d" % cur[1])
+        except Exception:
+            pass
+
+    names = []
+    for var in (d["lo"], d["hi"]):
+        try:
+            names.append((var, var.trace_add("write", _sync_view)))
+        except Exception:
+            try:
+                names.append((var, var.trace("w", _sync_view)))
+            except Exception:
+                pass
+    app._ageinput_traces = names
+
+    def _tick():
+        try:
+            if not row.winfo_exists():
+                return
+        except Exception:
+            return
+        _sync_view()
+        try:
+            row.after(400, _tick)
+        except Exception:
+            pass
+
+    try:
+        row.after(200, _tick)
+    except Exception:
+        pass
+
+    log("[ageinput] 「年龄直接输」已装到 ⑧ 下面（%.1fx）" % s)

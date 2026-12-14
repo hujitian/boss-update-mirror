@@ -1,0 +1,173 @@
+# -*- coding: utf-8 -*-
+"""fastblank.py —— 白屏检测别每次抓整屏（2026-11-24 08:5x）。
+
+实测（今天 58 份日志，`python .zcode\\...\\_speed2.py` / `_speed3.py` 汇总）
+----------------------------------------------------------------------------
+    循环耗时合计 5178.8 秒，按总秒数排：
+      看门狗·白屏   1390.1 秒 / 1235 次   26.8%  ← 最大一块（均值 1.13 秒/次）
+      滚动          1113.2 秒 /  912 次   21.5%
+      看门狗        1000.3 秒 / 1234 次   19.3%
+      读按钮         869.9 秒 /  930 次   16.8%
+      点招呼         466.1 秒 /  314 次    9.0%
+    单人平均 2.83 秒。
+    注意均值被离群拉高：按「每份日志的每次均耗时」看中位数，白屏是 0.64 秒/次，
+    最坏那份 120.9 秒/次（客户端卡住时抓图跟着卡）。所以这里省下来的
+    大约是每人 0.4~0.5 秒，不是 1 秒。
+
+为什么这么贵
+------------
+`blank_state(hwnd)` → `grab_window_pixels(hwnd)` → `win32.grab_screen_array(r)`，
+r 是**整个窗口矩形**。窗口铺满 2560×1600，一次 BitBlt 就是 16MB，再转成数组
+统计，半秒到一秒很正常。而这个判据是纯比例判据（white≥0.965 / std≤12 / mean≥238），
+跟采样面积无关 —— 抓三分之一面积，结论一样，钱少花三分之二。
+
+怎么改（只改采样范围，阈值一个都不动）
+--------------------------------------
+1. 抓图改成窗口中心 60%×60%（面积 36%），最少 240×240；
+2. `blank_state` 判成 'blank' 时，**当场用整页再判一次**，两次都白才算白；
+   —— 中心白不等于整页白，这一步把「误判白屏 → F5/杀渲染进程」的风险堵住。
+   真白屏是极少数事件，所以整页抓图的代价几乎不付；
+3. 判成 'content' 直接返回，不做任何额外动作（绝大多数情况）。
+
+为什么这样不会改变结论（开工前先证明，不是猜）
+------------------------------------------------
+* 采样区是整窗的子集，所以「整页白」⇒「中心白」必然成立：
+  采样判 'blank' 时会用整页复核，返回的就是原版函数的原话 —— 这种情况下
+  结论与原来**完全一致**，一分不差。
+* 采样判 'content' 时直接返回。理论上存在一种偏差：整页白到 96.5%、
+  但中心恰好压着一个小深色元素（转圈/加载图标），原版会判 blank，我们判 content。
+  这种「其实是 loading 不是白屏」的页面，不触发 F5/杀渲染进程反而更安全；
+  真出不来卡片时还有 UIA 树死那条阶梯兜底（`MIN_READABLE_TEXTS`）。
+
+谁在用 `grab_window_pixels`（改之前先点清楚，别误伤）
+-----------------------------------------------------
+    blank_state            ← 本补丁要改的就是它
+    GreetRunner._cap       ← 截图留痕（掉树现场/采样图），**必须整页**，
+                              所以它在的时候强制走原版抓图（threading.local 标记）
+    GreetRunner._client_is_shell ← 判空壳窗；走 blank_state，本补丁结论与原版一致
+    diagnose_client        ← 诊断用，同上
+    blank_state_of / pixels_confirm_blank / recover_blank_client ← 全部经 blank_state
+
+回滚：从 `bootstrap.PATCHES` 里去掉 "fastblank" 即可（文件留着）。
+"""
+import threading
+
+STATE = {"small": 0, "full": 0}
+INSET = 0.20        # 中心 60%×60%
+MIN_SIDE = 240      # 采样区最小边长（像素）
+LOG_EVERY = 200
+_FULL = threading.local()   # 截图留痕（_cap）期间要抓整页，不能被采样影响
+
+
+def _center_rect(r, inset=INSET, min_side=MIN_SIDE):
+    """把窗口矩形收成中心一块 (left, top, right, bottom)。"""
+    l, t, rr, b = (int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+    w, h = rr - l, b - t
+    if w <= 0 or h <= 0:
+        return r
+    side_w = max(min_side, int(w * (1.0 - 2 * inset)))
+    side_h = max(min_side, int(h * (1.0 - 2 * inset)))
+    side_w = min(side_w, w)
+    side_h = min(side_h, h)
+    x0 = l + (w - side_w) // 2
+    y0 = t + (h - side_h) // 2
+    return (x0, y0, x0 + side_w, y0 + side_h)
+
+
+def install(log=print):
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        log("[快速白屏] 装不上（不影响跑批）：%s" % exc)
+        return False
+
+    orig_grab = getattr(bg, "grab_window_pixels", None)
+    orig_blank = getattr(bg, "blank_state", None)
+    if orig_grab is None or orig_blank is None:
+        log("[快速白屏] 找不到 grab_window_pixels/blank_state（版本对不上？）")
+        return False
+    if getattr(orig_blank, "_fastblank", False):
+        return False
+
+    def grab_small(hwnd):
+        """和原版同一套前置判据，只是抓中心一块。
+
+        原版 `is_covered` 只查窗口中心 + 上方两点。我们的采样区是窗口中间那块，
+        四角若被别的小窗口压住，那三点查不到 —— 抓回来就是别人的像素，
+        再判白屏就会误杀（F5 / 杀渲染进程）。所以再对采样区四角各查一次。
+        """
+        try:
+            from . import win32
+            if getattr(_FULL, "on", False):
+                # 截图留痕（_cap）要的是整页，不能给中心裁图 —— 那会让
+                # 「掉树现场」看起来像页面被裁掉一块，事后没法查。
+                return orig_grab(hwnd)
+            if win32.window_is_minimized(hwnd):
+                return None
+            r = win32.window_rect(hwnd)
+            if not r:
+                return None
+            if (int(r[2]) - int(r[0])) < 120 or (int(r[3]) - int(r[1])) < 120:
+                return None
+            if win32.is_covered(hwnd):
+                return None
+            rect = _center_rect(r)
+            try:
+                pad = 8
+                pts = [(rect[0] + pad, rect[1] + pad),
+                       (rect[2] - pad, rect[1] + pad),
+                       (rect[0] + pad, rect[3] - pad),
+                       (rect[2] - pad, rect[3] - pad)]
+                if win32.is_covered(hwnd, points=pts):
+                    return None
+            except TypeError:
+                pass          # 老版本不接受 points：只剩默认那三点，跟原版一致
+            STATE["small"] += 1
+            return win32.grab_screen_array(rect)
+        except Exception:
+            return None
+
+    def blank_state_fast(hwnd):
+        n0 = STATE["small"]
+        st = orig_blank(hwnd)
+        if st == "blank" and STATE["small"] > n0:
+            # 中心白 ≠ 整页白：整页复核一次（真白屏时人人都得等，但真白屏很少）
+            bg.grab_window_pixels = orig_grab
+            try:
+                st = orig_blank(hwnd)
+                STATE["full"] += 1
+            finally:
+                bg.grab_window_pixels = grab_small
+        if STATE["small"] and STATE["small"] % LOG_EVERY == 0:
+            try:
+                log("[快速白屏] 已采样 %d 次，其中整页复核 %d 次"
+                    % (STATE["small"], STATE["full"]))
+            except Exception:
+                pass
+        return st
+
+    blank_state_fast._fastblank = True
+    blank_state_fast.__name__ = "blank_state"
+    blank_state_fast.__doc__ = getattr(orig_blank, "__doc__", None)
+    bg.grab_window_pixels = grab_small
+    bg.blank_state = blank_state_fast
+
+    # 截图留痕（_cap）期间强制抓整页：那是给人看的现场快照，不能裁。
+    cls = getattr(bg, "GreetRunner", None)
+    orig_cap = getattr(cls, "_cap", None) if cls is not None else None
+    if orig_cap is not None and not getattr(orig_cap, "_fastblank", False):
+        def _cap_full(self, label):
+            _FULL.on = True
+            try:
+                return orig_cap(self, label)
+            finally:
+                _FULL.on = False
+
+        _cap_full.__name__ = "_cap"
+        _cap_full.__doc__ = getattr(orig_cap, "__doc__", None)
+        _cap_full._fastblank = True
+        cls._cap = _cap_full
+
+    log("[快速白屏] 已装：白屏判据改抓窗口中心 60%（阈值不变），判白时才整页复核；"
+        "截图留痕仍抓整页")
+    return True

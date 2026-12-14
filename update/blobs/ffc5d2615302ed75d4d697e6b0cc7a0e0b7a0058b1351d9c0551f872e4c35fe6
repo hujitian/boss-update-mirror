@@ -1,0 +1,230 @@
+# -*- coding: utf-8 -*-
+"""launchguard.py —— 重启护栏：参数必须带齐、60 秒起不来就停批（2026-12-12）。
+
+现场（12-11 22:23–22:37）
+=========================
+22:23 客户端崩了，自愈重开出来的新进程**没带**无障碍参数（daemon 拉起的），
+UIA 一直读不出字；程序原地等了 307 秒，22:37 被人工强退，批次记录只剩
+posts=None / confirmed=0。
+
+做法
+====
+1. 每次 `_relaunch_client` 之前，把 `cfg.launch_args` 补齐：
+   `--force-renderer-accessibility` + `--disable-features=CalculateNativeWinOcclusion`
+   （只改内存里的 cfg，config.json 一个字节不动）；
+2. 重开期间每 4 秒清一次「不带启动参数的影子客户端」（复用原版
+   `_kill_flagless_dupes`），不让 daemon 拉回来的白屏客户端顶掉正常窗口；
+3. 重开等待硬上限 `BOSS_RELAUNCH_MAX_SEC`（默认 60 秒，不再等 120/307 秒）；
+   批次运行中重开失败 → 直接按停批处理（[[STOP:OTHER]]，说清是重启失败，
+   不是池子/筛选问题），不再空转；
+4. 每岗收尾让 failproof 写一份快照（如果它已装），强退/崩溃时批次记录
+   至少能拿到 posts / confirmed，不再落 0/None。
+
+不改词表 / 阈值 / 判定 / 筛选 / 次数 / 登录态；只动重开参数与失败处置。
+
+开关 / 回滚
+-----------
+BOSS_LAUNCHGUARD=0 关；BOSS_RELAUNCH_MAX_SEC 改上限（默认 60，最小 30）。
+回滚：从 bootstrap.PATCHES 删 "launchguard"（文件留着）。
+"""
+import os
+import threading
+import time
+
+MARK = "[重启护栏]"
+A11Y = "--force-renderer-accessibility"
+OCC = "CalculateNativeWinOcclusion"
+STATE = {"fixed": 0, "fail": 0, "killed": 0, "snaps": 0, "in_batch": False}
+
+
+def _on():
+    v = str(os.environ.get("BOSS_LAUNCHGUARD", "1")).strip().lower()
+    return v not in ("0", "false", "off", "no")
+
+
+def _max_sec():
+    try:
+        v = float(str(os.environ.get("BOSS_RELAUNCH_MAX_SEC", "")).strip())
+    except Exception:
+        return 60.0
+    return min(300.0, max(30.0, v))
+
+
+def _say(log, level, fmt, *a):
+    try:
+        from . import boss_greet as bg
+        glog = getattr(bg, "log", None)
+        fn = getattr(glog, level, None) if glog is not None else None
+        if callable(fn):
+            fn(fmt % a if a else fmt)
+            return
+    except Exception:
+        pass
+    try:
+        log(fmt % a if a else fmt)
+    except Exception:
+        pass
+
+
+def _ensure_flags(cfg):
+    """把两条必需参数并进 cfg.launch_args（内存），返回是否改过。"""
+    try:
+        args = list(getattr(cfg, "launch_args", None) or [])
+    except Exception:
+        return False
+    changed = False
+    if not any(str(x).startswith(A11Y) for x in args):
+        args.append(A11Y)
+        changed = True
+    idx = None
+    for i, x in enumerate(args):
+        if str(x).startswith("--disable-features="):
+            idx = i
+            break
+    if idx is None:
+        args.append("--disable-features=" + OCC)
+        changed = True
+    else:
+        feats = [f for f in str(args[idx]).split("=", 1)[1].split(",") if f]
+        low = [f.lower() for f in feats]
+        if OCC.lower() not in low:
+            feats.append(OCC)
+            args[idx] = "--disable-features=" + ",".join(feats)
+            changed = True
+    if changed:
+        try:
+            cfg.launch_args = args
+        except Exception:
+            return False
+    return changed
+
+
+def _abort(self, why):
+    try:
+        s = getattr(self, "summary", None)
+        if s is not None:
+            s.aborted = True
+            try:
+                s.details.append("已停止：" + why)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:
+        self._risk_abort_why = why
+    except Exception:
+        pass
+
+
+def install(log=print):
+    if not _on():
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        log("%s 装不上（不影响跑批）：%s" % (MARK, exc))
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        return False
+
+    # ---- 批次标记：只有跑批中重开失败才停批，启动自检失败仍按原样返回 ----
+    orig_run = getattr(cls, "_run_all", None)
+    if callable(orig_run) and not getattr(orig_run, "_launchguard_run", False):
+        def _run_all_mark(self, *a, **k):
+            STATE["in_batch"] = True
+            try:
+                return orig_run(self, *a, **k)
+            finally:
+                STATE["in_batch"] = False
+
+        _run_all_mark.__name__ = "_run_all"
+        _run_all_mark.__doc__ = getattr(orig_run, "__doc__", None)
+        _run_all_mark._launchguard_run = True
+        _run_all_mark._inner = orig_run
+        cls._run_all = _run_all_mark
+
+    # ---- 重开护栏 ----
+    orig = getattr(bg, "_relaunch_client", None)
+    if callable(orig) and not getattr(orig, "_launchguard", False):
+        def _relaunch_client_guard(cfg, deadline=None, stop_check=None,
+                                   wait=None, *a, **k):
+            if _ensure_flags(cfg):
+                STATE["fixed"] += 1
+                _say(log, "info",
+                     "%s 重开前补齐启动参数（%s / --disable-features=%s）",
+                     MARK, A11Y, OCC)
+            cap = time.time() + _max_sec()
+            try:
+                if deadline is None or float(deadline) > cap:
+                    deadline = cap
+            except Exception:
+                deadline = cap
+            stop_ev = threading.Event()
+
+            def _sweeper():
+                while not stop_ev.wait(4.0):
+                    try:
+                        bg._kill_flagless_dupes(cfg)
+                    except Exception:
+                        pass
+
+            th = threading.Thread(target=_sweeper, name="launchguard-sweep",
+                                  daemon=True)
+            th.start()
+            t0 = time.time()
+            try:
+                hwnd = orig(cfg, deadline, stop_check, wait, *a, **k)
+            except TypeError:
+                hwnd = orig(cfg, deadline=deadline, stop_check=stop_check,
+                            wait=wait, *a, **k)
+            finally:
+                stop_ev.set()
+            cost = time.time() - t0
+            if hwnd:
+                return hwnd
+            STATE["fail"] += 1
+            try:
+                bg._kill_flagless_dupes(cfg)
+            except Exception:
+                pass
+            why = ("[[STOP:OTHER]] 重启客户端 %.0f 秒仍不可用（上限 %.0f 秒，"
+                   "参数已补齐、影子客户端已清）—— 这批先停，避免继续空转；"
+                   "人工看一眼客户端能不能正常打开"
+                   % (cost, _max_sec()))
+            _say(log, "error", "%s %s", MARK, why)
+            if STATE["in_batch"]:
+                raise bg.Aborted(why)
+            return hwnd
+
+        _relaunch_client_guard.__name__ = "_relaunch_client"
+        _relaunch_client_guard.__doc__ = getattr(orig, "__doc__", None)
+        _relaunch_client_guard._launchguard = True
+        _relaunch_client_guard._inner = orig
+        bg._relaunch_client = _relaunch_client_guard
+
+    # ---- 每岗收尾快照：强退时批次记录至少拿到 posts / confirmed ----
+    orig_gop = getattr(cls, "greet_one_post", None)
+    if callable(orig_gop) and not getattr(orig_gop, "_launchguard_snap", False):
+        def greet_one_post_snap(self, post, already=0, *a, **k):
+            try:
+                return orig_gop(self, post, already, *a, **k)
+            finally:
+                try:
+                    from . import failproof as fp
+                    if getattr(fp, "_on", lambda: True)():
+                        fp._snapshot(self, log, "岗位收尾快照")
+                        STATE["snaps"] += 1
+                except Exception:
+                    pass
+
+        greet_one_post_snap.__name__ = "greet_one_post"
+        greet_one_post_snap.__doc__ = getattr(orig_gop, "__doc__", None)
+        greet_one_post_snap._launchguard_snap = True
+        greet_one_post_snap._inner = orig_gop
+        cls.greet_one_post = greet_one_post_snap
+
+    _say(log, "info",
+         "%s 已装：重开必带无障碍参数、影子客户端 4 秒清一次、等待上限 %.0f 秒；"
+         "跑批中起不来就停批并留快照（BOSS_LAUNCHGUARD=0 关）", MARK, _max_sec())
+    return True

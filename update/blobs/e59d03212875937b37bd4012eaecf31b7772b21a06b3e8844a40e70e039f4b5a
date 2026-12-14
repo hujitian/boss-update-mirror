@@ -1,0 +1,64 @@
+未读消息自动回复（autochat）使用说明
+====================================
+
+一句话：读「消息」页的未读 → 按对方说的话定意图 → 套模板回一句。
+默认只出草稿，一个键都不敲；真发要显式加 --send。
+
+一、先填两个文件（都在 app\ 下）
+--------------------------------
+1) autochat_slots.json —— 模板里的填词
+   company          公司名（例：某某精密）
+   hr               你的称呼（例：李工）
+   post             岗位名（例：失效分析工程师）
+   city / area      城市 / 区域（例：深圳 / 宝安）
+   salary           薪资带宽（例：14-19K）
+   edu              学历专业要求（例：大专及以上、电气自动化相关专业）
+   slots            两个面试时间点（例：周三下午 14:00 / 周四上午 10:00）
+   interview_addr   面试地点
+
+   空着的槽位 = 用到这句话的那条回复不会发出去（转人工），所以不确定就别填。
+   greeting 里的岗位/城市/薪资不填也能跑，程序会尽量从 config.json 推。
+
+2) autochat_templates.json —— 话术（有固定模板就换成你自己的）
+   键名固定：hello / resume / edu / addr / salary / interview
+             salary_ok / salary_bad / edu_ok / addr_ok
+             wechat / unknown（这两条留空 = 转人工，别填话术）
+   花括号是槽位，写错名字那句话就不发（不会编）。
+
+二、三种跑法（都在 app\ 下执行）
+--------------------------------
+1) 零界面预览（不用开客户端，看会回什么）：
+   ..\runtime\python.exe -m rpa_replica.autochat --preview 对话.json
+
+   对话.json 格式：
+   [{"name":"候选甲","text":"方便发份简历吗"},
+    {"name":"候选乙","messages":[{"side":"right","text":"你好"},
+                                 {"side":"left","text":"我期望16K"}]}]
+
+2) 零点击扫一遍：自己先在客户端点开「消息」，然后
+   ..\runtime\python.exe -m rpa_replica.autochat --scan
+   只读左栏会话行，不点任何会话。
+
+3) 真机跑一轮：
+   ..\runtime\python.exe -m rpa_replica.autochat --once           出草稿（不发）
+   ..\runtime\python.exe -m rpa_replica.autochat --once --send    真发（默认最多 3 个）
+
+   可选：--max 5   --gap 40   --daily 20
+
+   --probe 是探针：会点「消息」再点开第一个未读会话（那个人未读会变已读），
+   只用来确认输入框/发送按钮认不认得出，不发任何消息。
+
+三、规矩（写死在代码里）
+------------------------
+* 默认 dry-run；只有 --send 才真发
+* 只回「未读角标 > 0」且「最后一条是对方」的会话
+* 同一个人同一类意图当天只回 1 条；同一个人当天最多 2 条；全天有上限
+* 锁屏 / 客户端未响应 / 出现风控提示 → 一律不动
+* 要手机号、微信、身份证这类 → 不自动回，转人工（模板里没有这些）
+* 每条都先写 app\logs\autochat.jsonl：谁、什么意图、发了没有、为什么
+
+四、出问题怎么退
+----------------
+* 不想用：删掉 app\rpa_replica\autochat.py 即可，跑批完全不受影响
+* 只想看不想发：永远不加 --send
+* 台账看不懂：app\logs\autochat.jsonl 一行一条，sent=false 就是没发

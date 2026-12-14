@@ -1,0 +1,168 @@
+# -*- coding: utf-8 -*-
+"""scenecache.py —— 看门狗每个 tick 都读一遍全树，太贵；画面没变就复用上一轮结论。
+
+实测（2026-11-24 13:2x，直连活动窗口 hwnd=269930，只读）
+--------------------------------------------------------
+    grab_screen_array(整窗 1942×1062)      0.035 秒
+    grab_screen_array(中心 60%)            0.014 秒
+    blank_state(hwnd)                      0.041 秒
+    uia.count_matching(el, "Text")         0.398 秒   ← 578 个 Text / 672 个节点
+    uia.count_descendants(el)              0.660 秒
+
+日志侧（批次 123625-375d，岗位 1，50 个招呼）：
+    「看门狗·白屏」124.0 秒 / 196 次 = 0.63 秒/次，占这一岗循环耗时 851 秒的 14.6%
+    而它调用的 blank_state 只有 0.041 秒 —— 剩下 0.59 秒全是 scene.captcha_visual()
+    里那次 `_short_texts(hwnd, limit=10)` 的全树 UIA 读（scene.py:394 的闸门：
+    「UIA 读得出字就不跑 OCR」，闸门本身要读树）。
+
+也就是说：每 3.8 秒一次的安全检查，有 0.6 秒花在「重新证明页面还能读出字」上。
+页面在这 3.8 秒里有没有换，用像素比用 UIA 便宜 30 倍（14ms vs 400ms）。
+
+怎么改（只加一层短路，不改任何判据）
+----------------------------------
+把 `scene.captcha_visual` 包一层：
+
+    · 先抓窗口中心 60%（14ms），抽成 1/8 采样指纹；
+    · 和上一轮的指纹比一比（均值绝对差 ≤ 1.5/255 算「没变」）；
+    · 没变、同一只窗口、且距上次判定 ≤ 6 秒 → 直接复用上一轮结论，
+      不读树、不跑 OCR；
+    · 变了 / 超时 / 窗口被遮 / 最小化 → 原样调用原函数，并把结论记下来。
+
+为什么这样是安全的
+------------------
+* 验证页和登录页都是整页重绘（浮层/看板），像素指纹一定会变 → 立刻重新认，
+  不存在「验证页已经上来了还用旧结论」；
+* 中心块被别的窗口压住（is_covered）时直接放弃缓存，走原函数；
+* 最长只复用 6 秒（不到两次滚屏），就算真出现「树死了但画面一个像素都没变」
+  这种极端情况，6 秒后也会重新读树；而且 `_blank_guard` 原版逻辑照跑，
+  树死/白屏的处置一秒都没被绕过 —— 这里只省掉「它先问一句是不是验证页」的读树钱。
+* 阈值、needles、OCR 闸门一个字没动。
+
+预期：每次 tick 省 ~0.38 秒。命中率取决于 tick 间隔里画面变不变（滚动频繁时
+会少一些），保守按一半算，每岗省 40~60 秒（5%~7%）。
+
+回滚：从 `bootstrap.PATCHES` 里去掉 "scenecache" 即可（文件留着）。
+"""
+import time
+
+TTL = 6.0           # 最多复用这么久
+TOL = 1.5           # 采样指纹的均值绝对差（0~255）不超过这个就算「画面没变」
+INSET = 0.20        # 中心 60%×60%
+MIN_SIDE = 240
+STEP = 8            # 采样步长：每 8 个像素取一个
+LOG_EVERY = 300
+
+STATE = {"hit": 0, "check": 0, "skip": 0, "check_time": 0.0}
+_LAST = {"hwnd": 0, "ts": 0.0, "sig": None, "verdict": None}
+
+
+def _center_rect(r):
+    l, t, rr, b = int(r[0]), int(r[1]), int(r[2]), int(r[3])
+    w, h = rr - l, b - t
+    if w <= 0 or h <= 0:
+        return None
+    sw = min(max(MIN_SIDE, int(w * (1.0 - 2 * INSET))), w)
+    sh = min(max(MIN_SIDE, int(h * (1.0 - 2 * INSET))), h)
+    x0 = l + (w - sw) // 2
+    y0 = t + (h - sh) // 2
+    return (x0, y0, x0 + sw, y0 + sh)
+
+
+def _sig(hwnd):
+    """窗口中心块的粗指纹。抓不到就返回 None（调用方走原函数）。"""
+    try:
+        import numpy as np
+        from . import win32
+        if win32.window_is_minimized(hwnd):
+            return None
+        r = win32.window_rect(hwnd)
+        if not r:
+            return None
+        if (int(r[2]) - int(r[0])) < 120 or (int(r[3]) - int(r[1])) < 120:
+            return None
+        if win32.is_covered(hwnd):
+            return None
+        rect = _center_rect(r)
+        if rect is None:
+            return None
+        arr = win32.grab_screen_array(rect)
+        small = arr[::STEP, ::STEP, :3]
+        return small.astype(np.int16)
+    except Exception:
+        return None
+
+
+def install(log=print):
+    try:
+        from . import boss_greet as bg
+        from . import scene
+    except Exception as exc:
+        log("[场景缓存] 装不上（不影响跑批）：%s" % exc)
+        return False
+
+    orig = getattr(scene, "captcha_visual", None)
+    if orig is None:
+        log("[场景缓存] scene 里没有 captcha_visual（版本对不上？）")
+        return False
+    if getattr(orig, "_scenecache", False):
+        return False
+
+    def captcha_visual_cached(hwnd, max_age=12.0):
+        try:
+            key = int(hwnd or 0)
+        except Exception:
+            key = 0
+        if not key:
+            return orig(hwnd, max_age=max_age)
+
+        sig = _sig(key)
+        prev = _LAST
+        if (sig is not None and prev["sig"] is not None
+                and prev["verdict"] is not None and prev["hwnd"] == key):
+            age = time.time() - prev["ts"]
+            if age <= TTL:
+                try:
+                    import numpy as np
+                    diff = float(np.abs(sig - prev["sig"]).mean())
+                except Exception:
+                    diff = 999.0
+                if diff <= TOL:
+                    STATE["hit"] += 1
+                    if STATE["hit"] % LOG_EVERY == 0:
+                        msg = ("[场景缓存] 命中 %d 次 / 复核 %d 次（复核合计 %.0f 秒），"
+                               "约省 %.0f 秒"
+                               % (STATE["hit"], STATE["check"], STATE["check_time"],
+                                  STATE["hit"] * 0.4))
+                        try:
+                            bg.log.info(msg)
+                        except Exception:
+                            try:
+                                log(msg)
+                            except Exception:
+                                pass
+                    return prev["verdict"]
+
+        t0 = time.time()
+        verdict = orig(hwnd, max_age=max_age)
+        STATE["check"] += 1
+        STATE["check_time"] += time.time() - t0
+        if sig is not None:
+            prev["hwnd"] = key
+            prev["ts"] = time.time()
+            prev["sig"] = sig
+            prev["verdict"] = verdict
+        else:
+            # 抓不到画面：把上一次的指纹作废，别拿旧结论去判新情况
+            STATE["skip"] += 1
+            prev["sig"] = None
+            prev["verdict"] = None
+        return verdict
+
+    captcha_visual_cached.__name__ = "captcha_visual"
+    captcha_visual_cached.__doc__ = getattr(orig, "__doc__", None)
+    captcha_visual_cached._scenecache = True
+    scene.captcha_visual = captcha_visual_cached
+
+    log("[场景缓存] 已装：验证页判定前先比中心块像素指纹，画面没变（≤6 秒内）"
+        "就复用上一轮结论，不读全树")
+    return True

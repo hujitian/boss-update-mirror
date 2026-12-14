@@ -1,0 +1,306 @@
+# -*- coding: utf-8 -*-
+"""quietinput.py —— 定向投递层：把「物理鼠标键盘」改成「发给 BOSS 窗口的消息」。
+
+为什么
+----
+物理输入（SendInput / SetCursorPos）打给的是**当前前台窗口**，不是 BOSS。
+所以程序每滚一次列表、点一次按钮，你正在用的窗口就挨一下：
+鼠标被挪走、滚轮转了别人的窗口、PageDown 打到你的聊天框里。
+
+PostMessage 走的是另一条路：消息直接进**目标窗口自己**的消息队列 ——
+不抢前台、不动系统鼠标指针、不经过系统键盘，被别的窗口盖住也照样送得到。
+
+这条路不是新发明的，字节码里**本来就有**、而且实测有效：
+
+    _reload_list_page → win32.post_key(hwnd, win32.VK['f5'])
+
+刷新列表的 F5 就是这么发出去的（不带扫描码 Chromium 会当垃圾消息丢掉，
+带扫描码才认 —— 见 win32.post_key 的注释）。本模块把同一招用在其余几处。
+
+各条消息的坐标口径不一样，踩错就点歪，这是最容易出错的地方：
+
+    · WM_LBUTTONDOWN / WM_LBUTTONUP / WM_MOUSEMOVE
+      → lParam 是**客户区**坐标（相对窗口左上角，不含标题栏）
+    · WM_MOUSEWHEEL
+      → lParam 是**屏幕**坐标（Windows 的规定，不是 Chromium 的）
+
+所以坐标得换两遍：UIA 给的是屏幕坐标 → 减去客户区原点 → 才是客户区坐标。
+
+按键消息的 lParam 必须带扫描码（bit 16-23），和 win32.post_key 一个算法。
+
+不做的事
+--------
+· 不发任何 SendInput / SetCursorPos（那是打扰你的根源）。
+· 不动判定、阈值、账本、客户端状态 —— 这里只管「怎么把动作送进去」。
+· 投递失败就如实返回 False，让调用方决定退不退货（quiet.py 那边会退化成
+  抢前台的物理点击，并明确告诉你降级了）。
+"""
+import ctypes
+import time
+from ctypes import wintypes
+
+# ---------------------------------------------------------------- 消息常量
+WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
+WM_CHAR = 0x0102
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+WM_RBUTTONDOWN = 0x0204
+WM_RBUTTONUP = 0x0205
+WM_MBUTTONDOWN = 0x0207
+WM_MBUTTONUP = 0x0208
+WM_MOUSEWHEEL = 0x020A
+
+MK_LBUTTON = 0x0001
+MK_RBUTTON = 0x0002
+MK_MBUTTON = 0x0010
+
+BUTTONS = {
+    "left": (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON),
+    "right": (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON),
+    "middle": (WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON),
+}
+
+# ---------------------------------------------------------------- 运行状态
+#: 目标窗口句柄（BOSS 主窗口）。0 = 还没认出来。
+CURRENT_HWND = 0
+#: 最近一次「逻辑上要点的位置」（屏幕坐标）。滚轮消息要用它 —— WM_MOUSEWHEEL
+#: 的 lParam 是屏幕坐标，得有个落点。
+LAST_POINT = (0, 0)
+
+STATS = {
+    "post_click": 0,      # 定向投递出去的鼠标点击
+    "post_key": 0,        # 定向投递出去的按键
+    "post_wheel": 0,      # 定向投递出去的滚轮
+    "post_char": 0,       # 定向投递出去的字符
+    "no_cursor": 0,       # 「本来要挪鼠标」但被省掉（挪了就是动你的指针）
+    "no_foreground": 0,   # 「本来要抢前台」但被省掉
+}
+
+_u32 = ctypes.windll.user32
+try:
+    _u32.ClientToScreen.argtypes = [wintypes.HWND,
+                                    ctypes.POINTER(wintypes.POINT)]
+    _u32.ClientToScreen.restype = wintypes.BOOL
+except Exception:                                   # pragma: no cover
+    pass
+try:
+    _u32.MapVirtualKeyW.argtypes = [ctypes.c_uint, ctypes.c_uint]
+    _u32.MapVirtualKeyW.restype = ctypes.c_uint
+except Exception:                                   # pragma: no cover
+    pass
+
+
+def reset(hwnd=0):
+    """清状态（换客户端 / 重新跑批时调）。"""
+    global CURRENT_HWND, LAST_POINT
+    CURRENT_HWND = int(hwnd or 0)
+    LAST_POINT = (0, 0)
+    for k in STATS:
+        STATS[k] = 0
+
+
+def set_hwnd(hwnd):
+    global CURRENT_HWND
+    try:
+        CURRENT_HWND = int(hwnd or 0)
+    except Exception:
+        CURRENT_HWND = 0
+    return CURRENT_HWND
+
+
+def _win32():
+    from . import win32
+    return win32
+
+
+def client_origin(hwnd):
+    """客户区原点（屏幕坐标）。取不到就当 (0,0)。
+
+    客户区 = 去掉标题栏和边框的那块。UIA 的 rect 是屏幕坐标，
+    WM_LBUTTONDOWN 要的是相对客户区的坐标，差的就是这块偏移。
+    """
+    try:
+        pt = wintypes.POINT(0, 0)
+        ok = _u32.ClientToScreen(wintypes.HWND(int(hwnd)), ctypes.byref(pt))
+        if ok:
+            return (int(pt.x), int(pt.y))
+    except Exception:
+        pass
+    return (0, 0)
+
+
+def to_client(hwnd, x, y):
+    """屏幕坐标 → 客户区坐标。"""
+    ox, oy = client_origin(hwnd)
+    return (int(x) - ox, int(y) - oy)
+
+
+def _lp(x, y):
+    """把坐标塞进 lParam（低 16 位 x，高 16 位 y）。"""
+    return ((int(y) & 0xFFFF) << 16) | (int(x) & 0xFFFF)
+
+
+def vk_of(name):
+    """按键名 / 虚拟键码 → 虚拟键码。"""
+    if isinstance(name, str):
+        table = getattr(_win32(), "VK", {})
+        return int(table.get(name.lower(), 0))
+    try:
+        return int(name)
+    except Exception:
+        return 0
+
+
+# ---------------------------------------------------------------- 投递
+def post_move(hwnd, x, y):
+    """把「鼠标移到 (x,y)」这条消息投给窗口（不动真指针）。"""
+    global LAST_POINT
+    LAST_POINT = (int(x), int(y))
+    if not hwnd:
+        return False
+    cx, cy = to_client(hwnd, x, y)
+    try:
+        return bool(_win32().post_message(hwnd, WM_MOUSEMOVE, 0, _lp(cx, cy)))
+    except Exception:
+        return False
+
+
+def post_click(hwnd, x, y, button="left", times=1, interval=0.05):
+    """投一次鼠标点击过去（不动真指针、不抢前台）。
+
+    顺序和真点击一致：先 WM_MOUSEMOVE（Chromium 要靠它更新光标位置，
+    不然命中测试会偏），再按下、再抬起。
+    """
+    if not hwnd:
+        return False
+    down, up, mk = BUTTONS.get(button, BUTTONS["left"])
+    cx, cy = to_client(hwnd, x, y)
+    lp = _lp(cx, cy)
+    win32 = _win32()
+    n = max(1, int(times or 1))
+    for i in range(n):
+        try:
+            win32.post_message(hwnd, WM_MOUSEMOVE, 0, lp)
+            time.sleep(0.01)
+            win32.post_message(hwnd, down, mk, lp)
+            time.sleep(0.02)
+            win32.post_message(hwnd, up, 0, lp)
+        except Exception:
+            return False
+        STATS["post_click"] += 1
+        if i + 1 < n:
+            time.sleep(interval)
+    return True
+
+
+def post_key_down(hwnd, name):
+    """只投「按下」（组合键要用：ctrl 按住 → a → ctrl 松开）。"""
+    vk = vk_of(name)
+    if not hwnd or not vk:
+        return False
+    try:
+        scan = int(_u32.MapVirtualKeyW(vk, 0)) & 255
+    except Exception:
+        scan = 0
+    lp = 1 | (scan << 16)
+    try:
+        return bool(_win32().post_message(hwnd, WM_KEYDOWN, vk, lp))
+    except Exception:
+        return False
+
+
+def post_key_up(hwnd, name):
+    """只投「抬起」。"""
+    vk = vk_of(name)
+    if not hwnd or not vk:
+        return False
+    try:
+        scan = int(_u32.MapVirtualKeyW(vk, 0)) & 255
+    except Exception:
+        scan = 0
+    lp = 1 | (scan << 16) | 0x40000000 | 0x80000000
+    try:
+        return bool(_win32().post_message(hwnd, WM_KEYUP, vk, lp))
+    except Exception:
+        return False
+
+
+def post_key(hwnd, name):
+    """投一次完整的「按下 + 抬起」。"""
+    if not post_key_down(hwnd, name):
+        return False
+    time.sleep(0.01)
+    ok = post_key_up(hwnd, name)
+    STATS["post_key"] += 1
+    return ok
+
+
+def post_hotkey(hwnd, names):
+    """投一组组合键（ctrl+a 这种）。修饰键先按住、最后松。"""
+    names = list(names or [])
+    if not names or not hwnd:
+        return False
+    try:
+        for n in names[:-1]:
+            post_key_down(hwnd, n)
+            time.sleep(0.02)
+        post_key_down(hwnd, names[-1])
+        time.sleep(0.02)
+        post_key_up(hwnd, names[-1])
+        for n in reversed(names[:-1]):
+            post_key_up(hwnd, n)
+    except Exception:
+        return False
+    STATS["post_key"] += 1
+    return True
+
+
+def post_text(hwnd, text):
+    """逐字符投 WM_CHAR（中文也能用）。"""
+    if not hwnd:
+        return False
+    win32 = _win32()
+    for ch in str(text or ""):
+        try:
+            win32.post_message(hwnd, WM_CHAR, ord(ch), 1)
+        except Exception:
+            return False
+        STATS["post_char"] += 1
+        time.sleep(0.01)
+    return True
+
+
+def post_wheel(hwnd, delta, times=1, at=None):
+    """投滚轮。**lParam 是屏幕坐标**（Windows 的规定）。"""
+    if not hwnd:
+        return False
+    win32 = _win32()
+    x, y = at if at else LAST_POINT
+    if not x and not y:
+        # 没有落点就用窗口中心，总比没有强
+        try:
+            r = win32.window_rect(hwnd)
+            x = (r[0] + r[2]) // 2
+            y = (r[1] + r[3]) // 2
+        except Exception:
+            x, y = (0, 0)
+    wp = (int(delta) << 16) & 0xFFFFFFFF
+    lp = _lp(x, y)
+    for _ in range(max(1, int(times or 1))):
+        try:
+            win32.post_message(hwnd, WM_MOUSEWHEEL, wp, lp)
+        except Exception:
+            return False
+        STATS["post_wheel"] += 1
+        time.sleep(0.05)
+    return True
+
+
+def describe():
+    """给日志/报告用的一行统计。"""
+    return ("定向投递：点击 %d、按键 %d、滚轮 %d、字符 %d；"
+            "省掉的挪鼠标 %d、省掉的抢前台 %d"
+            % (STATS["post_click"], STATS["post_key"], STATS["post_wheel"],
+               STATS["post_char"], STATS["no_cursor"], STATS["no_foreground"]))

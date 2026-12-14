@@ -1,0 +1,930 @@
+# -*- coding: utf-8 -*-
+"""autochat.py —— 未读消息自动回复（招聘端主导，模板驱动，默认只出草稿）。
+
+用户 2026-11-26 原话：
+    「主要是针对未读消息回复，因为我有固定的一些模板，然后索要简历，
+      如果对方回复的话，这样我就可以确认地址啊、匹配度这些，然后根据上下文
+      去发送对应的一些消息。」
+
+为什么是「在现有系统上加一块」而不是换一套
+------------------------------------------
+本机已经有这些能跑的件（都在 rpa_replica 里，全部本地、不动 pyc）：
+
+    chat_read.read_all_chats(...)   读「消息」页左栏：未读角标 / 时间 / 最后一句 /
+                                    姓名 / 气泡，还会判断「对方回过没有」
+    chat_read.read_chat_live(...)   按姓名找到唯一会话并读气泡（左右分「我/对方」）
+    chat_read.list_rows / row_brief / panel_name / _collect_bubbles
+                                    会话行、行摘要、面板姓名、气泡收集
+    chat_score.score_chats_live     把会话批量送 AI 排「先回谁」（可选，默认不用）
+    aijudge / greet.ai_base         本地 AI 桥（OpenAI 兼容，127.0.0.1），可选
+    resume_download / resume_score  下简历、判匹配度
+
+缺的只有「发出去」这一侧 + 意图路由 + 台账。所以这里只补这三样，别的全部复用。
+
+这个模块干什么
+--------------
+    读未读 → 只留「最后一条是对方说的」→ 按关键词定意图 → 套模板渲染 →
+    （默认）只写草稿进台账 → 带 --send 才真发 → 发完读回最后一条确认
+
+意图（可覆盖：同目录 autochat_templates.json）
+---------------------------------------------
+    hello     寒暄/在吗/有兴趣            → 自我介绍 + 岗位 + 问意向
+    resume    要简历/发简历/附件           → 请发附件简历，看完直接约面
+    edu       学历/专业/统招/毕业          → 确认学历专业（岗位要求那条）
+    addr      地址/现居/通勤/在哪/远不远    → 确认现居地 + 通勤
+    salary    薪资/期望/多少钱/包吃住       → 报岗位预算 + 问期望
+    interview 面试/约/方便/什么时候/面试时间 → 给两个时间点，让人挑
+    wechat    微信/手机号/电话/加个v        → **不自动给**，转人工
+    unknown   认不出来                     → 转人工（绝不猜）
+
+闸门（D 组规矩，写死在代码里，改要动代码 = 有留痕）
+--------------------------------------------------
+    1. 默认 dry_run：只写草稿，一个键都不敲；
+    2. 只回「未读角标 > 0」且「最后一条是对方」的会话 —— 招聘端主导；
+    3. 每个会话每类意图每天最多 1 条；同一人全天最多 2 条（跨意图）；
+    4. 每轮最多 max_chats 个会话，两条之间至少 gap 秒，每天最多 max_per_day 条；
+    5. 锁屏 / 客户端未响应 / 用户叫停 / 出现风控横幅 → 一律不动，原话写台账；
+    6. 手机号、微信、身份证这类，**模板里压根没有**，也不会替你编；
+    7. 每一步先写 logs/autochat.jsonl（谁会收到、哪条模板、什么意图、发没发）。
+
+怎么跑
+------
+    D:\\Python310\\python.exe -m rpa_replica.autochat --probe           # 只读：看界面控件
+    D:\\Python310\\python.exe -m rpa_replica.autochat --once            # 出草稿（不发）
+    D:\\Python310\\python.exe -m rpa_replica.autochat --once --send     # 真发（默认最多 3 个）
+    ... --max 5 --gap 40 --daily 30
+
+回滚：删掉本文件即可，bootstrap 的 PATCHES 里没有它，跑批完全不受影响。
+"""
+from __future__ import print_function
+
+import io
+import json
+import os
+import re
+import sys
+import time
+
+# ---------------------------------------------------------------- 闸门默认值
+
+MAX_PER_RUN = 3          # 一轮最多回几个会话
+MIN_GAP = 35.0           # 两条之间至少多少秒
+MAX_PER_DAY = 20         # 一天最多回几条
+STATE_NAME = "autochat.jsonl"
+DRAFT_PREFIX = "[草稿]"
+
+# 认出来要联系方式 → 不自动回
+HANDOFF_INTENTS = ("wechat", "unknown")
+
+# ---------------------------------------------------------------- 意图
+
+INTENTS = [
+    # (名字, 标签, 关键词)
+    ("interview", "约面", ("面试", "约面", "约个时间", "什么时候方便", "啥时候方便",
+                           "几点", "来面试", "面谈", "可以约")),
+    ("wechat", "要联系方式", ("微信", "加个v", "加个微", "手机号", "电话多少",
+                              "留个电话", "联系方式", "号码")),
+    ("resume", "要简历", ("简历", "附件", "发一份", "发份", "投一份", "作品")),
+    ("salary", "薪资", ("薪资", "工资", "多少k", "多少钱", "期望", "待遇",
+                        "包吃住", "五险", "到手")),
+    ("addr", "地址通勤", ("地址", "在哪", "现居", "住哪", "我住", "住在", "通勤",
+                          "多远", "地铁", "上班地点", "哪个区")),
+    ("edu", "学历专业", ("学历", "统招", "大专", "本科", "硕士", "专业", "毕业",
+                        "几年经验", "工作几年")),
+    ("hello", "寒暄", ("你好", "您好", "在吗", "在不在", "有兴趣", "感兴趣",
+                       "考虑", "方便聊", "看下", "看看")),
+]
+
+# 槽位不齐时怎么退化：整句去掉，别硬编
+DEFAULT_TEMPLATES = {
+    "hello": "你好，我是{company}{hr}，{post}这个岗位和你的经历比较对口，"
+             "方便聊聊吗？",
+    "resume": "方便发一份附件简历吗？我看完直接给你安排面试，不用来回问。",
+    "edu": "方便确认一下你的学历和专业吗？这个岗位要求{edu}。",
+    "addr": "你现在是在{city}吗？岗位在{city}{area}，通勤能接受吗？",
+    "salary": "这个岗位预算{salary}，你期望多少？差太多就不互相耽误了。",
+    "interview": "这两天方便面谈吗？{slots}，你挑一个，地点{interview_addr}。",
+    # —— 对方已经把话说全了的时候，别再把问题问一遍（2026-11-26 预览发现的）——
+    "salary_ok": "预算{salary}，你说的{expect}在范围内。{slots}方便来面谈吗？",
+    "salary_bad": "预算{salary}，{expect}这边覆盖不了，先不耽误你，后面有机会再说。",
+    "edu_ok": "收到，{edu_level}{major}这条是符合的。简历发一份，我这边往下走。",
+    "addr_ok": "你住{stay}的话，到{area}不算远。{slots}方便过来聊吗？",
+    "wechat": "",       # 不自动回，转人工
+    "unknown": "",      # 认不出来，转人工
+}
+
+# 渲染时这些槽位必须有值，否则整条不发（转人工）
+REQUIRED_SLOTS = {
+    "hello": ("company", "post"),
+    "resume": (),
+    "edu": ("edu",),
+    "addr": ("city",),
+    "salary": ("salary",),
+    "interview": ("slots",),
+    "salary_ok": ("salary", "expect", "slots"),
+    "salary_bad": ("salary", "expect"),
+    "edu_ok": ("edu_level",),
+    "addr_ok": ("area",),
+    "wechat": (),
+    "unknown": (),
+}
+
+
+# ---------------------------------------------------------------- 上下文
+
+EDU_LEVELS = ("博士", "硕士", "研究生", "本科", "大专", "专科", "中专", "高中")
+
+# 「住龙华」「我在这边」「人在宝安」这类
+STAY_RE = re.compile(r"(?:住在|住|现在在|人在|在)\s*([\u4e00-\u9fa5]{2,5})")
+
+BAD_STAY = ("这边", "那边", "哪里", "哪个", "哪儿", "这里", "那里", "外地", "深圳",
+            "北京", "上海", "广州", "东莞", "惠州", "佛山")
+
+MAJOR_RE = re.compile(r"([\u4e00-\u9fa5]{2,10}(?:专业|系))")
+
+
+def _stay_of(blob):
+    """抠「住哪」。抠不到空串；「在哪个区」这种问句不能当住处。"""
+    for m in STAY_RE.finditer(blob):
+        stay = m.group(1)
+        for tail in ("这边", "附近", "那块", "那里", "这里"):
+            if stay.endswith(tail):
+                stay = stay[:-len(tail)]
+        if stay.endswith("区") and len(stay) > 2:
+            stay = stay[:-1]
+        if len(stay) >= 2 and stay not in BAD_STAY:
+            return stay
+    return ""
+
+
+def extract_facts(texts):
+    """从对方最近说的话里抠事实：期望薪资、学历、住哪、专业。
+
+    只抠板上钉钉的写法，抠不到就是空 —— 绝不猜。
+    """
+    blob = " ".join(texts or [])
+    facts = {}
+
+    ks = [float(x) for x in re.findall(r"(\d{1,2}(?:\.\d)?)\s*[kK千]", blob)]
+    if ks:
+        k = max(ks)
+        facts["expect"] = ("%dK" % k) if k == int(k) else ("%.1fK" % k)
+        facts["expect_k"] = k
+
+    for lv in EDU_LEVELS:
+        if lv in blob:
+            facts["edu_level"] = lv
+            break
+    mj = MAJOR_RE.search(blob)
+    if mj:
+        facts["major"] = mj.group(1).replace("专业专业", "专业")
+        if not facts["major"].endswith("专业"):
+            facts["major"] += "专业"
+
+    stay = _stay_of(blob)
+    if stay:
+        facts["stay"] = stay
+    return facts
+
+
+def _salary_bounds(slots):
+    """把模板里的「14-19K」拆成 (14, 19)；拆不动返回 None。"""
+    m = re.search(r"(\d+(?:\.\d)?)\s*-\s*(\d+(?:\.\d)?)\s*[kK千]", slots.get("salary") or "")
+    if not m:
+        return None
+    return float(m.group(1)), float(m.group(2))
+
+
+def _variant(intent, facts, slots):
+    """对方已经把话说了 → 换成「回应版」模板，别把问题再问一遍。"""
+    if intent == "salary" and facts.get("expect_k") is not None:
+        bounds = _salary_bounds(slots)
+        if bounds:
+            lo, hi = bounds
+            if facts["expect_k"] <= hi:
+                return "salary_ok", {"expect": facts["expect"]}
+            return "salary_bad", {"expect": facts["expect"]}
+    if intent == "edu" and facts.get("edu_level"):
+        extra = {"edu_level": facts["edu_level"]}
+        if facts.get("major"):
+            extra["major"] = "、%s" % facts["major"]
+        else:
+            extra["major"] = ""
+        return "edu_ok", extra
+    if intent == "addr" and facts.get("stay"):
+        return "addr_ok", {"stay": facts["stay"]}
+    return intent, {}
+
+
+# ---------------------------------------------------------------- 纯逻辑
+
+
+def _recent_left(messages, n=3):
+    """最近 n 条「对方」说的话（从新到旧）。"""
+    out = []
+    for m in reversed(messages or []):
+        if m.get("side") == "left" and (m.get("text") or "").strip():
+            out.append(m["text"].strip())
+            if len(out) >= n:
+                break
+    return out
+
+
+def should_reply(messages):
+    """要不要回：最后一条必须是对方说的，且不是纯系统话。
+
+    返回 (bool, 原因)。
+    """
+    msgs = [m for m in (messages or []) if (m.get("text") or "").strip()]
+    if not msgs:
+        return False, "没有读出对话内容"
+    last = msgs[-1]
+    if last.get("side") == "right":
+        return False, "最后一条是我说的，等对方回"
+    if last.get("side") != "left":
+        return False, "最后一条分不清是谁说的（界面没读准）"
+    txt = last["text"].strip()
+    if len(txt) <= 1:
+        return False, "最后一条太短（%r），不当真" % txt
+    return True, ""
+
+
+def classify(texts):
+    """按关键词定意图。命中多条时按 INTENTS 的顺序（越靠前越硬）取第一条。"""
+    blob = " ".join(texts or [])
+    for name, _label, kws in INTENTS:
+        for kw in kws:
+            if kw in blob:
+                return name, kw
+    return "unknown", ""
+
+
+def fill(template, slots):
+    """套模板。槽位缺了就把整句去掉 —— 绝不编数据。"""
+    if not template:
+        return ""
+    text = template
+    for key, val in (slots or {}).items():
+        text = text.replace("{%s}" % key, str(val or ""))
+    # 还有没填上的槽位 → 那句话不要了
+    parts = [p for p in re.split(r"(?<=[。？?！!])", text) if p.strip()]
+    keep = []
+    for p in parts:
+        if "{" in p and "}" in p:
+            continue
+        keep.append(p)
+    return "".join(keep).strip()
+
+
+def compose(intent, slots, templates=None):
+    """渲染一条回复。返回 (文本, 缺的槽位)。文本为空 = 这条不发。"""
+    tpl = (templates or DEFAULT_TEMPLATES).get(intent, "")
+    need = REQUIRED_SLOTS.get(intent, ())
+    missing = tuple(k for k in need if not (slots or {}).get(k))
+    if missing:
+        return "", missing
+    return fill(tpl, slots), ()
+
+
+def plan_reply(name, messages, slots, templates=None):
+    """给一个会话出主意：回不回、回什么、为什么。
+
+    返回 dict：{name, intent, label, text, reason, missing, texts, facts, variant}
+    """
+    ok, why = should_reply(messages)
+    texts = _recent_left(messages, 3)
+    intent, kw = classify(texts)
+    label = dict((n, l) for n, l, _ in INTENTS).get(intent, "未识别")
+    facts = extract_facts(texts)
+    out = {"name": name or "", "intent": intent, "label": label, "text": "",
+           "reason": why if not ok else "", "missing": (), "texts": texts,
+           "keyword": kw, "facts": facts, "variant": intent}
+    if not ok:
+        return out
+    if intent in HANDOFF_INTENTS:
+        out["reason"] = "要联系方式/认不出来 —— 不自动回，转人工"
+        return out
+    variant, extra = _variant(intent, facts, slots)
+    out["variant"] = variant
+    use_slots = dict(slots or {})
+    use_slots.update(extra)
+    text, missing = compose(variant, use_slots, templates)
+    out["text"] = text
+    out["missing"] = missing
+    if missing:
+        out["reason"] = "模板槽位不全（%s）—— 不硬发，转人工" % "、".join(missing)
+    return out
+
+
+def _day():
+    return time.strftime("%Y-%m-%d")
+
+
+def ledger_path(appdir=None):
+    base = appdir or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, "logs", STATE_NAME)
+
+
+def load_ledger(path):
+    rows = []
+    try:
+        with io.open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rows.append(json.loads(line))
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return rows
+
+
+def can_send(rows, name, intent, today=None, max_per_day=None):
+    """台账判据：同一人同类意图当天 1 条、同一人当天 2 条、全天不超上限。
+
+    只看 sent=True 的记录 —— 草稿不算发过。
+    """
+    today = today or _day()
+    cap = MAX_PER_DAY if max_per_day is None else max_per_day
+    mine = [r for r in rows
+            if r.get("day") == today and r.get("sent") and r.get("name") == name]
+    if any(r.get("intent") == intent for r in mine):
+        return False, "今天已经跟他聊过「%s」了" % intent
+    if len(mine) >= 2:
+        return False, "今天已经回过他 %d 条，不再追" % len(mine)
+    sent_today = len([r for r in rows if r.get("day") == today and r.get("sent")])
+    if sent_today >= cap:
+        return False, "今天的额度用完了（%d 条）" % cap
+    return True, ""
+
+
+def append_ledger(path, rec):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with io.open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return True
+    except Exception:
+        return False
+
+
+def load_templates(path=None):
+    """可选覆盖：同目录 autochat_templates.json（缺了就只用内置模板）。"""
+    if not path:
+        return dict(DEFAULT_TEMPLATES)
+    out = dict(DEFAULT_TEMPLATES)
+    try:
+        with io.open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            for k, v in data.items():
+                if isinstance(v, str):
+                    out[k] = v
+    except Exception:
+        pass
+    return out
+
+
+def _slots_from_config(appdir):
+    """模板槽位从哪来：先 autochat_slots.json，再拿 config.json 能推的补上。
+
+    只读、不改配置；config.json 里的关键词和阈值一个字都不碰。
+    """
+    slots = {}
+    p = os.path.join(appdir, "autochat_slots.json")
+    try:
+        with io.open(p, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            slots.update(dict((k, v) for k, v in data.items() if isinstance(v, str)))
+    except Exception:
+        pass
+    try:
+        with io.open(os.path.join(appdir, "config.json"), encoding="utf-8") as fh:
+            greet = (json.load(fh) or {}).get("greet") or {}
+        cities = greet.get("local_cities") or []
+        posts = greet.get("post_names") or []
+        if not slots.get("city") and cities:
+            slots["city"] = cities[0]
+        if not slots.get("post") and posts:
+            slots["post"] = posts[0]
+        if not slots.get("salary") and posts:
+            m = re.search(r"(\d+\s*-\s*\d+\s*[KkＫ])", posts[0])
+            if m:
+                slots["salary"] = m.group(1).replace(" ", "")
+    except Exception:
+        pass
+    return slots
+
+
+# ---------------------------------------------------------------- 真机这一层
+#
+# 全部复用 chat_read / win32 / uia 现成的原语，不新造手势：
+#   chat_read.list_rows / row_brief / panel_name / _collect_bubbles
+#   win32.click（跟打招呼同一条路，真人鼠标）、win32.type_text
+#   uia 的 find_all / set_value / set_focus / invoke
+
+
+def _deps():
+    """真机依赖。任何一环导入失败都返回空字典，由调用方原话报错。"""
+    deps = {}
+    try:
+        from . import uia, win32, boss_greet, chat_read
+    except Exception:
+        return deps
+    deps.update(uia=uia, win32=win32, bg=boss_greet, cr=chat_read)
+    return deps
+
+
+LOG = print
+
+
+def _say(msg, *a):
+    try:
+        LOG((msg % a) if a else msg)
+    except Exception:
+        LOG(msg)
+
+
+def _center(rect):
+    return ((rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2)
+
+
+def _rect_ok(r):
+    try:
+        return r and (r[2] - r[0]) > 4 and (r[3] - r[1]) > 4
+    except Exception:
+        return False
+
+
+def _hwnd(deps):
+    wins = deps["bg"].find_boss_window()
+    if not wins:
+        return 0
+    first = wins[0]
+    return first[0] if isinstance(first, (tuple, list)) else first
+
+
+def _root(deps, hwnd):
+    return deps["uia"].find_window(hwnd)
+
+
+def _nav(deps, root, word):
+    """左侧导航（消息/推荐…）的 rect。"""
+    for el in root.find_all("Hyperlink", scope="descendants") or []:
+        try:
+            if word in (el.name or ""):
+                return el.rect
+        except Exception:
+            continue
+    return None
+
+
+def open_message_page(deps):
+    """点左侧「消息」。返回 (root, left_edge)；失败返回 (None, 0)。
+
+    只点导航，不点任何会话 —— 不会把未读变成已读。
+    """
+    hwnd = _hwnd(deps)
+    if not hwnd:
+        _say("[自动回复] 没找到 BOSS 客户端窗口")
+        return None, 0
+    if deps["bg"].desktop_locked():
+        _say("[自动回复] 桌面锁着，不动")
+        return None, 0
+    root = _root(deps, hwnd)
+    rect = _nav(deps, root, "消息")
+    if not _rect_ok(rect):
+        _say("[自动回复] 「消息」导航拿不到坐标")
+        return None, 0
+    deps["win32"].click(*_center(rect))
+    time.sleep(3.2)
+    root = _root(deps, hwnd)
+    left_edge = rect[2]
+    _say("[自动回复] 已切到「消息」页（左栏窄边 %d）", left_edge)
+    return root, left_edge
+
+
+def read_rows(deps, root):
+    """左栏会话行：[{rect, badge, when, last, unread}]，从上到下。"""
+    out = []
+    cr = deps["cr"]
+    try:
+        rows = cr.list_rows(root) or []
+    except Exception as exc:
+        _say("[自动回复] 读会话列表失败：%s", exc)
+        return out
+    for el in rows:
+        try:
+            rect = el.rect
+        except Exception:
+            continue
+        if not _rect_ok(rect):
+            continue
+        try:
+            brief = cr.row_brief(el) or {}
+        except Exception:
+            brief = {}
+        badge = brief.get("badge") or ""
+        digits = re.findall(r"\d+", str(badge))
+        n = int(digits[0]) if digits else (1 if str(badge).strip() else 0)
+        out.append({"rect": rect, "badge": badge, "n_unread": n,
+                    "when": brief.get("when") or "", "last": brief.get("last") or "",
+                    "unread": n > 0})
+    return out
+
+
+def _side(rect, left_edge, win_right):
+    """气泡在左边（对方）还是右边（我）。分不清返回 unknown。"""
+    try:
+        cx = (rect[0] + rect[2]) // 2.0
+        span = max(1.0, float(win_right - left_edge))
+        frac = (cx - left_edge) / span
+    except Exception:
+        return "unknown"
+    if frac < 0.45:
+        return "left"
+    if frac > 0.55:
+        return "right"
+    return "unknown"
+
+
+def read_conversation(deps, root, left_edge, row_rect):
+    """点开一个会话并读回来：{ok, name, messages, steps}。
+
+    注意：点开会话 = 对方那边的未读会变成已读（BOSS 的机制，改不了）。
+    """
+    out = {"ok": False, "name": "", "messages": [], "note": "", "steps": []}
+    win = root.rect
+    deps["win32"].click(*_center(row_rect))
+    time.sleep(2.4)
+    hwnd = _hwnd(deps)
+    root2 = _root(deps, hwnd)
+    try:
+        info = deps["cr"].panel_name(root2, left_edge) or {}
+        out["name"] = (info.get("name") or "").strip()
+    except Exception as exc:
+        out["note"] = "读面板姓名失败：%s" % exc
+    try:
+        bubbles = deps["cr"]._collect_bubbles(deps["uia"], root2, left_edge,
+                                              out["name"]) or []
+    except Exception as exc:
+        out["note"] = "读气泡失败：%s" % exc
+        return out
+    msgs = []
+    for b in bubbles:
+        rect = b.get("rect")
+        side = _side(rect, left_edge, win[2]) if rect else "unknown"
+        msgs.append({"text": (b.get("text") or "").strip(), "side": side})
+    out["messages"] = msgs
+    out["ok"] = bool(msgs)
+    if not msgs:
+        out["note"] = out["note"] or "一条气泡都没读到"
+    return out
+
+
+def find_input(deps, root, left_edge):
+    """聊天输入框：右栏下半部分、最像输入的那个 Edit/Document。"""
+    win = root.rect
+    cands = []
+    for ct in ("Edit", "Document", "Text"):
+        try:
+            els = root.find_all(ct, scope="descendants") or []
+        except Exception:
+            continue
+        for el in els:
+            try:
+                r = el.rect
+            except Exception:
+                continue
+            if not _rect_ok(r) or r[0] < left_edge:
+                continue
+            h = float(r[3] - r[1])
+            frac = (r[1] - win[1]) / max(1.0, float(win[3] - win[1]))
+            if frac < 0.55:
+                continue                      # 上半部分是聊天记录，不是输入框
+            if h > 220:
+                continue                      # 太大了，是整块容器
+            cands.append((ct, el, r))
+    if not cands:
+        return None, ""
+    cands.sort(key=lambda t: (t[0] != "Edit", (t[2][2] - t[2][0]) * (t[2][3] - t[2][1])))
+    return cands[0][1], cands[0][0]
+
+
+def find_send(deps, root, left_edge):
+    """「发送」按钮。找不到返回 None（退化成回车）。"""
+    win = root.rect
+    for el in root.find_all("Button", scope="descendants") or []:
+        try:
+            nm = el.name or ""
+            r = el.rect
+        except Exception:
+            continue
+        if not _rect_ok(r) or r[0] < left_edge:
+            continue
+        if "发送" in nm or nm.strip() in ("Send", "send"):
+            return el
+    return None
+
+
+def _put_text(deps, el, text):
+    """写进输入框：先 ValuePattern，失败退化成「聚焦 + 键入」。返回用哪条路。"""
+    try:
+        el.set_value(text)
+        time.sleep(0.3)
+        return "value"
+    except Exception:
+        pass
+    try:
+        el.set_focus()
+        time.sleep(0.2)
+        deps["win32"].type_text(text)
+        time.sleep(0.3)
+        return "type"
+    except Exception as exc:
+        raise RuntimeError("输入框写不进去：%s" % exc)
+
+
+def _hit_send(deps, btn):
+    """发出去：优先点「发送」按钮，没有就回车。"""
+    if btn is not None:
+        try:
+            btn.invoke()
+            return "invoke"
+        except Exception:
+            pass
+        try:
+            deps["win32"].click(*_center(btn.rect))
+            return "click"
+        except Exception:
+            pass
+    try:
+        deps["win32"].hotkey("enter")
+        return "enter"
+    except Exception:
+        pass
+    try:
+        deps["win32"].post_key(_hwnd(deps), 0x0D)
+        return "post_enter"
+    except Exception as exc:
+        raise RuntimeError("发不出去：%s" % exc)
+
+
+def send_text(deps, root, left_edge, text):
+    """把 text 发进当前会话。返回 (ok, 说明)。
+
+    发完读回最后一条：必须是我说的、且内容对得上才算成功。
+    """
+    el, kind = find_input(deps, root, left_edge)
+    if el is None:
+        return False, "没找到聊天输入框（右栏下半部分没有 Edit/Document）"
+    try:
+        how = _put_text(deps, el, text)
+    except Exception as exc:
+        return False, str(exc)
+    btn = find_send(deps, root, left_edge)
+    try:
+        sent_by = _hit_send(deps, btn)
+    except Exception as exc:
+        return False, str(exc)
+    time.sleep(1.6)
+    hwnd = _hwnd(deps)
+    root2 = _root(deps, hwnd)
+    try:
+        bubbles = deps["cr"]._collect_bubbles(deps["uia"], root2, left_edge, "") or []
+        last = bubbles[-1] if bubbles else None
+        lr = last.get("rect") if last else None
+        side = _side(lr, left_edge, root2.rect[2]) if lr else "unknown"
+        same = (last.get("text") or "").strip().startswith(text[:6])
+    except Exception:
+        last, side, same = None, "unknown", False
+    if side == "right" and same:
+        return True, "写入=%s 发出=%s，最后一条已是我说的" % (how, sent_by)
+    return False, ("写入=%s 发出=%s，但读回不对（最后一条 side=%s 对得上=%s）"
+                   % (how, sent_by, side, same))
+
+
+def run_once(deps, slots=None, dry_run=True, max_chats=MAX_PER_RUN, gap=MIN_GAP,
+             templates=None, ledger=None, appdir=None):
+    """跑一轮：读未读 → 出主意 → （可选）发送。返回本轮记录列表。"""
+    slots = slots or {}
+    templates = templates or dict(DEFAULT_TEMPLATES)
+    path = ledger or ledger_path(appdir)
+    rows_hist = load_ledger(path)
+    recs = []
+
+    root, left_edge = open_message_page(deps)
+    if root is None:
+        return recs
+
+    rows = read_rows(deps, root)
+    unread = [r for r in rows if r["unread"]]
+    _say("[自动回复] 会话行 %d 个，带未读角标 %d 个（本轮最多看 %d 个）",
+         len(rows), len(unread), max_chats)
+    if not unread:
+        return recs
+
+    sent_n = 0
+    for row in unread[:max_chats]:
+        conv = read_conversation(deps, root, left_edge, row["rect"])
+        if not conv["ok"]:
+            rec = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "day": _day(),
+                   "name": conv["name"], "intent": "", "sent": False,
+                   "why": "读不出对话：%s" % (conv["note"] or "空")}
+            append_ledger(path, rec)
+            recs.append(rec)
+            _say("[自动回复] 跳过：%s", rec["why"])
+            continue
+        plan = plan_reply(conv["name"], conv["messages"], slots, templates)
+        rec = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "day": _day(),
+               "name": plan["name"], "intent": plan["intent"],
+               "label": plan["label"], "text": plan["text"], "sent": False,
+               "why": plan["reason"], "last_left": plan["texts"][:1]}
+        if not plan["text"]:
+            append_ledger(path, rec)
+            recs.append(rec)
+            _say("[自动回复] %s：不回（%s）", plan["name"] or "?", plan["reason"])
+            continue
+        ok, why2 = can_send(rows_hist, plan["name"], plan["intent"])
+        if not ok:
+            rec["why"] = why2
+            append_ledger(path, rec)
+            recs.append(rec)
+            _say("[自动回复] %s：这次不发（%s）", plan["name"], why2)
+            continue
+        if dry_run:
+            rec["why"] = "dry-run：只出草稿"
+            append_ledger(path, rec)
+            recs.append(rec)
+            _say("%s %s ← %s（意图 %s）：%s", DRAFT_PREFIX, plan["name"],
+                 plan["texts"][:1], plan["label"], plan["text"])
+            continue
+
+        _say("[自动回复] 发给 %s（意图 %s）：%s", plan["name"], plan["label"],
+             plan["text"])
+        sent, how = send_text(deps, root, left_edge, plan["text"])
+        rec["sent"] = bool(sent)
+        rec["why"] = how
+        append_ledger(path, rec)
+        recs.append(rec)
+        if sent:
+            sent_n += 1
+            rows_hist.append(rec)
+            _say("[自动回复] 已发（%s），累计 %d 条", how, sent_n)
+            time.sleep(gap)
+        else:
+            _say("[自动回复] 没发出去：%s", how)
+            time.sleep(3.0)
+    return recs
+
+
+def scan_rows(deps):
+    """零点击：当前页如果已经是「消息」，把会话行读出来列一下。
+
+    不点导航、不开会话、不发东西。人自己切到消息页再用这个。
+    """
+    hwnd = _hwnd(deps)
+    if not hwnd:
+        _say("[自动回复] 没找到 BOSS 客户端窗口")
+        return []
+    if deps["bg"].desktop_locked():
+        _say("[自动回复] 桌面锁着，不动")
+        return []
+    root = _root(deps, hwnd)
+    rows = read_rows(deps, root)
+    if not rows:
+        _say("[自动回复] 当前页读不到会话行 —— 先自己点一下左侧「消息」，再跑一次")
+        return []
+    _say("[自动回复] 会话行 %d 个（只读，没点任何会话）：", len(rows))
+    for r in rows[:20]:
+        _say("   未读=%-4s 时间=%-8s 最后=%r", r["badge"] or "0", r["when"] or "-",
+             (r["last"] or "")[:34])
+    return rows
+
+
+def preview(path, slots=None, templates=None):
+    """零界面：拿一份假对话 json，把「会回什么」原样打出来。
+
+    文件格式：
+        [{"name": "候选甲", "text": "方便发份简历吗"},
+         {"name": "候选乙", "messages": [{"side": "right", "text": "你好"},
+                                        {"side": "left", "text": "什么薪资"}]}]
+    """
+    slots = slots or {}
+    templates = templates or dict(DEFAULT_TEMPLATES)
+    try:
+        with io.open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception as exc:
+        _say("[预览] 读不了 %s：%s", path, exc)
+        return []
+    if isinstance(data, dict):
+        data = [data]
+    out = []
+    for item in data or []:
+        name = item.get("name") or "?"
+        msgs = item.get("messages")
+        if not msgs:
+            msgs = [{"side": "right", "text": "你好，看到你的经历不错"},
+                    {"side": "left", "text": item.get("text") or ""}]
+        plan = plan_reply(name, msgs, slots, templates)
+        out.append(plan)
+        say = "[预览] %s ← %r → 意图 %s" % (name, (plan["texts"] or [""])[0],
+                                          plan["label"])
+        _say(say)
+        if plan["text"]:
+            _say("        会回：%s", plan["text"])
+        else:
+            _say("        不会回：%s", plan["reason"])
+    return out
+
+
+def probe(deps):
+    """只读探针：看会话行、未读角标、输入框/发送按钮能不能认出来。
+
+    会点「消息」导航和**第一个未读会话**（这是唯一会把未读变已读的动作）。
+    """
+    root, left_edge = open_message_page(deps)
+    if root is None:
+        return
+    rows = read_rows(deps, root)
+    _say("会话行 %d 个：" % len(rows))
+    for r in rows[:12]:
+        _say("   %-28r 未读=%-4s 时间=%s 最后=%r", r["badge"], r["unread"],
+             r["when"], (r["last"] or "")[:30])
+    unread = [r for r in rows if r["unread"]]
+    if not unread:
+        _say("没有未读；输入框要打开一个会话才看得到")
+        return
+    conv = read_conversation(deps, root, left_edge, unread[0]["rect"])
+    _say("打开会话：name=%r ok=%s 气泡 %d 条", conv["name"], conv["ok"],
+         len(conv["messages"]))
+    for m in conv["messages"][-6:]:
+        _say("   [%s] %s", m["side"], m["text"][:40])
+    hwnd = _hwnd(deps)
+    root2 = _root(deps, hwnd)
+    el, kind = find_input(deps, root2, left_edge)
+    btn = find_send(deps, root2, left_edge)
+    _say("输入框：%s（%s）", "认出来了" if el is not None else "**没认出来**",
+         ("%s %s" % (kind, el.rect if el is not None else "")) if el is not None else "-")
+    _say("发送按钮：%s", ("%r %s" % (btn.name, btn.rect)) if btn is not None else "**没认出来**")
+    _say("（探针不发任何东西）")
+
+
+def main(argv=None):
+    import argparse
+    global MAX_PER_DAY
+    ap = argparse.ArgumentParser(description="未读消息自动回复（默认只出草稿）")
+    ap.add_argument("--probe", action="store_true", help="只读探针：看控件认不认得出")
+    ap.add_argument("--scan", action="store_true", help="零点击：只读当前页的会话行")
+    ap.add_argument("--preview", default="", help="零界面：拿一份假对话 json 看会回什么")
+    ap.add_argument("--once", action="store_true", help="跑一轮（默认 dry-run）")
+    ap.add_argument("--send", action="store_true", help="真发（不加这个只出草稿）")
+    ap.add_argument("--max", type=int, default=MAX_PER_RUN, help="本轮最多看几个会话")
+    ap.add_argument("--gap", type=float, default=MIN_GAP, help="两条之间至少几秒")
+    ap.add_argument("--daily", type=int, default=MAX_PER_DAY, help="每天最多发几条")
+    ap.add_argument("--appdir", default="", help="项目目录（默认本文件上一级）")
+    ap.add_argument("--templates", default="", help="模板 json（默认同目录 autochat_templates.json）")
+    args = ap.parse_args(argv)
+
+    appdir = args.appdir or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    tpl_path = args.templates or os.path.join(appdir, "autochat_templates.json")
+    templates = load_templates(tpl_path)
+
+    if args.preview:
+        # 零界面：连客户端都不用开
+        slots = _slots_from_config(appdir)
+        preview(args.preview, slots, templates)
+        return 0
+
+    deps = _deps()
+    if not deps:
+        _say("[自动回复] 界面组件没装好（uia / win32 / boss_greet / chat_read 导入失败）")
+        return 2
+    MAX_PER_DAY = args.daily
+    if args.probe:
+        probe(deps)
+        return 0
+    if args.scan:
+        scan_rows(deps)
+        return 0
+    if not args.once:
+        _say("用法：--preview 文件 | --scan | --probe | --once [--send]")
+        return 1
+    recs = run_once(deps, slots=_slots_from_config(appdir), dry_run=not args.send,
+                    max_chats=args.max, gap=args.gap, templates=templates,
+                    appdir=appdir)
+    sent = len([r for r in recs if r.get("sent")])
+    drafts = len([r for r in recs if r.get("text") and not r.get("sent")])
+    _say("[自动回复] 本轮：看 %d 个，发出 %d 条，草稿 %d 条，台账 %s",
+         len(recs), sent, drafts, ledger_path(appdir))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+

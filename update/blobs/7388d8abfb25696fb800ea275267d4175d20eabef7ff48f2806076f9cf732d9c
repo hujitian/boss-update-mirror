@@ -1,0 +1,87 @@
+# -*- coding: utf-8 -*-
+"""断点续跑可信度：统一时间源、闭锁阻断、指纹门槛。"""
+from __future__ import absolute_import
+
+import os
+import time
+
+from . import runtime_state
+
+_BLOCK_WORDS = ("零增益", "闭锁", "筛选失败", "机械失败", "风险", "验证失败",
+                "指纹不符", "岗位不存在", "用户停止")
+
+
+def stale_minutes(data, path, now=None):
+    """updated_at 优先；两个时间源都不可解析时返回无穷大。"""
+    now = float(time.time() if now is None else now)
+    data = data if isinstance(data, dict) else {}
+    stamp = runtime_state.parse_timestamp(data.get("updated_at"), now=now)
+    if stamp is None:
+        try:
+            stamp = os.path.getmtime(path)
+        except Exception:
+            stamp = None
+    if stamp is None:
+        return float("inf")
+    return max(0.0, (now - stamp) / 60.0)
+
+
+def blocked_by_lock(data):
+    data = data if isinstance(data, dict) else {}
+    locks = data.get("post_locks") or data.get("zero_locks")
+    if isinstance(locks, dict) and locks:
+        return True
+    reason = " ".join(str(data.get(k) or "") for k in ("stop_reason", "reason"))
+    return any(word in reason for word in _BLOCK_WORDS)
+
+
+def snapshot_trusted(data):
+    """判断断点结构是否可信；停止/中止只要计划未完成仍可续跑。"""
+    data = data if isinstance(data, dict) else {}
+    if blocked_by_lock(data):
+        return False
+    status = str(data.get("status") or "").lower()
+    if status not in ("running", "paused", "stopped", "aborted"):
+        return False
+    if not str(data.get("signature") or "").strip():
+        return False
+    rows = ((data.get("plan") or {}).get("rows")) or data.get("posts") or []
+    if not rows or not isinstance(rows, list):
+        return False
+    if status in ("stopped", "aborted"):
+        # finished_at 表示 finish() 被调用，不等于所有计划完成；只要仍有
+        # 任一岗位 done < target，就把它当作可验证的人工中断断点。
+        incomplete = False
+        for row in rows:
+            if not isinstance(row, dict):
+                return False
+            try:
+                target = row.get("target", row.get("count"))
+                done = row.get("done", row.get("greeted", row.get("completed")))
+                if target is None or done is None:
+                    incomplete = True
+                    break
+                if int(done or 0) < int(target or 0):
+                    incomplete = True
+                    break
+            except Exception:
+                incomplete = True
+                break
+        if not incomplete and data.get("finished_at"):
+            return False
+    return True
+
+
+def resume_allowed(data, path, ttl_min, now=None):
+    data = data if isinstance(data, dict) else {}
+    if not snapshot_trusted(data):
+        return False, "断点状态不可信或已闭锁"
+    if ttl_min <= 0:
+        return False, "保鲜期为 0"
+    age = stale_minutes(data, path, now=now)
+    if age == float("inf") or age > float(ttl_min):
+        return False, "断点时间不可验证或已过期"
+    return True, "断点可信"
+
+
+__all__ = ["blocked_by_lock", "resume_allowed", "snapshot_trusted", "stale_minutes"]

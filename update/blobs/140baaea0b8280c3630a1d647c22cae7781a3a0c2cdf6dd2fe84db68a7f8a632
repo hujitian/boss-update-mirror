@@ -1,0 +1,739 @@
+# -*- coding: utf-8 -*-
+"""btnfit.py —— 窗口太窄就点不到「打招呼」：几何硬闸 + 自动加宽 + 拒绝静默 0 招呼。
+
+2026-12-06。操作者原话：
+
+> 「要考虑到各种分辨率和屏幕尺寸对我们打招呼稳定性的影响」
+> 「我的目标是600招呼能一次性打完，而不会中途卡在某个奇怪的地方」
+> 「现在是有时候会卡在主页……程序反应过慢，程序卡住、重启，打招呼数量对不上」
+
+为什么加（全部实测，不是推测）
+------------------------------
+冻结的 `BossLocator._filter_greet_btns`（`boss_greet.pyc` 反汇编，182 条指令）判定
+「这一屏真点得着的打招呼按钮」有三层，第三层是窗口命中测试：
+
+    wr = self.window_rect()
+    cx = (r[0] + r[2]) // 2
+    要求  wr[0] + 8 <= cx <= wr[2] - 8        ← 按钮中心必须在窗口右边界内缩 8px
+
+BOSS 的推荐列表是**固定最小布局**：左导航占客户区 x=0..156，卡片最小宽 1339，
+「打招呼」按钮右对齐在卡片内 39px。三个数在 150% 缩放下实测（物理像素）：
+
+    按钮矩形   客户区 x = 1317 .. 1456
+    按钮中心   客户区 x = 1386
+    → 客户区宽必须 ≥ 1386 + 8 = 1394 才过命中测试；≥ 1456 才完整可见
+
+用**真** `BossLocator`（不是自己模拟）逐宽度实测，`greet_buttons()` 返回：
+
+    客户区宽  2560  1920  1600  1457  1440  1400  1394  1366  1280
+    按钮数      4     4     3     3     3     3     3     0     0
+    screen_cards  5     4     3     3     3     3     3     3     3
+
+**1394 是精确硬门槛**（1394→3 颗，1366→0 颗）。而 `screen_cards()` 照样读得到 3 张卡。
+于是程序看到的是「有人、没按钮」，走的是这条老路（`greet_loop` / `_greet_approved`）：
+
+    loc.greet_buttons() → 0  → _scroll_cards + _unstick_empty_list
+    → 连滚 30 屏 → mark_post_stop('连续滚动 30 次仍无新人')
+
+**日志里一句「窗口太窄」都没有** —— 这就是操作者说的「卡在某个奇怪的地方」「打招呼
+数量对不上」的其中一个真身：不是不打，是点不到，而且程序自己不知道为什么。
+
+门槛跟缩放成比例（布局是 CSS 像素，UIA 矩形是物理像素）：
+    1394 / 1.5 = 929.4 CSS    1456 / 1.5 = 970.7 CSS
+所以补丁里的门槛按 `dpi / 96` 换算，不写死 1394 —— 100% 缩放时门槛只有 930 物理像素，
+冻结代码当年那套 1280×800 基准窗口在 100% 缩放下是够宽的，坏的是 150% 缩放 +
+窗口化（`winmode` 默认 `keep_window=true`，点击闸门只要求宽 ≥ 980）。
+
+补丁做四件事
+------------
+① **几何硬闸**（零 UIA 成本）：`check()` 只读窗口/显示器/DPI，判定
+   `narrow`（点不到）/ `tight`（能点但按钮被切）/ `ok`。
+② **自动加宽**：`narrow` 或 `tight` 时把窗口加宽到 `门槛 + 24`（不最大化 —— 尊重
+   `winmode` 的窗口化选择；窗口已最大化且屏幕本身不够宽则判定为修不了）。
+   加宽成功后同步改 `treealive.STATE["base"]`，否则它的几何摆正会把窗口摆回窄基线，
+   两个补丁会来回打架。
+③ **拒绝静默 0 招呼**：包 `BossLocator._filter_greet_btns` —— 过滤结果为空时先做几何
+   判定，是窄窗口就加宽并**重读一遍**（元素可能已失效，重读而不是复用旧候选），
+   恢复就把按钮还回去；恢复不了就写清原因，绝不让上层当成「这屏没人」。
+④ **修不好就明确停批**：包 `GreetRunner._unstick_empty_list` / `_wait_list_ready` ——
+   这两个入口只在列表页被调用，所以在窄窗口且修不了时 `_risk_abort` 停批并写明
+   「0 招呼的原因是窗口太窄」，而不是白滚 30 屏后收工。
+   另包 `_run_all` / `prepare` / `_greet_one_post`：开批先量一次几何并主动加宽，
+   日志里永远留一行「开批几何：客户区 WxH @缩放%，门槛 X/Y」。
+
+闸门
+----
+只改窗口尺寸和日志，**不点任何按钮、不碰筛选/词表/阈值/次数/打招呼节奏**，
+不最大化、不杀进程、不拉客户端、不碰登录态。窗口化/最大化两种模式都尊重。
+`dry_run`、停止、中止、锁屏一律不动手（只量不加宽）。
+
+开关与回滚
+----------
+`BOSS_BTNFIT=0` 整个补丁不装；
+`BOSS_BTNFIT_WIDEN=0` 只告警不加宽；
+`BOSS_BTNFIT_ABORT=0` 只告警不停批（继续跑，窄窗口下会 0 招呼）；
+回滚：从 `bootstrap.PATCHES` 删 `"btnfit"`（文件留着）。
+"""
+import ctypes
+import math
+import os
+import time
+from ctypes import wintypes
+
+# ---------------------------------------------------------------- 常量
+# 门槛按 150% 缩放（dpi=144）下的**实测物理像素**定义，再按 dpi/144 换算。
+# 这样 150% 下算出来就是实测值本身，没有取整偏差；别的缩放按比例推。
+HIT_AT_150 = 1394     # 客户区宽 ≥ 这个才过 _filter_greet_btns 的窗口命中测试
+FULL_AT_150 = 1456    # ≥ 这个按钮完整可见（不被窗口右边界切掉）
+DPI_REF = 144
+WIN_MARGIN = 8        # 冻结代码的窗口内缩（_filter_greet_btns 里的 8）
+WIDEN_EXTRA = 24      # 加宽时在门槛之上多给的余量
+WIDEN_GAP = 20.0      # 加宽**失败**后的重试冷却（秒）；成功不加冷却
+WIDEN_WAIT = 6.0      # 加宽后等重排的最大秒数
+POLL = 0.3
+
+STATE = {
+    "calls": 0,        # _filter_greet_btns 被调次数
+    "empty": 0,        # 过滤结果为空的次数
+    "narrow": 0,       # 判定为窄窗口的次数
+    "tight": 0,        # 判定为「能点但被切」的次数
+    "widened": 0,      # 加宽成功次数
+    "recovered": 0,    # 加宽后按钮恢复的次数
+    "unfixable": 0,    # 判定修不了的次数
+    "cooled": 0,       # 被失败冷却挡住、这次没试的次数
+    "aborted": 0,      # 停批次数
+    "last_widen": 0.0,   # 上次加宽成功的时间（只做统计）
+    "last_fail": 0.0,    # 上次加宽失败的时间（冷却基准）
+    "last": None,      # 最近一次 check() 结果
+    "boot": None,      # 开批几何
+}
+
+_u32 = ctypes.windll.user32
+_gdi = ctypes.windll.gdi32
+SWP_SHOWWINDOW = 0x0040
+MONITOR_DEFAULTTONEAREST = 2
+LOGPIXELSX = 88
+
+
+# ---------------------------------------------------------------- 小工具
+def _on(name, default="1"):
+    return str(os.environ.get(name, default)).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _say(log, fmt, *args):
+    msg = (fmt % args) if args else fmt
+    try:
+        from . import boss_greet
+        glog = getattr(boss_greet, "log", None)
+        if glog is not None:
+            glog.warning(msg)
+            return
+    except Exception:
+        pass
+    try:
+        log(msg)
+    except Exception:
+        pass
+
+
+def _info(log, fmt, *args):
+    msg = (fmt % args) if args else fmt
+    try:
+        from . import boss_greet
+        glog = getattr(boss_greet, "log", None)
+        if glog is not None:
+            glog.info(msg)
+            return
+    except Exception:
+        pass
+    try:
+        log(msg)
+    except Exception:
+        pass
+
+
+def client_origin(hwnd):
+    """客户区原点（屏幕坐标）。"""
+    p = wintypes.POINT(0, 0)
+    if not _u32.ClientToScreen(ctypes.c_void_p(int(hwnd)), ctypes.byref(p)):
+        return None
+    return int(p.x), int(p.y)
+
+
+def client_size(hwnd):
+    r = wintypes.RECT()
+    if not _u32.GetClientRect(ctypes.c_void_p(int(hwnd)), ctypes.byref(r)):
+        return None
+    return int(r.right - r.left), int(r.bottom - r.top)
+
+
+def win_rect(hwnd):
+    r = wintypes.RECT()
+    if not _u32.GetWindowRect(ctypes.c_void_p(int(hwnd)), ctypes.byref(r)):
+        return None
+    return int(r.left), int(r.top), int(r.right), int(r.bottom)
+
+
+def is_zoomed(hwnd):
+    try:
+        return bool(_u32.IsZoomed(ctypes.c_void_p(int(hwnd))))
+    except Exception:
+        return False
+
+
+def is_iconic(hwnd):
+    try:
+        return bool(_u32.IsIconic(ctypes.c_void_p(int(hwnd))))
+    except Exception:
+        return False
+
+
+def is_visible(hwnd):
+    try:
+        return bool(_u32.IsWindowVisible(ctypes.c_void_p(int(hwnd))))
+    except Exception:
+        return False
+
+
+def is_window(hwnd):
+    """句柄是不是一个活着的窗口。
+
+    2026-12-07 实机：第 17 步「先筛岗位」原地重试 124 秒，日志只有
+    `[按钮可达] 加宽失败：读不到显示器信息`。根因是 `self.hwnd` 已经失效
+    （Chromium 会重建窗口 ⇒ GetClientRect 失败 ⇒ 客户区宽 0 ⇒ 被判「窄窗」），
+    死句柄再走 MonitorFromWindow 返回 0 ⇒ 加宽永远失败 ⇒ 冷却 20 秒 ⇒ 卡住。
+    句柄失效不是「窗口太窄」，必须分开处理。
+    """
+    try:
+        return bool(_u32.IsWindow(ctypes.c_void_p(int(hwnd))))
+    except Exception:
+        return False
+
+
+def resolve(hwnd):
+    """句柄失效时再找一个真主窗；找不到返回 0（调用方按「量不了」处理）。"""
+    h = int(hwnd or 0)
+    if h and is_window(h):
+        return h
+    try:
+        from . import winfix
+        h2 = int(winfix._best_window() or 0)
+        if h2 and is_window(h2):
+            return h2
+    except Exception:
+        pass
+    try:
+        from . import treealive
+        h2 = int(treealive.find_main_window()[0] or 0)
+        if h2 and is_window(h2):
+            return h2
+    except Exception:
+        pass
+    return 0
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_ulong),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", ctypes.c_ulong)]
+
+
+def monitor_rect(hwnd):
+    """窗口所在显示器的 (整屏矩形, 工作区矩形)；读不到返回 None。"""
+    try:
+        h = _u32.MonitorFromWindow(ctypes.c_void_p(int(hwnd)),
+                                   MONITOR_DEFAULTTONEAREST)
+        if not h:
+            return None
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        if not _u32.GetMonitorInfoW(h, ctypes.byref(mi)):
+            return None
+        m, w = mi.rcMonitor, mi.rcWork
+        return ((int(m.left), int(m.top), int(m.right), int(m.bottom)),
+                (int(w.left), int(w.top), int(w.right), int(w.bottom)))
+    except Exception:
+        return None
+
+
+def dpi_of(hwnd):
+    """窗口 DPI。Win10 1607+ 用 GetDpiForWindow，退回 GetDeviceCaps。"""
+    try:
+        v = int(_u32.GetDpiForWindow(ctypes.c_void_p(int(hwnd))))
+        if 48 <= v <= 960:
+            return v
+    except Exception:
+        pass
+    try:
+        hdc = _gdi.GetDC(None)
+        v = int(_gdi.GetDeviceCaps(hdc, LOGPIXELSX))
+        _gdi.ReleaseDC(None, hdc)
+        if 48 <= v <= 960:
+            return v
+    except Exception:
+        pass
+    return 96
+
+
+def _rects_of(cands):
+    """从候选元素里取出合法矩形（0×0 的占位元素丢掉）。"""
+    out = []
+    for e in (cands or []):
+        try:
+            r = e.rect
+            r = (int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+        except Exception:
+            continue
+        if r[2] - r[0] > 0 and r[3] - r[1] > 0:
+            out.append(r)
+    return out
+
+
+# ---------------------------------------------------------------- 门槛
+def need_width(hwnd, rects=None):
+    """(过命中测试的最小客户区宽, 按钮完整可见的最小客户区宽, 口径来源)。
+
+    有合法按钮矩形 → 直接按矩形推，跟缩放和 BOSS 改版都无关；
+    没有（按钮全被滤掉或全是 0×0 占位）→ 按实测门槛 × dpi/144 推。
+    """
+    h = int(hwnd or 0)
+    if rects:
+        org = client_origin(h) if h else None
+        if org:
+            ox = org[0]
+            hits, fulls = [], []
+            for r in rects:
+                # 0×0 是虚拟列表的占位元素，不能当按钮算（实测 14 颗里 10 颗是 0×0）
+                if r[2] - r[0] <= 0 or r[3] - r[1] <= 0:
+                    continue
+                hits.append(((r[0] + r[2]) // 2) - ox + WIN_MARGIN)
+                fulls.append(r[2] - ox)
+            if hits:
+                return max(hits), max(fulls), "按本屏按钮矩形实测"
+    k = (dpi_of(h) / float(DPI_REF)) if h else 1.0
+    return (int(math.ceil(HIT_AT_150 * k)), int(math.ceil(FULL_AT_150 * k)),
+            "按缩放推算（150%% 实测 %d/%d）" % (HIT_AT_150, FULL_AT_150))
+
+
+def check(hwnd, rects=None):
+    """几何判定。零 UIA 成本，只读窗口/显示器/DPI。"""
+    h = int(hwnd or 0)
+    if not h:
+        return {"ok": True, "narrow": False, "tight": False,
+                "why": "没有窗口句柄", "cw": 0, "ch": 0,
+                "need_hit": 0, "need_full": 0, "src": "-", "dpi": 96,
+                "zoomed": False, "hwnd": 0, "stale": True}
+    if not is_window(h):
+        # 死句柄：Chromium 重建窗口后 self.hwnd 会失效。这不是「窗口太窄」，
+        # 别拿它去加宽（MonitorFromWindow 对死句柄返回 0，只会得到
+        # 「读不到显示器信息」然后每 20 秒重试一次，把跑批卡死）。
+        info = {"ok": True, "narrow": False, "tight": False, "stale": True,
+                "why": "窗口句柄 0x%x 已经失效（客户端重建过窗口），这次不判几何" % h,
+                "cw": 0, "ch": 0, "need_hit": 0, "need_full": 0, "src": "-",
+                "dpi": 96, "zoomed": False, "iconic": False, "visible": False,
+                "screen_w": 0, "work_w": 0, "hwnd": h}
+        STATE["last"] = info
+        return info
+    cs = client_size(h) or (0, 0)
+    cw, ch = cs
+    if cw <= 0 or ch <= 0:
+        # 客户区读成 0×0 只可能是句柄/渲染出了问题；真窗口不会 0 宽。
+        info = {"ok": True, "narrow": False, "tight": False, "stale": True,
+                "why": "读不到客户区尺寸（0x0，句柄 0x%x），这次不判几何" % h,
+                "cw": cw, "ch": ch, "need_hit": 0, "need_full": 0, "src": "-",
+                "dpi": 96, "zoomed": False, "iconic": is_iconic(h),
+                "visible": is_visible(h), "screen_w": 0, "work_w": 0, "hwnd": h}
+        STATE["last"] = info
+        return info
+    need_hit, need_full, src = need_width(h, rects)
+    mon = monitor_rect(h)
+    sw = (mon[0][2] - mon[0][0]) if mon else 0
+    ww = (mon[1][2] - mon[1][0]) if mon else 0
+    narrow = cw < need_hit
+    tight = (not narrow) and cw < need_full
+    why = ""
+    if narrow:
+        why = ("客户区宽 %d < 门槛 %d（%s）：打招呼按钮中心在窗口右边界外，"
+               "程序点不到人" % (cw, need_hit, src))
+    elif tight:
+        why = ("客户区宽 %d 在 %d..%d 之间：按钮中心还在窗内（点得到），"
+               "但按钮右侧被窗口切掉" % (cw, need_hit, need_full))
+    info = {"hwnd": h, "cw": cw, "ch": ch, "need_hit": need_hit,
+            "need_full": need_full, "src": src, "narrow": narrow,
+            "tight": tight, "ok": not narrow, "dpi": dpi_of(h),
+            "zoomed": is_zoomed(h), "iconic": is_iconic(h),
+            "visible": is_visible(h), "screen_w": sw, "work_w": ww,
+            "why": why}
+    STATE["last"] = info
+    return info
+
+
+# ---------------------------------------------------------------- 加宽
+def widen(hwnd, need_full, log=print, wait=WIDEN_WAIT):
+    """把窗口加宽到 need_full + WIDEN_EXTRA。**不最大化**。
+
+    返回 (是否成功, 说明)。屏幕本身不够宽、窗口已最大化且不够宽 → 修不了。
+    """
+    h = int(hwnd or 0)
+    if not h:
+        return False, "没有窗口句柄"
+    if not is_window(h):
+        h2 = resolve(h)
+        if not h2:
+            return False, ("窗口句柄 0x%x 已失效（客户端重建过窗口），也没找到别的主窗"
+                           % h)
+        h = h2
+    if is_iconic(h):
+        return False, "窗口最小化了，先还原再谈加宽"
+    mon = monitor_rect(h)
+    if not mon:
+        return False, "读不到显示器信息（句柄 0x%x）" % h
+    mrect, wrect = mon
+    sw = mrect[2] - mrect[0]
+    ww = wrect[2] - wrect[0]
+    need = int(need_full)
+    if ww < need:
+        tail = "；窗口已经最大化，屏幕就这么大" if is_zoomed(h) else ""
+        return False, ("屏幕可用宽只有 %d（整屏 %d），小于门槛 %d —— "
+                       "窗口已经没地方可加宽%s" % (ww, sw, need, tail))
+    cs = client_size(h) or (0, 0)
+    cw, ch = cs
+    wr = win_rect(h)
+    if not wr:
+        return False, "读不到窗口矩形"
+    if is_zoomed(h):
+        # 最大化窗口的宽度就是屏幕宽；还窄说明屏幕不够，上面已经判过
+        if cw >= need:
+            return True, "已最大化且够宽"
+        return False, "窗口已最大化但客户区只有 %d 宽（屏幕 %d）" % (cw, sw)
+    # 窗口宽 vs 客户区宽的差（无边框窗口是 0）
+    delta = max(0, (wr[2] - wr[0]) - cw)
+    want_win = min(ww, need + delta + WIDEN_EXTRA)
+    left, top = wr[0], wr[1]
+    if left + want_win > wrect[2]:
+        left = max(wrect[0], wrect[2] - want_win)
+    hh = wr[3] - wr[1]
+    top = min(max(top, wrect[1]), max(wrect[1], wrect[3] - hh))
+    try:
+        ok = bool(_u32.SetWindowPos(ctypes.c_void_p(h), None,
+                                    int(left), int(top),
+                                    int(want_win), int(hh),
+                                    SWP_SHOWWINDOW))
+    except Exception as exc:
+        return False, "SetWindowPos 抛 %r" % (exc,)
+    if not ok:
+        return False, "SetWindowPos 返回 0"
+    t0 = time.time()
+    while time.time() - t0 < max(0.5, float(wait)):
+        cs2 = client_size(h)
+        if cs2 and cs2[0] >= need:
+            return True, "已加宽到客户区 %dx%d（原 %dx%d）" % (
+                cs2[0], cs2[1], cw, ch)
+        time.sleep(POLL)
+    cs2 = client_size(h) or (0, 0)
+    return False, "加宽到窗口宽 %d 后客户区仍是 %d（等了 %.1f 秒）" % (
+        want_win, cs2[0], time.time() - t0)
+
+
+def _adopt_base(hwnd):
+    """加宽成功后把 treealive 的几何基线改成新矩形，避免它把窗口摆回窄基线。"""
+    try:
+        from . import treealive
+        from . import wingeom as _wg
+        st = getattr(treealive, "STATE", None)
+        if not isinstance(st, dict) or not st.get("base"):
+            return False
+        r = _wg.rect_of(int(hwnd))
+        show, _ = _wg.placement(int(hwnd))
+        if not r:
+            return False
+        st["base"] = (int(hwnd), r, int(show))
+        return True
+    except Exception:
+        return False
+
+
+def ensure(hwnd, rects=None, log=print, why="", quiet_ok=True, force=False):
+    """量几何 → 不够宽就加宽。返回 (是否够宽, info)。
+
+    force=True：无视失败冷却，强制拿一次新结论（停批决策点用 —— 那种地方不能
+    因为「20 秒前试过」就放过一个可能修好的窗口）。
+    """
+    info = check(hwnd, rects)
+    use = int(hwnd or 0)
+    if info.get("stale"):
+        # 句柄失效（客户端重建过窗口）：重找一个真主窗再量，别拿 0×0 当窄窗。
+        h2 = resolve(hwnd)
+        if h2 and h2 != use:
+            _say(log, "[按钮可达] %s%s —— 重找到主窗 0x%x，改用这个句柄量几何",
+                 (why + "：") if why else "", info["why"], h2)
+            use = h2
+            info = check(h2, rects)
+        else:
+            _info(log, "[按钮可达] %s%s（不影响跑批，这次不判几何）",
+                  (why + "：") if why else "", info["why"])
+            return True, info
+    if info["ok"] and not info["tight"]:
+        if not quiet_ok:
+            _info(log, "[按钮可达] %s客户区 %dx%d @%d%%（屏幕 %d），"
+                       "门槛 %d/%d（%s）—— 够宽",
+                  (why + "：") if why else "", info["cw"], info["ch"],
+                  int(round(info["dpi"] * 100.0 / 96.0)), info["screen_w"],
+                  info["need_hit"], info["need_full"], info["src"])
+        return True, info
+    if not _on("BOSS_BTNFIT_WIDEN", "1"):
+        _say(log, "[按钮可达] %s%s（BOSS_BTNFIT_WIDEN=0，只告警不加宽）",
+             (why + "：") if why else "", info["why"] or "几何异常")
+        return info["ok"], info
+    now = time.time()
+    gap = now - STATE["last_fail"]
+    if gap < WIDEN_GAP and not force:
+        STATE["cooled"] += 1
+        _say(log, "[按钮可达] %s%s —— %.0f 秒前加宽失败过（冷却 %.0f 秒），"
+                  "这次先不再试；窗口仍是 %dx%d",
+             (why + "：") if why else "", info["why"] or "几何异常",
+             gap, WIDEN_GAP, info["cw"], info["ch"])
+        return info["ok"], info
+    _say(log, "[按钮可达] %s%s —— 正在把窗口加宽到 %d（不最大化）",
+         (why + "：") if why else "", info["why"] or "几何异常",
+         min(info["work_w"] or info["need_full"],
+             info["need_full"] + WIDEN_EXTRA))
+    ok, msg = widen(use, info["need_full"], log=log)
+    if not ok:
+        STATE["unfixable"] += 1
+        STATE["last_fail"] = now
+        _say(log, "[按钮可达] 加宽失败：%s", msg)
+        after = check(use, None)
+        after["fixable"] = False
+        after["fix_msg"] = msg
+        return after["ok"], after
+    STATE["widened"] += 1
+    STATE["last_widen"] = now
+    STATE["last_fail"] = 0.0
+    _adopt_base(use)
+    after = check(use, None)
+    after["fixable"] = True
+    after["fix_msg"] = msg
+    _say(log, "[按钮可达] %s；现在客户区 %dx%d，门槛 %d/%d —— %s",
+         msg, after["cw"], after["ch"], after["need_hit"], after["need_full"],
+         "够宽了" if after["ok"] else "仍然不够宽")
+    return after["ok"], after
+
+
+# ---------------------------------------------------------------- 停批
+def _abort(runner, info, where, log=print):
+    if not _on("BOSS_BTNFIT_ABORT", "1"):
+        _say(log, "[按钮可达] %s：窗口太窄且修不了（%s）—— "
+                  "BOSS_BTNFIT_ABORT=0，不停批，接着跑（会 0 招呼）",
+             where, info.get("fix_msg") or info.get("why") or "")
+        return False
+    if STATE["aborted"] >= 1:
+        return False
+    STATE["aborted"] += 1
+    why = ("[按钮可达] 客户区宽 %d < 门槛 %d（%s）：打招呼按钮在窗口右边界外，"
+           "程序点不到人 —— 这一批 0 招呼就是这个原因，不是「列表没人」。"
+           "请把 BOSS 窗口拉宽到 ≥%d，或把屏幕缩放调回 100%%，再重跑"
+           % (info.get("cw", 0), info.get("need_hit", 0),
+              info.get("src", "-"), info.get("need_full", 0)))
+    _say(log, "%s（%s）", why, where)
+    try:
+        runner._risk_abort(why)
+        return True
+    except Exception as exc:
+        _say(log, "[按钮可达] 停批调用失败：%r", exc)
+        return False
+
+
+def _frozen(runner):
+    """锁屏/停止/中止/演练/暂停时不动窗口。"""
+    try:
+        from . import boss_greet
+        fn = getattr(boss_greet, "_lock_screen", None)
+        if callable(fn) and fn():
+            return "锁屏"
+    except Exception:
+        pass
+    try:
+        s = getattr(runner, "summary", None)
+        if s is not None:
+            if getattr(s, "aborted", False):
+                return "已中止"
+            if getattr(s, "paused", False):
+                return "已暂停"
+            if getattr(s, "dry_run", False):
+                return "演练"
+    except Exception:
+        pass
+    return ""
+
+
+def _hwnd_of(runner):
+    """runner 上的 BOSS 窗口句柄：self.hwnd → self.loc.hwnd → winfix/treealive 找主窗。
+
+    刻意不 import filter_ui —— 这是个纯几何补丁，不该依赖筛选模块。
+    """
+    try:
+        h = int(getattr(runner, "hwnd", 0) or 0)
+        if h:
+            return h
+    except Exception:
+        pass
+    try:
+        h = int(getattr(getattr(runner, "loc", None), "hwnd", 0) or 0)
+        if h:
+            return h
+    except Exception:
+        pass
+    try:
+        from . import winfix
+        h = int(winfix._best_window() or 0)
+        if h:
+            return h
+    except Exception:
+        pass
+    try:
+        from . import treealive
+        h = int(treealive.find_main_window()[0] or 0)
+        if h:
+            return h
+    except Exception:
+        pass
+    return 0
+
+
+# ---------------------------------------------------------------- 安装
+def install(log=print):
+    if not _on("BOSS_BTNFIT", "1"):
+        _say(log, "[按钮可达] BOSS_BTNFIT=0：本补丁不装")
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        _say(log, "[按钮可达] 导入 boss_greet 失败：%r", exc)
+        return False
+    done = 0
+
+    # ---- ① BossLocator._filter_greet_btns：空结果先判几何，窄就加宽重读 ----
+    loc_cls = getattr(bg, "BossLocator", None)
+    orig_filter = getattr(loc_cls, "_filter_greet_btns", None) if loc_cls else None
+    if loc_cls and callable(orig_filter) and not getattr(
+            orig_filter, "_btnfit", False):
+        def _filter_greet_btns(self, cands):
+            try:
+                out = orig_filter(self, cands)
+            except Exception:
+                raise
+            STATE["calls"] += 1
+            if out:
+                return out
+            STATE["empty"] += 1
+            try:
+                h = int(getattr(self, "hwnd", 0) or 0)
+                if not h:
+                    return out
+                rects = _rects_of(cands)
+                info = check(h, rects)
+                if info["ok"] and not info["tight"]:
+                    return out          # 不是窄窗口：这一屏真没按钮
+                if info["narrow"]:
+                    STATE["narrow"] += 1
+                else:
+                    STATE["tight"] += 1
+                _say(log, "[按钮可达] 过滤后 0 颗按钮，但候选里有 %d 个合法矩形；%s",
+                     len(rects), info["why"])
+                ok, after = ensure(h, rects, log=log, why="读按钮时发现窗口不够宽")
+                if not ok:
+                    return out
+                # 加宽后旧元素可能已失效，重读一遍再过滤
+                try:
+                    fresh = self._by_uia_all(self.spec("greet_btn"))
+                except Exception:
+                    fresh = None
+                if not fresh:
+                    return out
+                try:
+                    out2 = orig_filter(self, fresh)
+                except Exception:
+                    return out
+                if out2:
+                    STATE["recovered"] += 1
+                    _say(log, "[按钮可达] 加宽后重读恢复 %d 颗按钮", len(out2))
+                return out2
+            except Exception as exc:
+                _say(log, "[按钮可达] 判定出错（不影响本次读按钮）：%r", exc)
+                return out
+
+        _filter_greet_btns.__name__ = "_filter_greet_btns"
+        _filter_greet_btns.__doc__ = getattr(orig_filter, "__doc__", None)
+        _filter_greet_btns._btnfit = True
+        loc_cls._filter_greet_btns = _filter_greet_btns
+        done += 1
+
+    # ---- ② GreetRunner 侧：开批/每岗主动量一次；列表页修不了就停批 ----
+    run_cls = getattr(bg, "GreetRunner", None)
+    if run_cls is None:
+        _say(log, "[按钮可达] 找不到 GreetRunner，只装了读按钮那一层")
+        return done > 0
+
+    def _wrap(name, kind):
+        orig = getattr(run_cls, name, None)
+        if not callable(orig) or getattr(orig, "_btnfit", False):
+            return False
+
+        def wrapped(self, *a, **k):
+            try:
+                if kind == "boot":
+                    h = _hwnd_of(self)
+                    if h:
+                        ok, info = ensure(h, None, log=log, why="开批",
+                                          quiet_ok=False)
+                        STATE["boot"] = info
+                elif kind == "proactive":
+                    fr = _frozen(self)
+                    if not fr:
+                        h = _hwnd_of(self)
+                        if h:
+                            ensure(h, None, log=log, why=name, quiet_ok=True)
+                elif kind == "guard":
+                    fr = _frozen(self)
+                    if not fr:
+                        h = _hwnd_of(self)
+                        if h:
+                            # 停批决策点：强制拿新结论，不受失败冷却影响
+                            ok, info = ensure(h, None, log=log, why=name,
+                                              quiet_ok=True, force=True)
+                            if not ok and info.get("narrow"):
+                                _abort(self, info, name, log=log)
+            except Exception as exc:
+                _say(log, "[按钮可达] %s 钩子出错（不影响跑批）：%r", name, exc)
+            return orig(self, *a, **k)
+
+        wrapped.__name__ = name
+        wrapped.__doc__ = getattr(orig, "__doc__", None)
+        wrapped._btnfit = True
+        setattr(run_cls, name, wrapped)
+        return True
+
+    for name, kind in (("_run_all", "boot"),
+                       ("prepare", "proactive"),
+                       ("_greet_one_post", "proactive"),
+                       ("_wait_list_ready", "guard"),
+                       ("_unstick_empty_list", "guard")):
+        try:
+            if _wrap(name, kind):
+                done += 1
+        except Exception as exc:
+            _say(log, "[按钮可达] 包 %s 失败：%r", name, exc)
+
+    _say(log, "[按钮可达] 已装（%d 处）：窗口不够宽就加宽到门槛 +%d，"
+              "修不了就写明原因停批，不再静默 0 招呼"
+              "（门槛：150%% 缩放下客户区 ≥1394 能点 / ≥1456 完整）",
+         done, WIDEN_EXTRA)
+    return done > 0
+
+
+def report():
+    """给验收脚本看的计数器。"""
+    return dict(STATE)

@@ -1,0 +1,318 @@
+# -*- coding: utf-8 -*-
+r"""verbadge.py —— 版本号口径统一（2026-12-07）。
+
+操作者原话：「版本号吧程序都给我统一了，我看还是2.10这样」。
+
+盘点（2026-12-07 实读，见 probe\_ver_audit_out.txt）：
+
+  D:\7z\BOSS更新仓库\update\manifest.json   2.16.01 / build 202612051335 / 戳 a31cc454
+      ↑ 唯一权威源；发布更新.py 写它，打包.py 从它往 payload 里嵌 版本.json
+  D:\7z\BOSS发布\payload\app\版本.json      2.16.01        派生值，没问题
+  D:\7z\BOSS发布\installer\installer.py:37  VERSION="2.16.00"   ← 写死的副本，差一版
+  D:\7z\BOSS自动打招呼\版本.json            2.15.70 / 74 个补丁  ← 2026-12-03 那次更新写的，
+      之后补丁层每次启动都从磁盘重装到 112 个，没人回头刷新它
+  界面标题                                   v2.12.0 · 补丁 <戳>
+      ↑ v2.12.0 是**冻结字节码里的死值**，补丁换代它永远不变 —— 标题一直在骗人
+
+本补丁只干两件事，都不碰任何业务判据：
+
+  ① 标题里的 `vX.Y.Z` 换成 版本.json 里的真实版本号。
+     只做「替换」，不做「追加」：标题里没有 vX.Y.Z 就不动它，
+     免得把版本号挂到别的对话框标题上。
+     （uikit 往标题尾巴接的「· 补丁 <戳>」照旧，两边不冲突。）
+
+  ② 每次启动把 版本.json 的 patch_stamp / patches 对齐到**磁盘上真正装上的**那一套。
+     只改这两个字段 + applied_at，**绝不改 version / build** ——
+     updater.check() 只比 build（`if man.build <= loc.build: 已是最新`），
+     动 build 会让这台机器再也收不到更新。
+     写之前先留 .bak，tmp + os.replace 原子换，再回读核对。
+
+不碰：词表、阈值、次数、筛选条件、点击节奏、登录态、config.json。
+回滚：删 PATCHES 里的 "verbadge"，或 BOSS_VERBADGE=0（标题和 版本.json 都不动）。
+"""
+import io
+import json
+import os
+import re
+import sys
+import time
+
+VER_NAME = "版本.json"
+MARK = "[版本]"
+_TOK = re.compile(r"v\d+\.\d+\.\d+")
+STATE = {"synced": False, "title": 0, "why": ""}
+
+
+def _on():
+    return str(os.environ.get("BOSS_VERBADGE", "1") or "1").strip() not in ("0", "false", "no")
+
+
+def _appdir():
+    return (os.environ.get("BOSS_APPDIR")
+            or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def _ver_path():
+    return os.path.join(_appdir(), VER_NAME)
+
+
+def _read(path=None):
+    p = path or _ver_path()
+    try:
+        with io.open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def real_version():
+    """版本.json 里的版本号字符串（读不到返回空串）。"""
+    return str(_read().get("version") or "").strip()
+
+
+def _live():
+    """磁盘上真正装上的补丁戳 / 数量。读不到返回 ('', 0, 0)。"""
+    try:
+        from rpa_replica import bootstrap as bs
+        st = getattr(bs, "STAMP", None) or {}
+    except Exception:
+        st = {}
+    short = str(st.get("short") or "").strip()
+    ok = int(st.get("patches_ok") or st.get("ok") or 0)
+    tot = int(st.get("patches_total") or st.get("total") or 0)
+    return short, ok, tot
+
+
+def sync_version_file(log=print):
+    """把 版本.json 的 patch_stamp / patches 对齐到真正装上的那一套。
+
+    **不动 version / build**。已经一致就什么都不写。
+    """
+    if not _on():
+        return False
+    p = _ver_path()
+    if not os.path.isfile(p):
+        STATE["why"] = "没有 %s" % p
+        return False
+    d = _read(p)
+    if not d:
+        STATE["why"] = "%s 读不出来（不是合法 JSON）—— 不动它" % VER_NAME
+        return False
+    short, ok, tot = _live()
+    if not short:
+        STATE["why"] = "读不到本次启动的补丁戳 —— 不动 %s" % VER_NAME
+        return False
+    old_stamp = str(d.get("patch_stamp") or "")
+    old_n = int(d.get("patches") or 0)
+    if old_stamp == short and (not ok or old_n == ok):
+        STATE["why"] = "已经是最新（戳 %s · %d 个）" % (short, old_n)
+        return False
+    new = dict(d)
+    new["patch_stamp"] = short
+    if ok:
+        new["patches"] = ok
+    new["applied_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    new["notes"] = ("补丁层从磁盘重装后自动对齐（%d → %d 个，戳 %s → %s）；"
+                    "version/build 未改动。" % (old_n, new.get("patches") or old_n,
+                                              old_stamp or "空", short))
+    bak = p + ".bak_" + time.strftime("%Y%m%d_%H%M%S")
+    tmp = p + ".tmp"
+    try:
+        with io.open(p, "rb") as f:
+            raw = f.read()
+        with io.open(bak, "wb") as f:
+            f.write(raw)
+        with io.open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(new, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, p)
+    except Exception as exc:
+        STATE["why"] = "写 %s 失败：%r" % (VER_NAME, exc)
+        try:
+            log("%s %s" % (MARK, STATE["why"]))
+        except Exception:
+            pass
+        return False
+    # 回读核对
+    back = _read(p)
+    if str(back.get("patch_stamp") or "") != short:
+        STATE["why"] = "回读核对不上（写进去是 %r，读回来 %r）—— 已留 %s" % (
+            short, back.get("patch_stamp"), bak)
+        try:
+            log("%s %s" % (MARK, STATE["why"]))
+        except Exception:
+            pass
+        return False
+    STATE["synced"] = True
+    STATE["why"] = "戳 %s → %s · 补丁 %d → %d（version/build 没动；备份 %s）" % (
+        old_stamp or "空", short, old_n, int(back.get("patches") or 0),
+        os.path.basename(bak))
+    try:
+        log("%s 版本.json 已对齐：%s" % (MARK, STATE["why"]))
+    except Exception:
+        pass
+    return True
+
+
+def _install_log_filter(log=print):
+    """把日志里的冻结版本号 `2.12.0` 换成 版本.json 的真实版本。
+
+    2026-12-10 诊断包：批次日志和诊断头写「版本 2.12.0」，实际跑的是 2.16.34 ——
+    那个值是冻结字节码里的死常量，自动汇总按它归版本会归错。
+    只替换精确的 "2.12.0" 记号，别的文本一个字不动；只挂 Handler.handle，
+    不碰日志级别、格式、文件位置。
+    """
+    try:
+        import logging
+    except Exception:
+        return False
+    H = logging.Handler
+    if getattr(H, "_verbadge", False):
+        return False
+    v = real_version()
+    if not v or v == "2.12.0":
+        return False
+    orig = H.handle
+
+    def handle(self, record):
+        try:
+            msg = record.msg
+            if isinstance(msg, str) and "2.12.0" in msg:
+                record.msg = msg.replace("2.12.0", v)
+            args = record.args
+            if isinstance(args, tuple) and args:
+                record.args = tuple(
+                    (a.replace("2.12.0", v) if isinstance(a, str) else a)
+                    for a in args)
+            elif isinstance(args, dict) and args:
+                record.args = dict(
+                    (k, (a.replace("2.12.0", v) if isinstance(a, str) else a))
+                    for k, a in args.items())
+        except Exception:
+            pass
+        return orig(self, record)
+
+    handle.__name__ = "handle"
+    H.handle = handle
+    H._verbadge = True
+    try:
+        log("%s 日志版本号过滤已装：2.12.0 → %s（批次日志/诊断头不再误报）"
+            % (MARK, v))
+    except Exception:
+        pass
+    return True
+
+
+def _out(log, text):
+    for fn in ((log if callable(log) else None),
+               getattr(log, "info", None), getattr(log, "warning", None)):
+        try:
+            if fn is not None:
+                fn(text)
+                return
+        except Exception:
+            continue
+
+
+def _sync_frozen_version(log=print):
+    """把已加载模块里的冻结常量 VERSION="2.12.0" 改成 版本.json 的真实版本。
+
+    `brand.about_lines()` / 诊断头是运行时读 `brand.VERSION` 这个模块全局，
+    只过滤日志文本治不了它 —— 2026-12-10 的批次诊断头还写 2.12.0 就是这个原因。
+    只改值等于 "2.12.0" 的模块属性，不碰 version/build 文件，不碰别的常量。
+    返回改动的模块数。
+    """
+    v = real_version()
+    if not v or v == "2.12.0":
+        return 0
+    # 2026-12-10：brand 可能还没被主程序 import；先显式拉进来再改，
+    # 否则补丁装完、主程序稍后 import brand 时又拿到冻结的 2.12.0。
+    try:
+        from rpa_replica import brand as _brand  # noqa: F401
+    except Exception:
+        pass
+    n = 0
+    names = []
+    for name, mod in list(sys.modules.items()):
+        if mod is None:
+            continue
+        for attr in ("VERSION", "__version__"):
+            try:
+                if getattr(mod, attr, None) == "2.12.0":
+                    setattr(mod, attr, v)
+                    n += 1
+                    names.append("%s.%s" % (name, attr))
+            except Exception:
+                continue
+    if n:
+        try:
+            _out(log, "%s 冻结版本常量已改：2.12.0 → %s（%s）—— 诊断头/关于页不再写旧版本"
+                 % (MARK, v, "、".join(names[:6])))
+        except Exception:
+            pass
+    return n
+
+
+def install(log=print):
+    if not _on():
+        return False
+    # ① 先对齐 版本.json（失败不影响标题）
+    try:
+        sync_version_file(log=log)
+    except Exception as exc:
+        try:
+            log("%s 对齐 版本.json 出问题（不影响别的）：%r" % (MARK, exc))
+        except Exception:
+            pass
+
+    # ①b 日志里的冻结版本号 2.12.0 → 真实版本
+    try:
+        _install_log_filter(log=log)
+    except Exception:
+        pass
+
+    # ①c 已加载模块里的 VERSION 常量（brand.VERSION）→ 真实版本
+    try:
+        _sync_frozen_version(log=log)
+    except Exception:
+        pass
+
+    # ② 标题里的 vX.Y.Z 换成真版本号
+    try:
+        import tkinter
+    except Exception:
+        return False
+    Tk = getattr(tkinter, "Tk", None)
+    if Tk is None or getattr(Tk, "_verbadge", False):
+        return False
+    orig = Tk.title
+
+    def title(self, *a):
+        if not a:
+            return orig(self)
+        s = a[0]
+        if not isinstance(s, str):
+            return orig(self, *a)
+        v = real_version()
+        if v and _TOK.search(s):
+            s2 = _TOK.sub("v" + v, s, count=1)
+            if s2 != s:
+                STATE["title"] += 1
+                if STATE["title"] <= 2:
+                    try:
+                        log("%s 标题版本号：%r → %r（原来那个是冻结字节码里的死值）"
+                            % (MARK, s[:60], s2[:60]))
+                    except Exception:
+                        pass
+            s = s2
+        return orig(self, s)
+
+    title.__name__ = "title"
+    Tk.title = title
+    Tk._verbadge = True
+    try:
+        log("%s 已装：标题显示 版本.json 的真实版本（%s）；补丁戳/补丁数每次启动自动对齐"
+            % (MARK, real_version() or "读不到版本.json"))
+    except Exception:
+        pass
+    return True

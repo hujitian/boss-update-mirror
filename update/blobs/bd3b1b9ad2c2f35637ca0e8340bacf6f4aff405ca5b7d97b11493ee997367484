@@ -1,0 +1,139 @@
+# -*- coding: utf-8 -*-
+"""flatscore.py —— 关键词一律「一个词一分」，取消标准号/强词的加权分。
+
+操作者原话（2026-12-04）
+------------------------
+    「加分项加权加分这个取消，一个词就是一分这个样子，你加权完全乱搞的」
+
+现场日志（app-20261202.log）能对上：
+    [关键词] 放行 '陈纯 ...' 命中=8D、质量管理 加权=4 分
+    [关键词] 放行 '薛万萍 ...' 命中=PQE、医疗器械（医疗）、质量管理 加权=5 分
+明明只中 2 条、3 条，日志却写 4 分、5 分 —— 因为 keyword.weight_of 给
+标准号（13485/16949…）记 3 分，APQP/PFMEA/SPC/8D/DQE/客诉… 记 2 分。
+操作者要的是：中几条就是几分，不再有隐藏倍率。
+
+改什么（只改计分口径，不动词表/阈值/判定流程）
+-----------------------------------------------
+1. `keyword.weight_of(name)` 恒返回 1 —— wscore、日志里的「加权 N 分」都变成条数。
+2. `keyword.split_weight(word)` 仍去掉 `词=3` 这种写法，但分值固定 1 ——
+   老配置里就算写了权重，也不再按 3 分算；`points` 闸门 == 命中条数。
+3. `keyword.judge(...)` 强制 `min_score=0` —— 不再输出「加权分够了也不放行」
+   这类提示，日志只留「加分 X/Y：词、词」。
+4. `keyword._weighted(v)` 改成「合计 N 分 = 词、词」（N = 命中条数），
+   不再给每个词标 (2)/(3)。
+5. 日志记录工厂兜底：任何消息里还带「加权」的，输出前换成「合计」，
+   并去掉 `(1)` 这种无意义标注 —— 老调用点不用逐个改。
+
+不做什么
+--------
+- 不改 `keywords_must` 硬闸门、不改 `keyword_min_hits`、不改任何阈值；
+- 不改词表、不改 config.json、不改打招呼节奏；
+- 不动 `score()`（本来就是命中条数），排行榜模块口径不变。
+
+开关 / 回滚
+-----------
+`BOSS_FLATSCORE=0` 整个不装；删 "flatscore" 或删本文件即回滚。
+"""
+import logging
+import re
+
+STATE = {"on": False, "weight_of": 0, "split": 0, "judge": 0, "log": 0}
+
+
+def _on():
+    import os
+    return str(os.environ.get("BOSS_FLATSCORE", "1")).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _flat_weighted(v):
+    """日志用：合计 N 分 = 词、词（N 就是命中条数）。"""
+    parts = []
+    for h in getattr(v, "hits", []) or []:
+        s = str(h).rstrip("*").strip()
+        if s:
+            parts.append(s)
+    return "合计 %d 分 = %s" % (len(parts), "、".join(parts) or "无")
+
+
+def _flat_msg(msg):
+    """把残留的「加权」措辞改成「合计」，去掉 (1) 标注。"""
+    if "加权" not in msg:
+        return msg
+    msg = msg.replace("加权分", "合计分").replace("加权", "合计")
+    msg = re.sub(r"\(1\)", "", msg)
+    return msg
+
+
+def install(log=print):
+    if not _on():
+        log("[flatscore] BOSS_FLATSCORE=0，保持原加权口径")
+        return True
+    try:
+        from rpa_replica import keyword as K
+    except Exception as exc:
+        log("[flatscore] keyword 导入失败：%s" % exc)
+        return False
+
+    if getattr(K, "_flatscore_done", False):
+        STATE["on"] = True
+        return True
+
+    # ① 每个词的权重恒为 1
+    K.weight_of = lambda name: 1
+    STATE["weight_of"] = 1
+
+    # ② 词=3 / 词：3 这种写法只保留词名，分值固定 1
+    orig_split = K.split_weight
+
+    def split_weight(word):
+        try:
+            name, _pts = orig_split(word)
+        except Exception:
+            name = word
+        return name, 1
+
+    K.split_weight = split_weight
+    STATE["split"] = 1
+
+    # ③ judge 不再看 min_score（它只影响提示文案；闸门是 points >= need）
+    orig_judge = K.judge
+
+    def judge(text, *a, **k):
+        if len(a) >= 7:
+            a = a[:6]
+        k["min_score"] = 0
+        return orig_judge(text, *a, **k)
+
+    K.judge = judge
+    STATE["judge"] = 1
+
+    # ④ 日志格式改成「合计 N 分 = 词、词」
+    K._weighted = _flat_weighted
+
+    # ⑤ 日志工厂兜底：别的模块还写「加权」的，也在这里换掉
+    try:
+        factory = logging.getLogRecordFactory()
+        if getattr(factory, "_flatscore", False) is not True:
+            def _factory(*a, **k):
+                rec = factory(*a, **k)
+                try:
+                    msg = rec.getMessage()
+                    new = _flat_msg(msg)
+                    if new != msg:
+                        rec.msg = new
+                        rec.args = ()
+                except Exception:
+                    pass
+                return rec
+
+            _factory._flatscore = True
+            logging.setLogRecordFactory(_factory)
+            STATE["log"] = 1
+    except Exception as exc:
+        log("[flatscore] 日志工厂替换失败（不影响计分）：%s" % exc)
+
+    K._flatscore_done = True
+    STATE["on"] = True
+    log("[flatscore] 已装：一个词一分（标准号/强词不再加权）")
+    return True

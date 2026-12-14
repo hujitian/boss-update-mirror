@@ -1,0 +1,88 @@
+# 验收手册 v2.11.16 —— 台账 hits 修好、命令行加锁、filter-loose
+
+适用：2026-11-15 之后构建的 2.11.16 版。三件都是 12:05 撞风控停手时留下的缺口。
+
+---
+
+## 一、不花额度就能验
+
+### A1. 单测
+
+```
+python -m pytest tests\test_v21116_unfinished.py -q               → 7 passed
+python -m pytest tests\test_v21115_post_pick.py -q                → 12 passed
+python -m pytest tests\test_v21115_cet4_note.py -q                → 8 passed
+python -m pytest tests\test_v21115_small_batches.py -q            → 9 passed
+```
+
+### A2. 命令行加锁（不用真跑批）
+
+1. 打开界面（GUI）；
+2. 另开一个控制台：`python -m rpa_replica.cli --config <安装目录>\config.json greet --post-names "任意"`
+
+期望：
+
+```
+[锁] 「BOSS 招聘助手」界面正开着（同一把单实例锁拿不到）。
+     先关界面窗口再跑命令行，或者直接用界面跑这一批。
+```
+
+退出码 **4**，客户端一个动作都不做。
+
+关掉界面再跑同一条命令 → 正常进入阶段 1。
+
+### A3. `--filter-loose`
+
+```
+python -m rpa_replica.cli --config <安装目录>\config.json greet --post-names "任意" --count 1 --filter-loose
+```
+
+期望第二行打印：
+
+```
+[筛选] --filter-loose：筛选项没设上不再停下来等确认，照当前列表打（日志会写清哪几条没设上）
+```
+
+### A4. 版本
+
+exe 属性 → 文件版本 / 产品版本 = `2.11.16.0`；使用说明首行 `v2.11.16`。
+
+---
+
+## 二、真机验收
+
+### B1. 台账 hits（右切/在线复核路）
+
+用 `kw_verify` 或 `resume` 档跑一个岗（10 个就够）。跑完看台账：
+
+```
+python -c "import io,json;[print(json.loads(l).get('name'), json.loads(l).get('hits')) for l in io.open(r'<安装目录>\logs\greet_log.jsonl',encoding='utf-8') if l.strip()][-10:]"
+```
+
+判据：**今天新写的 `result=ok` 行里，`hits` 不许再是缺失/空**（除非这个岗位没配词），
+形态应是 `3个：光学、镀膜、NPI` 这种。
+
+### B2. 右切档跑批时不再「0 个收工」
+
+B1 那一批如果跑的是 `kw_verify`，`logs\_small_*.out` 或 CLI 输出里应能看到
+`简历判断「…」（右切）：放行（加分 N/M：…）[读了 K 字]`，且 K 通常 2000 以上。
+
+---
+
+## 三、回滚
+
+| 项 | 回滚 |
+| --- | --- |
+| 整版 | 换回 2.11.15 的 exe |
+| 台账 hits | `_kw_hit_words` 删 `fuzzy` 参数、`_greet_in_panel` 删 `hits_fuzzy=True` |
+| 锁 | 删 `cmd_greet` 里 `_take_lock` 那段 |
+| filter-loose | 删参数与那 4 行 |
+
+---
+
+## 四、不解决什么
+
+- **右切循环扫空后不换页签**（`右切连续滚动 30 次仍无新人` 直接停）：要接页签轮换
+  得改「关面板 → 点页签 → 重开第一张卡」，没有真机验过，这版没动；
+- 骨架页（半渲染页面）没有专门处理，仍靠「等 30 秒 + 补一次导航」兜；
+- `深圳PIE工程师` 不在客户端下拉里（账号数据），代码不管这个。

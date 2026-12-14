@@ -1,0 +1,116 @@
+# -*- coding: utf-8 -*-
+"""私有 user32 / kernel32 句柄 + 显式 argtypes。
+
+为什么不用 ctypes.windll.user32
+--------------------------------
+rpa_replica\win32.pyc 在导入时会给**共享的** ctypes.windll.user32.EnumWindows 设 argtypes
+（回调类型是它自己的 _WNDENUMPROC）。之后任何别处用另一个 WINFUNCTYPE 类做的回调去调
+EnumWindows，ctypes 直接抛：
+
+    ArgumentError: argument 1: TypeError:
+    expected WinFunctionType instance instead of WinFunctionType
+
+2026-11-30 现场：点「导出诊断 · 自动复制」就是这个错，整包导出失败。
+（同一原因也让 postguard 找客户端窗、stallwatch 盯窗、toollaunch 找工具窗静默失效。）
+
+这里自己 new 一个 WinDLL("user32")：函数对象、argtypes 都是这个实例私有的，
+别人怎么设都污染不到；回调统一用本模块的 WNDENUMPROC，类型永远对得上。
+"""
+import ctypes
+from ctypes import wintypes
+
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+# 2026-12-05：RECT / POINT 一律用 wintypes 的那一份。
+# 之前这里自己又定义了一遍（字段名 l/t/r/b），而 GetWindowRect 的 argtypes 写的是
+# POINTER(wintypes.RECT) —— wingeom 拿自己那份结构体去传，ctypes 直接 ArgumentError，
+# rect_of() 永远返回 None（表现就是「摆完复测不一致」）。现在只有一份，谁传都对得上。
+POINT = wintypes.POINT
+RECT = wintypes.RECT
+
+
+class WINDOWPLACEMENT(ctypes.Structure):
+    _fields_ = [("length", ctypes.c_uint), ("flags", ctypes.c_uint),
+                ("showCmd", ctypes.c_uint), ("ptMin", POINT),
+                ("ptMax", POINT), ("rcNormal", RECT)]
+
+
+_u32 = None
+_k32 = None
+
+
+def u32():
+    """私有 user32（第一次调用时配好 argtypes）。"""
+    global _u32
+    if _u32 is not None:
+        return _u32
+    u = ctypes.WinDLL("user32", use_last_error=True)
+
+    def _set(name, argtypes=None, restype=None):
+        try:
+            f = getattr(u, name)
+            if argtypes is not None:
+                f.argtypes = argtypes
+            if restype is not None:
+                f.restype = restype
+        except Exception:
+            pass
+
+    _set("EnumWindows", [WNDENUMPROC, wintypes.LPARAM], wintypes.BOOL)
+    _set("EnumChildWindows", [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM], wintypes.BOOL)
+    _set("IsWindowVisible", [wintypes.HWND], wintypes.BOOL)
+    _set("IsIconic", [wintypes.HWND], wintypes.BOOL)
+    _set("IsHungAppWindow", [wintypes.HWND], wintypes.BOOL)
+    _set("IsWindow", [wintypes.HWND], wintypes.BOOL)
+    _set("GetWindowTextLengthW", [wintypes.HWND], ctypes.c_int)
+    _set("GetWindowTextW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int)
+    _set("GetClassNameW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int)
+    _set("GetWindowRect", [wintypes.HWND, ctypes.POINTER(wintypes.RECT)], wintypes.BOOL)
+    _set("GetClientRect", [wintypes.HWND, ctypes.POINTER(wintypes.RECT)], wintypes.BOOL)
+    _set("GetWindowThreadProcessId",
+         [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD)
+    _set("GetForegroundWindow", None, wintypes.HWND)
+    _set("GetDpiForWindow", [wintypes.HWND], wintypes.UINT)
+    _set("OpenClipboard", [wintypes.HWND], wintypes.BOOL)
+    _set("EmptyClipboard", None, wintypes.BOOL)
+    _set("CloseClipboard", None, wintypes.BOOL)
+    _set("SetClipboardData", [wintypes.UINT, ctypes.c_void_p], ctypes.c_void_p)
+    # 2026-12-05：窗口几何（wingeom / treealive）也走这一份私有句柄，
+    # argtypes 统一在这里配，别处不要再各自往 windll.user32 上写。
+    _set("ShowWindow", [ctypes.c_void_p, ctypes.c_int], wintypes.BOOL)
+    _set("SetWindowPos", [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+                          ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                          ctypes.c_uint], wintypes.BOOL)
+    _set("GetWindowPlacement", [ctypes.c_void_p,
+                                ctypes.POINTER(WINDOWPLACEMENT)], wintypes.BOOL)
+    _set("GetSystemMetrics", [ctypes.c_int], ctypes.c_int)
+    _set("GetDesktopWindow", [], ctypes.c_void_p)
+    _set("SetThreadDpiAwarenessContext", [ctypes.c_void_p], ctypes.c_void_p)
+    _u32 = u
+    return _u32
+
+
+def k32():
+    """私有 kernel32（GlobalAlloc / GlobalLock 这些句柄类调用用）。"""
+    global _k32
+    if _k32 is not None:
+        return _k32
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    try:
+        k.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        k.GlobalAlloc.restype = ctypes.c_void_p
+        k.GlobalLock.argtypes = [ctypes.c_void_p]
+        k.GlobalLock.restype = ctypes.c_void_p
+        k.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        k.GlobalUnlock.restype = wintypes.BOOL
+        k.GlobalFree.argtypes = [ctypes.c_void_p]
+        k.GlobalFree.restype = ctypes.c_void_p
+    except Exception:
+        pass
+    _k32 = k
+    return _k32
+
+
+def enum(cb):
+    """用私有 user32 枚举顶层窗口。cb 必须是 WNDENUMPROC 实例。"""
+    return u32().EnumWindows(cb, 0)

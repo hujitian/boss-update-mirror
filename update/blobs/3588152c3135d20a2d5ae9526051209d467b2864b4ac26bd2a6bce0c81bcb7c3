@@ -1,0 +1,90 @@
+# 修复/改造记录 2026-11-08-02：选岗位从三处收到两处
+
+- 版本：v2.9.6（`boss_greet_app.py`，GUI 层）
+- 触发（用户原话）：「现在有三个都可以选岗位很混乱，只留两个」
+
+---
+
+## 一、改之前是什么样
+
+界面上能选岗位的地方有 **4 个**（用户说的三个 + 岗位方案页那个）：
+
+| # | 位置 | 变量 | 干什么 |
+| --- | --- | --- | --- |
+| 1 | 首页「本次岗位」 | `var_home_post` / `cb_home_post` | 跑批用 |
+| 2 | 打招呼页「岗位」 | `var_post` / `cb_post` | 跑批用 |
+| 3 | 下载简历页「岗位」 | `var_dl_post` / `cb_dl_post` | 下载用 |
+| 4 | 岗位方案页「岗位」 | `var_fp_post` / `cb_fp_post` | 选「给哪个岗位配方案」 |
+
+#1 和 #2 是**故意做成两处**的（v2.1.13 / v2.2.0，用户 2026-10-28 原话「在打招呼这个界面和
+开头的界面一定要有选择，这两个对上了才打招呼」）：`start()` 门口用
+`post_selection_problem(home, greet)` 核对，空 → 弹「两处都要选好岗位才开打」，
+不一致 → `askyesnocancel` 让用户定用哪个。
+
+用户 2026-11-08 的判断是：这条规则现在是负担，不是保护。
+
+## 二、改了什么（用户选定：留「打招呼」+「下载简历」）
+
+| 位置 | 改前 | 改后 |
+| --- | --- | --- |
+| 首页第 1 行 | `ttk.Combobox`（`cb_home_post`） | `tk.Label`（`lbl_home_post`，蓝字一行，`cursor="hand2"`）+ 右边写「（点它去『打招呼』页改）」 |
+| 点击 | 展开下拉 | 调 `_goto_greet_post()`：`_show_advanced(tab_greet)` + 一条日志 |
+| 同步 | 各自独立 | `var_post.trace_add("write", …)` → `_sync_home_post_label()` 把 `var_home_post` 设成 `var_post` |
+| `start()` 闸门 | `post_selection_problem` 双处核对 + 两个弹窗 | 只校验 `var_post` 非空；空了提示「先在『打招呼』页选好岗位」 |
+| `_remember_posts` 刷下拉 | 循环刷 `cb_home_post / cb_post / cb_dl_post` | 只刷 `cb_post / cb_dl_post` |
+
+**为什么首页不是彻底不显示**：简化模式（首页）是主入口，一行岗位名都没有会让人不知道
+在跑哪个岗。只读 + 可跳转既满足「只留两处可选」，又不丢信息。
+
+**为什么必须把 `cb_home_post` 从刷新循环里摘掉**：Label 没有 `values` 选项，
+`_cb["values"] = _choices` 会抛 `TclError`。虽然外面有 `try/except`，但异常发生在
+循环**中途** —— `cb_post` 刷到了、`cb_dl_post` 会被跳过。这是个静默的半刷。
+
+**保留的**：`post_selection_problem()` 纯函数（比对口径还在，别处可能用）、
+「打之前提示选岗位」这个行为本身、`same_post_name()` 的口径。
+
+## 三、测试
+
+`tests/test_v2113_post_dual_gate.py` **整类重写**（`TestDualGateWiring` → `TestSinglePostGateWiring`），
+理由写进文件 docstring：本轮被推翻的是「首页是第二个独立选择点」，
+`post_selection_problem` 纯函数的 4 条用例原样保留。
+
+| 老用例 | 新用例 | 为什么反转 |
+| --- | --- | --- |
+| `test_home_tab_has_its_own_selector`（断言首页有 `cb_home_post`） | `test_home_tab_only_shows_the_post`（断言**没有** `cb_home_post`，有 `lbl_home_post`） | 用户要求删掉首页那颗下拉 |
+| `test_start_checks_gate_before_keyword_gate`（断言 `post_selection_problem` 在 start 里 + `askyesnocancel`） | `test_start_checks_single_post_before_keyword_gate`（断言「先选岗位」仍在 `_gate_blockers()` 之前，且 start 里**没有** `post_selection_problem`） | 双处核对取消 |
+| `test_home_values_refresh_with_post_names`（断言三个下拉循环） | 同（断言只剩两个下拉循环，且明令禁止三个的老写法） | 首页不是下拉了 |
+
+`tests/test_v295_post_list_unified.py::test_all_three_dropdowns_use_the_merged_list`
+→ `test_all_dropdowns_use_the_merged_list`（两个下拉 + 断言源码里没有 `cb_home_post`）。
+
+全套件：**2892 passed / 0 failed**。
+
+## 四、版本号连带（这轮 bump 才发现的坑）
+
+从 2.9.5 升 2.9.6 时，`test_branding` / `test_packaging` 一共抓出 3 处不对：
+
+1. `使用说明.txt` 头行和尾部「版本：vX」还是老版本 —— **bump 必须改两行，不是一行**；
+2. `installer/build/installer_version_info.txt`（PyInstaller 真正读的那份）没重生成 ——
+   `build_installer.py --no-pyi` **不会**写它（`write_version_info()` 只在 `build_exe()` 前调），
+   要单独 `python -c "import build_installer as b; b.write_version_info()"`；
+3. 没有 `验收手册-v2.9.6.md` —— `test_packaging` 要求最新手册版本 == 当前版本号。
+
+## 五、部署
+
+| 项 | 值 |
+| --- | --- |
+| 版本 | 2.9.6（`brand.py` / `installer/_part1.py` / `version_info.txt` / `使用说明.txt` / 验收手册 五处） |
+| 构建 | `python -m PyInstaller "BOSS自动打招呼.spec" --noconfirm --clean`，日志 `tools/build-v296.log` |
+| 产物 | 37,915,796 B，sha256 `8F1A7608128AB813C5527A0CA2DD4671DAF623E80209F475DAF5C661EA6AD23D` |
+| 部署 | `Desktop\BOSS自动打招呼\BOSS自动打招呼.exe`（v2.9.5 → `.bak_v295_20261108_0052`；v2.8.9 那份仍在 `.bak_v289_20261108`） |
+| 版本资源 | FileVersion / ProductVersion = **2.9.6.0** |
+| `config.json` | 未动 |
+
+## 六、回滚
+
+1. 首页：把 `lbl_home_post` 那三行换回 `ttk.Combobox(...)` + `["values"] = self._post_choices()`；
+2. `start()`：从 `boss_greet_app.py:277` 的 `post_selection_problem` 重新接回那段双处核对
+   （`git log` 里 2026-11-08-02 之前的版本可直接对照）；
+3. `_remember_posts`：循环加回 `cb_home_post` —— **但那样 Label 会抛 TclError**，
+   必须一并把 Label 改回 Combobox。

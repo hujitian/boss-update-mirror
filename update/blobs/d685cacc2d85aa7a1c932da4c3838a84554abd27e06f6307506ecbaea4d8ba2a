@@ -1,0 +1,712 @@
+# -*- coding: utf-8 -*-
+"""结构化事件 + 面包屑 + 指纹去重 + 本地队列 + 通道自检 + 脱敏。
+
+为什么要有这个模块
+------------------
+2026-12-05 之前，「问题上传」只有一条路：打包 zip → logship.upload()。
+失败时只写一行 `[日志回传] 上传失败（%s）：%s`，没有结构化事件、没有指纹、
+没有面包屑、没有本地队列重试、没有通道自检。结果就是操作者说的那句：
+
+    「无法上传我这边，我感觉很多问题他自己都发现不了我也没办法定位」
+
+真因当时是主机 8765 没人监听 + 开发副本没有 logs 段，但客户端只会说
+「没配日志通道」—— 现象和真因长得完全不一样。
+
+这里按 Sentry / Crashpad 的做法补齐（都是成熟方案，不自己发明）：
+  · 结构化事件：一条事件一个 JSON，带版本/build/戳、机器、屏幕/缩放/窗口、
+    树节点数、**最近 30 步面包屑**、异常栈；
+  · 指纹去重：同类问题在主机侧按指纹聚合计数，不刷屏；
+  · 本地队列 + 指数退避：落盘，掉电不丢，网络回来自动补传；
+  · 通道自检：启动时真去 ping 每条通道，把「DNS / 连接被拒 / 401 / 超时」
+    写进事件，而不是一句「没配通道」；
+  · 上传前脱敏：键名 + 值双重扫描，token/口令/Cookie/手机号一律不外传；
+  · 自检矩阵：树活/几何/词表/账本/通道，每批开始结束各跑一次，
+    有问题自动产生事件 —— 问题由机器发现，不等人点「导出诊断」。
+
+开关：`BOSS_TELEMETRY=0` 整个关掉；`BOSS_TELEMETRY_SHIP=0` 只记不传；
+2026-12-05：自动上传（每批结束/退出）默认关，`BOSS_TELEMETRY_AUTO=1` 或
+`logs.ship.auto=true` 才自动传；点「导出诊断」照旧能传。
+`BOSS_TELEMETRY_STRICT=1` 自检不过就拦下开跑（默认只记事件不拦）。
+"""
+import atexit
+import collections
+import hashlib
+import io
+import json
+import os
+import re
+import socket
+import sys
+import threading
+import time
+
+from . import patchutil as pu
+
+MAX_CRUMBS = 30
+MAX_EVENTS = 200
+DEDUPE_WINDOW = 3600.0
+DEDUPE_MAX = 5
+BACKOFF_BASE = 30.0
+BACKOFF_TRIES = 6
+SELFCHECK_TIMEOUT = 5.0
+
+_LOCK = threading.RLock()
+_CRUMBS = collections.deque(maxlen=MAX_CRUMBS)
+_STATE = {"installed": False, "appdir": None, "log": None}
+
+_SECRET_KEY = re.compile(
+    r"(token|secret|password|passwd|pwd|cookie|authorization|api[_-]?key|"
+    r"bearer|授权码|口令)", re.I)
+_LONG_HEX = re.compile(r"\b[0-9a-fA-F]{24,}\b")
+_B64ISH = re.compile(r"\b[A-Za-z0-9_\-]{32,}\b")
+_PHONE = re.compile(r"\b1[3-9]\d{9}\b")
+_URL_CRED = re.compile(r"(://[^:/@\s]+:)[^@\s]+(@)")
+
+
+def _on():
+    return pu.env_on("BOSS_TELEMETRY", True)
+
+
+def _ship_on():
+    return pu.env_on("BOSS_TELEMETRY_SHIP", True)
+
+
+def _strict():
+    return pu.env_on("BOSS_TELEMETRY_STRICT", False)
+
+
+def _auto_ship_on(appdir=None):
+    """自动上传（每批结束 / 程序退出）默认关 —— 2026-12-05 安全整改。
+
+    事件照记进本地队列，只是不再自动往外发；要传就点「导出诊断」，
+    或 logs.ship.auto=true / BOSS_TELEMETRY_AUTO=1 恢复自动传。
+    显式调用 flush()（按钮、端到端测试）不受这个开关影响。
+    """
+    v = os.environ.get("BOSS_TELEMETRY_AUTO", "").strip().lower()
+    if v in ("1", "true", "on", "yes"):
+        return True
+    if v in ("0", "false", "off", "no"):
+        return False
+    try:
+        d = json.load(io.open(os.path.join(appdir or _appdir(), "config.json"),
+                              encoding="utf-8"))
+        return bool(((d.get("logs") or {}).get("ship") or {}).get("auto", False))
+    except Exception:
+        return False
+
+
+def _say(log, msg, *a):
+    pu.say(log, msg, *a)
+
+
+# ------------------------------------------------------------------ 脱敏
+def redact(obj, _depth=0):
+    """递归脱敏：键名命中直接打码；值里长 token / 手机号 / URL 口令打码。"""
+    if _depth > 6:
+        return "…"
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if _SECRET_KEY.search(str(k)):
+                out[k] = "***" if v else ""
+            else:
+                out[k] = redact(v, _depth + 1)
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [redact(x, _depth + 1) for x in obj[:50]]
+    if isinstance(obj, str):
+        s = _URL_CRED.sub(r"\1***\2", obj)
+        s = _PHONE.sub("1**********", s)
+        s = _LONG_HEX.sub("***", s)
+        s = _B64ISH.sub("***", s)
+        return s
+    return obj
+
+
+# ------------------------------------------------------------------ 基础信息
+def _appdir():
+    if _STATE["appdir"]:
+        return _STATE["appdir"]
+    return os.environ.get("BOSS_APPDIR") or os.getcwd()
+
+
+def _events_dir(appdir=None):
+    d = os.path.join(appdir or _appdir(), "logs", "events")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+
+def _version_info(appdir=None):
+    appdir = appdir or _appdir()
+    out = {"version": "", "build": 0, "patch_stamp": "", "patches": 0}
+    try:
+        v = json.load(io.open(os.path.join(appdir, "版本.json"),
+                              encoding="utf-8-sig"))
+        out["version"] = str(v.get("version") or "")
+        out["build"] = int(v.get("build") or 0)
+        out["patch_stamp"] = str(v.get("patch_stamp") or "")
+        out["patches"] = int(v.get("patches") or 0)
+    except Exception:
+        pass
+    return out
+
+
+def _machine_id(appdir=None):
+    raw = "%s|%s" % (socket.gethostname(), appdir or _appdir())
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def _screen_info():
+    info = {"screen": None, "dpi": 0, "scale": 1.0}
+    try:
+        from . import wingeom as wg
+        info["screen"] = list(wg.screen_rect() or (0, 0, 0, 0))
+    except Exception:
+        pass
+    try:
+        import ctypes
+        try:
+            dpi = int(ctypes.windll.shcore.GetDpiForSystem())
+        except Exception:
+            dpi = int(ctypes.windll.user32.GetDpiForSystem())
+        info["dpi"] = dpi
+        if dpi > 0:
+            info["scale"] = round(dpi / 96.0, 3)
+    except Exception:
+        pass
+    return info
+
+
+def _client_info():
+    """客户端主窗 + 树节点数；读不到就空。"""
+    out = {"hwnd": 0, "rect": None, "show": 0, "nodes": 0}
+    try:
+        from . import treealive as ta
+        hwnd, rect, show = ta.find_main_window()
+        out["hwnd"] = int(hwnd or 0)
+        out["rect"] = list(rect) if rect else None
+        out["show"] = int(show or 0)
+        if hwnd:
+            try:
+                out["nodes"] = int(ta._nodes(int(hwnd)) or 0)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return out
+
+
+# ------------------------------------------------------------------ 面包屑
+def crumb(msg, **kw):
+    """记一步面包屑（环形缓冲，只留最近 30 步）。"""
+    if not _on():
+        return
+    try:
+        row = {"t": time.strftime("%H:%M:%S"), "m": str(msg)[:200]}
+        if kw:
+            row["k"] = {str(k): str(v)[:80] for k, v in kw.items()}
+        with _LOCK:
+            _CRUMBS.append(row)
+    except Exception:
+        pass
+
+
+def crumbs():
+    with _LOCK:
+        return list(_CRUMBS)
+
+
+# ------------------------------------------------------------------ 事件
+def _fingerprint(kind, fields):
+    stable = []
+    for k in sorted(fields):
+        v = fields[k]
+        if isinstance(v, (int, float, str, bool)) or v is None:
+            stable.append("%s=%s" % (k, v))
+    raw = kind + "|" + "|".join(stable)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def _load_index(d):
+    try:
+        return json.load(io.open(os.path.join(d, "_index.json"),
+                                 encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_index(d, idx):
+    try:
+        io.open(os.path.join(d, "_index.json"), "w", encoding="utf-8",
+                newline="\n").write(json.dumps(idx, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+def event(kind, level="warn", exc=None, **fields):
+    """写一条结构化事件到本地队列；返回事件 dict（关掉时返回 None）。"""
+    if not _on():
+        return None
+    try:
+        appdir = _appdir()
+        d = _events_dir(appdir)
+        now = time.time()
+        fp = _fingerprint(kind, fields)
+        idx = _load_index(d)
+        rec = idx.get(fp) or {"count": 0, "first": now, "last": 0.0}
+        rec["count"] = int(rec.get("count") or 0) + 1
+        rec["last"] = now
+        idx[fp] = rec
+        _save_index(d, idx)
+        if rec["count"] > DEDUPE_MAX and (now - float(rec.get("first") or now)) < DEDUPE_WINDOW:
+            return None                      # 同一指纹短时间内刷够了，只计数
+        ev = {
+            "kind": str(kind),
+            "level": str(level),
+            "ts": now,
+            "iso": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "fp": fp,
+            "count": rec["count"],
+            "machine": _machine_id(appdir),
+            "host": socket.gethostname(),
+            "appdir": appdir,
+            "ver": _version_info(appdir),
+            "env": _screen_info(),
+            "client": _client_info(),
+            "crumbs": crumbs(),
+            "fields": redact(fields),
+        }
+        if exc is not None:
+            ev["exc"] = redact("".join(
+                __import__("traceback").format_exception(
+                    type(exc), exc, exc.__traceback__))[-4000:])
+        name = "event-%s-%s.json" % (time.strftime("%Y%m%d-%H%M%S"), fp)
+        io.open(os.path.join(d, name), "w", encoding="utf-8",
+                newline="\n").write(json.dumps(ev, ensure_ascii=False,
+                                               indent=1))
+        _prune(d)
+        return ev
+    except Exception:
+        return None
+
+
+def _prune(d):
+    try:
+        rows = []
+        for fn in os.listdir(d):
+            if fn.startswith("event-") and fn.endswith(".json"):
+                p = os.path.join(d, fn)
+                rows.append((os.path.getmtime(p), p))
+        rows.sort()
+        for _t, p in rows[:-MAX_EVENTS]:
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------------ 通道自检
+def _ship_cfg(appdir=None):
+    try:
+        from . import logship
+        return logship.load_cfg(appdir or _appdir())
+    except Exception:
+        return {}
+
+
+def _urls(cfg):
+    out = []
+    for u in [cfg.get("url")] + list(cfg.get("urls") or []):
+        u = str(u or "").strip()
+        if u and u not in out:
+            out.append(u)
+    return out
+
+
+def _origin(url):
+    """把 logs.ship.url 归到站点根：http://1.2.3.4:8765/upload → http://1.2.3.4:8765。
+
+    以前是 url.rstrip("/").rsplit("/", 1)[0] —— url 不带路径（http://ip:8765）时
+    会切成 "http:/"，探活直接废掉。用 urlsplit 就没有这个坑。
+    """
+    try:
+        import urllib.parse
+        u = urllib.parse.urlsplit(str(url or "").strip())
+        if not u.scheme or not u.netloc:
+            return ""
+        return "%s://%s" % (u.scheme, u.netloc)
+    except Exception:
+        return ""
+
+
+def probe_channels(appdir=None, timeout=SELFCHECK_TIMEOUT):
+    """真去 ping 每条通道，返回 [{url, ok, status, ms, reason}]。
+
+    reason 是**真因**（DNS / 连接被拒 / 401 / 超时 / HTTP xxx），不是「没配通道」。
+    2026-12-05：改成 POST <origin>/hello —— 接收端的 /hello 只认 POST，用 GET 探活
+    永远 404，自检矩阵里「上传通道」会一直误报不过。顺带把这次探测当心跳报上去，
+    主机页面上的「在线」也准了。
+    """
+    appdir = appdir or _appdir()
+    cfg = _ship_cfg(appdir)
+    urls = _urls(cfg)
+    rows = []
+    if not urls:
+        return [{"url": "", "ok": False, "status": 0, "ms": 0,
+                 "reason": "config.json 里没有 logs.ship.url/urls，"
+                           "也没从 update_preset.json 补上"}]
+    import json
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    body = json.dumps({"machine": socket.gethostname(), "probe": 1},
+                      ensure_ascii=False).encode("utf-8")
+    for url in urls:
+        t0 = time.time()
+        row = {"url": url, "ok": False, "status": 0, "ms": 0, "reason": ""}
+        origin = _origin(url)
+        if not origin:
+            row["reason"] = "url 不成样子：%r" % (url,)
+            rows.append(row)
+            continue
+        try:
+            req = urllib.request.Request(origin + "/hello", data=body,
+                                         method="POST")
+            req.add_header("User-Agent", "boss-telemetry/1")
+            req.add_header("Content-Type", "application/json")
+            req.add_header("X-Machine",
+                           urllib.parse.quote(socket.gethostname(), safe=""))
+            if cfg.get("token"):
+                req.add_header("X-Update-Token", cfg["token"])
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                row["status"] = int(getattr(r, "status", 200) or 200)
+                row["ok"] = 200 <= row["status"] < 400
+                if not row["ok"]:
+                    row["reason"] = "HTTP %s" % row["status"]
+        except urllib.error.HTTPError as exc:
+            row["status"] = int(exc.code or 0)
+            row["reason"] = ("口令不对（HTTP %s）" % exc.code
+                             if exc.code in (401, 403) else "HTTP %s" % exc.code)
+        except Exception as exc:
+            row["reason"] = "%s: %s" % (type(exc).__name__, str(exc)[:160])
+        row["ms"] = int((time.time() - t0) * 1000)
+        rows.append(row)
+    return rows
+
+
+# ------------------------------------------------------------------ 自检矩阵
+def selfcheck(appdir=None):
+    """[(name, ok, detail)]。每批开始/结束各跑一次，不过就产生事件。"""
+    appdir = appdir or _appdir()
+    rows = []
+    env = _screen_info()
+    scr = env.get("screen") or [0, 0, 0, 0]
+    rows.append(("屏幕", bool(scr[2] and scr[3]),
+                 "%sx%s dpi=%s scale=%s" % (scr[2], scr[3], env.get("dpi"),
+                                            env.get("scale"))))
+    cli = _client_info()
+    rect = cli.get("rect")
+    in_screen = False
+    if rect and scr[2]:
+        in_screen = (rect[0] >= scr[0] - 16 and rect[1] >= scr[1] - 16
+                     and rect[2] <= scr[2] + 16 and rect[3] <= scr[3] + 16)
+    rows.append(("窗口在屏内", in_screen,
+                 "rect=%s show=%s screen=%s" % (rect, cli.get("show"), scr)))
+    nodes = int(cli.get("nodes") or 0)
+    rows.append(("无障碍树", nodes >= 60, "节点 %d（<60 判死）" % nodes))
+    # 词表/方案
+    try:
+        cfg = json.load(io.open(os.path.join(appdir, "config.json"),
+                                encoding="utf-8-sig"))
+        g = cfg.get("greet") or {}
+        profs = g.get("post_profiles") or {}
+        bad = [k for k, v in profs.items()
+               if not isinstance(v, dict) or not (v.get("keywords") or [])]
+        rows.append(("岗位方案", bool(profs) and not bad,
+                     "%d 个岗位，缺词表 %d 个" % (len(profs), len(bad))))
+    except Exception as exc:
+        rows.append(("岗位方案", False, "读 config.json 失败：%s" % exc))
+    # 账本
+    try:
+        p = os.path.join(appdir, "logs", "greet_log.jsonl")
+        if os.path.isfile(p):
+            n = sum(1 for _ in io.open(p, encoding="utf-8", errors="replace"))
+            rows.append(("招呼账本", True, "%s 行" % n))
+        else:
+            rows.append(("招呼账本", True, "还没有（首次跑批）"))
+    except Exception as exc:
+        rows.append(("招呼账本", False, "读账本失败：%s" % exc))
+    # 通道
+    ch = probe_channels(appdir)
+    ok = any(r.get("ok") for r in ch)
+    rows.append(("上传通道", ok,
+                 "；".join("%s→%s" % (r.get("url") or "(未配)",
+                                    r.get("reason") or "OK")
+                          for r in ch)))
+    return rows
+
+
+def selfcheck_report(appdir=None, log=None, emit=True):
+    rows = selfcheck(appdir)
+    bad = [r for r in rows if not r[1]]
+    for name, ok, detail in rows:
+        _say(log, "[自检] %s %s｜%s" % ("OK " if ok else "!! ", name, detail))
+    if bad and emit:
+        event("selfcheck_fail", level="warn",
+              failed=[b[0] for b in bad],
+              detail={b[0]: b[2] for b in bad})
+    return rows, bad
+
+
+# ------------------------------------------------------------------ 上传队列
+def _retry_state(d):
+    try:
+        return json.load(io.open(os.path.join(d, "_retry.json"),
+                                 encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_retry(d, st):
+    try:
+        io.open(os.path.join(d, "_retry.json"), "w", encoding="utf-8",
+                newline="\n").write(json.dumps(st, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+def flush(log=None, appdir=None, limit=20):
+    """把本地队列里到期的事件传出去；失败的按指数退避记下次时间。"""
+    if not (_on() and _ship_on()):
+        return 0
+    appdir = appdir or _appdir()
+    d = _events_dir(appdir)
+    cfg = _ship_cfg(appdir)
+    urls = _urls(cfg)
+    if not urls:
+        return 0
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    st = _retry_state(d)
+    now = time.time()
+    sent = 0
+    names = sorted(fn for fn in os.listdir(d)
+                   if fn.startswith("event-") and fn.endswith(".json"))
+    for fn in names[:limit]:
+        info = st.get(fn) or {}
+        if float(info.get("next_at") or 0) > now:
+            continue
+        p = os.path.join(d, fn)
+        try:
+            data = io.open(p, "rb").read()
+        except Exception:
+            continue
+        ok = False
+        reason = ""
+        for url in urls:
+            try:
+                origin = _origin(url)
+                if not origin:
+                    reason = "url 不成样子：%r" % (url,)
+                    continue
+                target = origin + "/event/" + urllib.parse.quote(fn)
+                req = urllib.request.Request(target, data=data,
+                                             method=cfg.get("method") or "PUT")
+                req.add_header("User-Agent", "boss-telemetry/1")
+                req.add_header("Content-Type", "application/json")
+                req.add_header("X-Machine",
+                               urllib.parse.quote(socket.gethostname(), safe=""))
+                if cfg.get("token"):
+                    req.add_header("X-Update-Token", cfg["token"])
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    ok = 200 <= int(getattr(r, "status", 200) or 200) < 400
+                if ok:
+                    break
+                reason = "HTTP %s" % getattr(r, "status", "?")
+            except urllib.error.HTTPError as exc:
+                # 主机上的日志接收端还是老版本（没有 /event）时说人话，别只报 404。
+                if exc.code in (404, 405, 501):
+                    reason = ("主机上的日志接收端没有 /event 接口（HTTP %s）—— "
+                              "换成 2026-12-05 那一版就能收事件" % exc.code)
+                else:
+                    reason = "HTTP %s" % exc.code
+            except Exception as exc:
+                reason = "%s: %s" % (type(exc).__name__, str(exc)[:120])
+        if ok:
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+            st.pop(fn, None)
+            sent += 1
+        else:
+            tries = int(info.get("tries") or 0) + 1
+            if tries > BACKOFF_TRIES:
+                st[fn] = {"tries": tries, "next_at": now + 3600.0,
+                          "reason": reason}
+            else:
+                st[fn] = {"tries": tries,
+                          "next_at": now + BACKOFF_BASE * (2 ** (tries - 1)),
+                          "reason": reason}
+            _say(log, "[事件] 传不出去（%s）：%s；第 %d 次，下次 %s 秒后"
+                      % (fn, reason, tries, int(st[fn]["next_at"] - now)))
+    _save_retry(d, st)
+    return sent
+
+
+# ------------------------------------------------------------------ 装载
+def _wrap(mod, name, kind, pick=None):
+    """给 mod.name 包一层：调用前后各发一条事件。"""
+    orig = getattr(mod, name, None)
+    if not callable(orig) or getattr(orig, "_telemetry", False):
+        return False
+
+    def wrapped(*a, **k):
+        log = k.get("log")
+        t0 = time.time()
+        try:
+            res = orig(*a, **k)
+        except Exception as exc:
+            event(kind + "_error", level="error", exc=exc,
+                  fn="%s.%s" % (mod.__name__, name))
+            raise
+        try:
+            fields = {"fn": "%s.%s" % (mod.__name__, name),
+                      "ms": int((time.time() - t0) * 1000)}
+            if pick:
+                fields.update(pick(res) or {})
+            event(kind, level="info", **fields)
+        except Exception:
+            pass
+        return res
+
+    wrapped.__name__ = getattr(orig, "__name__", name)
+    wrapped.__doc__ = getattr(orig, "__doc__", None)
+    wrapped._telemetry = True
+    setattr(mod, name, wrapped)
+    return True
+
+
+def _pick_check(res):
+    if isinstance(res, dict):
+        return {"state": res.get("state"), "msg": str(res.get("msg") or "")[:200]}
+    return {"result": str(res)[:200]}
+
+
+def _pick_apply(res):
+    return {"result": str(res)[:200]}
+
+
+def _wrap_logship_upload():
+    """上传失败时把**真因**写成事件（原来是只打一行日志）。"""
+    try:
+        from . import logship
+    except Exception:
+        return False
+    orig = getattr(logship, "upload", None)
+    if not callable(orig) or getattr(orig, "_telemetry", False):
+        return False
+
+    def wrapped(zp, cfg=None, log=print, appdir=None):
+        did = orig(zp, cfg=cfg, log=log, appdir=appdir)
+        try:
+            if not did:
+                rows = probe_channels(appdir)
+                event("upload_fail", level="error",
+                      package=os.path.basename(str(zp)),
+                      channels=[{"url": r.get("url"), "reason": r.get("reason"),
+                                 "status": r.get("status")} for r in rows])
+        except Exception:
+            pass
+        return did
+
+    wrapped.__name__ = "upload"
+    wrapped.__doc__ = getattr(orig, "__doc__", None)
+    wrapped._telemetry = True
+    logship.upload = wrapped
+    return True
+
+
+def _wrap_batch(appdir):
+    """每批开始/结束各跑一次自检矩阵。"""
+    try:
+        import importlib
+        mod = importlib.import_module("rpa_replica.boss_greet")
+        cls = getattr(mod, "BossGreetApp", None)
+    except Exception:
+        return False
+    if cls is None:
+        return False
+    done = False
+    for nm in ("run_batch", "run_batch_align"):
+        orig = getattr(cls, nm, None)
+        if not callable(orig) or getattr(orig, "_telemetry", False):
+            continue
+
+        def make(orig=orig, nm=nm):
+            def wrapped(self, *a, **k):
+                crumb("batch_start:%s" % nm)
+                rows, bad = selfcheck_report(appdir, log=None, emit=True)
+                if bad and _strict():
+                    raise RuntimeError(
+                        "自检不过（%s），按 BOSS_TELEMETRY_STRICT=1 拦下开跑"
+                        % "、".join(b[0] for b in bad))
+                t0 = time.time()
+                try:
+                    res = orig(self, *a, **k)
+                except Exception as exc:
+                    event("batch_error", level="error", exc=exc, fn=nm)
+                    raise
+                finally:
+                    crumb("batch_end:%s" % nm)
+                event("batch_end", level="info", fn=nm,
+                      ms=int((time.time() - t0) * 1000),
+                      result=str(res)[:200])
+                if _auto_ship_on(appdir):
+                    flush()
+                return res
+            wrapped.__name__ = getattr(orig, "__name__", nm)
+            wrapped.__doc__ = getattr(orig, "__doc__", None)
+            wrapped._telemetry = True
+            return wrapped
+
+        setattr(cls, nm, make())
+        done = True
+    return done
+
+
+def install(log=print):
+    if _STATE["installed"] or not _on():
+        return False
+    _STATE["installed"] = True
+    _STATE["log"] = log
+    appdir = _appdir()
+    _STATE["appdir"] = appdir
+    got = []
+    try:
+        from . import updater
+        got.append(("updater.check", _wrap(updater, "check", "update_check",
+                                           _pick_check)))
+        got.append(("updater.boot_apply",
+                    _wrap(updater, "boot_apply", "update_apply", _pick_apply)))
+        got.append(("updater.run_staged_setup",
+                    _wrap(updater, "run_staged_setup", "update_install",
+                          _pick_apply)))
+    except Exception:
+        pass
+    got.append(("logship.upload", _wrap_logship_upload()))
+    got.append(("batch", _wrap_batch(appdir)))
+    try:
+        atexit.register(lambda: flush(log=None) if _auto_ship_on(appdir) else None)
+    except Exception:
+        pass
+    _say(log, "[事件] 已装：%s（队列 %s）"
+         % ("、".join(n for n, ok in got if ok) or "无",
+            _events_dir(appdir)))
+    return True

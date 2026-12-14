@@ -1,0 +1,1108 @@
+# -*- coding: utf-8 -*-
+"""majorcommit.py —— 专业弹层「两趟保存 + 生效核对」（2026-12-06）。
+
+现场
+----
+操作者原话（2026-12-06，附筛选条件截图）：
+
+    「qe岗位我选择了专业，但是上面却显示不出来」
+
+根因（2026-12-06 本机实测，2560x1600 @150%，BOSS 最大化，岗位 = QE成品工程师 _ 深圳 14-18K）
+--------------------------------------------------------------------------------------
+**BOSS 的专业弹层只在「本次弹层会话里选择真的变了」时才把结果写进抽屉。**
+弹层打开时已选 == 目标，点弹层「确定」等于什么都没做，外层「确定」也不会提交这一节。
+
+实测对照（每轮都先点抽屉「清除」→ 从网格重选 → 点外层确定 → 读工具栏「筛选·N」）：
+
+    弹层起点 4 个 → 目标 4 个（净变化 0）   → 工具栏 0 条  ✗（重选多少遍都一样）
+    弹层起点 1 个 → 目标 2 个（净变化 +1）  → 工具栏 2 条  ✓
+    弹层起点 2 个 → 目标 4 个（净变化 +2）  → 工具栏 4 条  ✓
+    弹层起点 4 个 → 目标 1 个（净变化 -3）  → 工具栏 1 条  ✓
+    两趟：先存「目标少一个」→ 再存目标      → 工具栏 4 条  ✓
+    两趟：先存「空」→ 再存目标              → 工具栏 0 条  ✗（空选择存不进去）
+
+于是 `profpick.apply_majors` 的短路「弹层已选 == 目标 → 直接点确定 → 读抽屉行核对」
+必然假成功：抽屉行显示的正是那组陈旧专业，核对通过，账上算「专业已设」，工具栏一条没有。
+而生产里 `apply_spec` 每岗都先点「清除」，**清除不会清弹层已选**（实测），
+所以每一岗都撞上「净变化 0」—— 这就是操作者看到的「选了专业但上面显示不出来」。
+
+本补丁做三件事（都不碰阈值/词表/次数/打招呼/登录态）
+----------------------------------------------------
+  ① **净变化为零就走两趟保存**：弹层已选 == 目标时，先存一个「和现在不一样」的中间态
+     （目标去掉最后一个；只有一个专业时用目标外的垫片），再存目标。
+     中间态绝不用「空」—— 实测空选择存不进去，第二趟又变成净变化 0。
+  ② **存完重开弹层复核**：抽屉行会显示陈旧值，只有重开弹层读「已选」才看得出生效没有；
+     对不上就补齐再存（最多 2 轮）。点弹层「确定」前固定等 SETTLE 秒
+     （实测加完最后一个立刻点确定会丢最后一个芯片）。
+  ③ **外层确定后核工具栏条数**：条数少于方案专业个数 → 判可疑，重开抽屉重做（最多 2 轮）；
+     仍不行就把 `profpick.LAST['ok']` 置 False，让 `_fix_picked_after_apply`
+     按「专业未设」如实记账，不因此停批。页脚被浮层挡住时先收拾浮层再点一次确定。
+  ④ **对账后严核**：③ 只在「工具栏条数 < 专业个数」时才报警，非专业条件也在时就漏了
+     （12 条非专业 + 4 个专业，工具栏 12 条也照样放行）。所以再盯一层
+     `profpick._fix_picked_after_apply`：它把专业从账上剥掉（「BOSS 某些版本不把专业
+     算进筛选·N」的兜底）时，说明工具栏比账上少的就是专业那几个 —— 这台机器实测
+     BOSS **是**算的（12+4=16），于是剥掉 = 专业没提交。缺口不超过专业个数就重做，
+     重做后仍不够就按未设记账。**只在亲眼见过「专业算进条数」的机器上才重做**
+     （`_SEEN['counted']`），别的机器只告警不点，避免白点。
+
+顺手修的两处老毛病（纯正确性，不改判定）：
+  · `profpick._click_rect` 传的是 UIA **屏幕**矩形，而老版 `filter_ui.click(x, y, hwnd)`
+    要的是**客户区**坐标 —— 窗口不是最大化时点击会整体偏移。原来按客户区原点换算；
+    2026-12-06 改成「clickxy 在场就直接传屏幕坐标」（clickxy 自己会换算，再减一次
+    原点就点空了），并且不再强行最大化（尊重 winmode 的窗口化）。
+  · `profpick._drawer_majors` 把抽屉「专业」行里同行的一切文字都当专业
+    （实测读进过 `2024.11` / `盈科瑞` / `研发qa工程师`，甚至一个「打招呼」Button）。
+    现在只认「以『类』结尾、不是门类名、不含数字、长度<=12、且不是 Button」的文字。
+
+日志：每次「设好/没设上/复核/生效条数」都追加到 `logs\\专业设置-YYYYMMDD.log`
+（profpick 自己的结果进的是装补丁时的 log，D:\\7z 这份装的 launcher.log 是旧的，
+操作者看不到）。
+
+回滚：`bootstrap.PATCHES` 删掉 "majorcommit"；或 `BOSS_MAJORCOMMIT=0`；文件留着。
+细项开关：`BOSS_MAJORCOMMIT_RETRY=0`（只核不重做）、
+`BOSS_MAJORCOMMIT_TIDY=0`（页脚被浮层挡住时不收拾浮层再点）、
+`BOSS_MAJORCOMMIT_STRICT=0`（不对账后严核、不因「专业被剥掉」重做）。
+"""
+import datetime
+import os
+import re
+import time
+
+from . import filter_ui as fu
+from . import patchutil as pu
+
+try:
+    from . import profpick as pp
+except Exception:                                   # profpick 缺席就不装
+    pp = None
+
+MARK = '[专业提交]'
+SETTLE = 1.2            # 点弹层「确定」前等这么久（实测太急会丢最后一个芯片）
+RETRIES = 2             # 外层确定后条数不够时最多重做几轮
+_LOGFILE = {'path': None, 'failed': False}
+_VERIFY = {'last': 0.0}
+_DEDUPE = 15.0          # 同一轮里 confirm/confirm_ex 连着进来，只核一次
+_SEEN = {'counted': False, 'warned': False}   # 本机见没见过「专业算进筛选·N」
+_REDO = {'on': False}                        # 重做里再进 confirm_ex：别套娃
+# 2026-12-09：重做/复核必须强制两趟保存。现场（诊断包 132037-1506）第 2 轮重做
+# 照样走「弹层已选 == 目标 → 跳过」，两轮都是 13→13，等于白点。_FORCE=1 时忽略
+# 「跳过重设」快路，老老实实存中间态再存目标。
+_FORCE = {'on': False}
+_COUNT_REPROBE = 600.0                       # 结构性不可读时，十分钟重探一次
+_COUNT_OK = {'usable': True, 'probed_at': 0.0} # 工具栏条数在这个客户端上还能不能读
+
+
+def _on():
+    return pu.env_on('BOSS_MAJORCOMMIT', True)
+
+
+def _retry_on():
+    return pu.env_on('BOSS_MAJORCOMMIT_RETRY', True)
+
+
+def _tidy_on():
+    return pu.env_on('BOSS_MAJORCOMMIT_TIDY', True)
+
+
+def _strict_on():
+    return pu.env_on('BOSS_MAJORCOMMIT_STRICT', True)
+
+
+# ------------------------------------------------------------------ 日志
+def _logfile(text):
+    try:
+        if _LOGFILE['failed']:
+            return
+        if _LOGFILE['path'] is None:
+            d = os.path.join(pp._appdir(), 'logs')
+            if not os.path.isdir(d):
+                os.makedirs(d, exist_ok=True)
+            _LOGFILE['path'] = os.path.join(
+                d, '专业设置-%s.log' % datetime.date.today().strftime('%Y%m%d'))
+        with open(_LOGFILE['path'], 'a', encoding='utf-8') as f:
+            f.write('%s %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), text))
+    except Exception:
+        _LOGFILE['failed'] = True
+
+
+def _say(log, text):
+    """写自己的日志文件 + 顺手喂给调用方的 log。"""
+    try:
+        _logfile(text)
+    except Exception:
+        pass
+    pu.say(log, '%s %s' % (MARK, text))
+
+
+# ------------------------------------------------------------------ 几何
+def _client_origin(main):
+    """main 客户区原点的屏幕坐标；读不到按 (0,0)（= 最大化）算。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        p = wintypes.POINT(0, 0)
+        fu.user32.ClientToScreen(ctypes.c_void_p(int(main)), ctypes.byref(p))
+        return (int(p.x), int(p.y))
+    except Exception:
+        return (0, 0)
+
+
+def _screen_click():
+    """clickxy 装上之后 filter_ui.click 收的是**屏幕坐标**（内部自己 ScreenToClient）。
+
+    2026-12-06：clickxy（2026-12-03）上线后本补丁里「屏幕 → 客户区」的换算就多减了
+    一次窗口原点 —— 窗口不在 (0,0) 时专业弹层里每一下都偏掉「窗口左上角」那么多，
+    于是「专业选了但上面显示不出来」。之前没暴露是因为下面 _maximize 先把窗口拉成了
+    最大化（客户区原点 (0,0)，减了等于没减）。
+    """
+    try:
+        return bool(getattr(fu, "_clickxy_wrapped", False))
+    except Exception:
+        return False
+
+
+def _keep_window():
+    """窗口化模式（操作者 2026-12-01 原话要窗口化）→ 不替操作者最大化。"""
+    force = os.environ.get("BOSS_MAJORCOMMIT_MAXIMIZE")
+    if force is not None and str(force).strip() != "":
+        return str(force).strip().lower() in ("0", "false", "no", "off")
+    try:
+        from . import winmode
+        return bool(winmode.keep_window())
+    except Exception:
+        return False
+
+
+def _maximize(main, log):
+    """进专业流程前把窗口最大化（老行为；窗口化模式下不动窗口）。
+
+    2026-12-06：点击已经按屏幕坐标算（clickxy），最大化不再是坐标正确性的前提；
+    而它绕过了 winmode（直接调 fu._win32.show_window），跟操作者「还是窗口化吧」
+    的要求打架 —— 窗口化时这里什么都不做。
+    BOSS_MAJORCOMMIT_MAXIMIZE=1 强制恢复老行为，=0 强制不最大化。
+    """
+    if _keep_window():
+        ox, oy = _client_origin(main)
+        _say(log, '窗口化模式：不动窗口（点击按屏幕坐标算；客户区原点 (%d,%d)）'
+             % (ox, oy))
+        return (ox, oy)
+    try:
+        fu._win32.show_window(main)
+        time.sleep(0.35)
+    except Exception as exc:
+        _say(log, '最大化失败（照原样继续）：%s' % exc)
+    ox, oy = _client_origin(main)
+    if (ox, oy) != (0, 0):
+        _say(log, '窗口不是最大化，客户区原点 (%d,%d)：点击已按客户区坐标换算' % (ox, oy))
+    return (ox, oy)
+
+
+def _count(main):
+    """工具栏条件条数；**读不到数字时返回 None（不是 0）**。
+
+    先使用 filter_ui.chip_state() 的无树缓存。徽标已被证明结构性不带
+    数字后，十分钟内不再重复跑 chip_count 的 UIA 全树读取；到期才重探，
+    这样既消除每岗浪费，也能识别客户端升级后重新出现数字的情况。
+    """
+    now = time.time()
+    info = None
+    try:
+        if hasattr(fu, 'chip_state'):
+            info = fu.chip_state()
+    except Exception:
+        info = None
+    if isinstance(info, dict) and info.get('state') in ('nonum', 'unreadable', 'none'):
+        if not _COUNT_OK.get('usable', True) and \
+                now - float(_COUNT_OK.get('probed_at') or 0.0) < _COUNT_REPROBE:
+            return None
+        _COUNT_OK['usable'] = False
+        _COUNT_OK['probed_at'] = now
+        return None
+    # 新鲜 probe 已经恢复为可读状态时，允许立即重探，不必等旧的
+    # 不可读冷却窗口结束（客户端升级/页面重绘后可读性会变化）。
+    if isinstance(info, dict) and info.get('state') in ('ok', 'number', 'readable'):
+        _COUNT_OK['usable'] = True
+    try:
+        n = int(fu.chip_count(main))
+    except Exception:
+        _COUNT_OK['usable'] = False
+        _COUNT_OK['probed_at'] = now
+        return None
+    if n:
+        _COUNT_OK['usable'] = True
+        _COUNT_OK['probed_at'] = now
+        return n
+    try:
+        if hasattr(fu, 'chip_state'):
+            info = fu.chip_state()
+    except Exception:
+        info = None
+    if isinstance(info, dict) and info.get('state') in ('nonum', 'unreadable', 'none'):
+        _COUNT_OK['usable'] = False
+        _COUNT_OK['probed_at'] = now
+        return None
+    _COUNT_OK['probed_at'] = now
+    return n
+
+
+
+# ------------------------------------------------------------------ 抽屉行严格读
+_CAT_NAMES = [None]
+
+
+def _catalog_names():
+    """专业目录里出现过的名字（归一后）。读不到返回空集合（退回老判据）。"""
+    if _CAT_NAMES[0] is not None:
+        return _CAT_NAMES[0]
+    names = set()
+    try:
+        from . import majorcat
+        # 2026-12-08：必须显式给 appdir。majorcat.load() 只看 BOSS_APPDIR/cwd，
+        # 探针或非标准入口下 cwd 不是程序目录 → 只拿到 SEED → 「英语」「计算机
+        # 科学与技术」这类不以「类」结尾的专业被当非专业剔掉，抽屉复核假失败
+        # （实机：弹层已选 ['英语'] 复核一致，抽屉却读回 None）。
+        appdir = os.environ.get('BOSS_APPDIR') or os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__)))
+        # 2026-12-13：majorcat.load() 返回 (catalog, source)，这里原来把整个
+        # 二元组当 catalog 传给 all_subs → 异常被吞 → 目录名集合永远是空的，
+        # 语言类（英语/日语）又退回「以类结尾」判据，抽屉复核假失败。
+        cat, _src = majorcat.load(appdir)
+        for s in majorcat.all_subs(cat or {}):
+            names.add(majorcat._norm(s))
+    except Exception:
+        pass
+    _CAT_NAMES[0] = names
+    return names
+
+
+def _looks_major(s, cats):
+    if not s or len(s) > 12:
+        return False
+    if s in cats:
+        return False
+    if any(ch.isdigit() for ch in s):
+        return False
+    if s in ('不限', '全部', '清除', '取消', '确定', '专业'):
+        return False
+    for bad in ('修改筛选专业', '最多选择', '筛选', '已选'):
+        if bad in s:
+            return False
+    # 2026-12-07：原来硬性要求「以类结尾」，语言类（英语/日语/法语）和
+    # 「计算机科学与技术」这种不以「类」结尾的专业会被当成非专业剔掉 ——
+    # 抽屉行复核就报「专业没提交」，其实已经选上了。
+    # 现在先查专业目录：目录里有的就是专业；查不到才退回「以类结尾」。
+    try:
+        from . import majorcat
+        if majorcat._norm(s) in _catalog_names():
+            return True
+    except Exception:
+        pass
+    return s.endswith('类')
+
+
+def _only_buttons(nodes, s):
+    """这个名字在 UIA 里只以 Button 出现（实测抽屉行里混过一个「打招呼」）→ 不算。"""
+    hit = False
+    for n, _r, e in nodes:
+        if str(n or '').strip() != s:
+            continue
+        hit = True
+        if str(getattr(e, 'control_type', '') or '') != 'Button':
+            return False
+    return hit
+
+
+def _wrap_drawer_majors(log):
+    orig = getattr(pp, '_drawer_majors', None)
+    if orig is None or getattr(orig, '_majorcommit', False):
+        return False
+
+    def drawer_majors_mc(main, nodes=None):
+        nodes = nodes or pp._all(main)
+        # 2026-12-09 实机：弹层还开着时，抽屉「专业」行同一横带里会混进弹层
+        # 工学网格的专业名（轻工类/食品科学类…），读出来比实际多 4 个，导致
+        # 「原专业」变成 7 个、按 5 个上限还原失败。弹层开着就不认抽屉读数。
+        try:
+            if pp._picker_open(nodes):
+                _say(log, '抽屉读数跳过：专业弹层还开着，横带会混进网格项')
+                return None
+        except Exception:
+            pass
+        try:
+            raw = orig(main, nodes)
+        except Exception:
+            return None
+        if not raw:
+            return raw
+        try:
+            cats = set(pp._cat_names())
+        except Exception:
+            cats = set(pp.CATS)
+        out = []
+        for n in raw:
+            s = re.sub(r'[\s×✕✖]+$', '', str(n or '')).strip()
+            if not _looks_major(s, cats):
+                continue
+            if _only_buttons(nodes, s):
+                continue
+            out.append(s)
+        if len(out) != len(raw):
+            _say(log, '抽屉「专业」行剔掉 %d 个不是专业的文字：%s'
+                 % (len(raw) - len(out), [x for x in raw if x not in out]))
+        return out or None
+
+    drawer_majors_mc.__name__ = '_drawer_majors'
+    drawer_majors_mc.__doc__ = getattr(orig, '__doc__', None)
+    drawer_majors_mc._majorcommit = True
+    pp._drawer_majors = drawer_majors_mc
+    return True
+
+
+# ------------------------------------------------------------------ 点击换算
+def _wrap_click_rect(log):
+    orig = getattr(pp, '_click_rect', None)
+    if orig is None or getattr(orig, '_majorcommit', False):
+        return False
+
+    def click_rect_mc(main, r, dx=None, dy=None, delay=0.12):
+        x = r[0] + (dx if dx is not None else min(30, max(4, (r[2] - r[0]) // 2)))
+        y = r[1] + (dy if dy is not None else max(4, (r[3] - r[1]) // 2))
+        if _screen_click():
+            # clickxy 在场：filter_ui.click 收屏幕坐标，别再减客户区原点
+            fu.click(x, y, main, delay=delay)
+            return
+        ox, oy = _client_origin(main)
+        fu.click(x - ox, y - oy, main, delay=delay)
+
+    click_rect_mc.__name__ = '_click_rect'
+    click_rect_mc.__doc__ = getattr(orig, '__doc__', None)
+    click_rect_mc._majorcommit = True
+    pp._click_rect = click_rect_mc
+    return True
+
+
+# ------------------------------------------------------------------ 弹层小动作
+def _chip_names(nodes):
+    try:
+        return [n for n, _r in (pp._chips(nodes) or [])]
+    except Exception:
+        return []
+
+
+def _open_picker(main, log):
+    """弹层已经开着就复用；否则点抽屉行上的「修改筛选专业」。
+
+    2026-12-07：原来这里自己写了一遍「点一下 → 0.7 秒 → 读 → 0.6 秒 → 读」，
+    预算不到 2 秒。实机（probe\\_open_picker_probe.py）量到弹层要点完 7.1 秒才
+    认得出来，于是设专业会随机报「点了『修改筛选专业』但弹层没认出来」。
+    改成直接用 profpick._open_picker（同一套判据，预算 9 秒 × 3 轮）。
+    """
+    try:
+        ok = bool(pp._open_picker(main, log))
+    except Exception as exc:
+        _say(log, '开专业弹层出错：%s' % exc)
+        return False
+    if not ok:
+        _say(log, '点了「修改筛选专业」但弹层没认出来')
+    return ok
+
+
+def _save(main, log):
+    """点弹层「确定」（补丁包装里已经先等 SETTLE 秒）。"""
+    if not getattr(pp._save_picker, '_majorcommit', False):
+        time.sleep(SETTLE)
+    try:
+        return bool(pp._save_picker(main, log))
+    except Exception as exc:
+        _say(log, '点弹层「确定」出错：%s' % exc)
+        return False
+
+
+def _toggle_off(main, name, log, nodes):
+    """点网格里已经选中的那一项 = 取消选中（真机实测：点已选项会取消）。"""
+    try:
+        pp._add_one(main, name, log, nodes=nodes)
+    except Exception as exc:
+        _say(log, '点网格取消「%s」出错：%s' % (name, exc))
+        return False
+    time.sleep(0.4)
+    after = _chip_names(pp._all(main))
+    ok = pp._norm(name) not in set(pp._norm(x) for x in after)
+    _say(log, '点网格取消「%s」：%s（现在已选 %s）'
+         % (name, '成功' if ok else '没反应', after))
+    return ok
+
+
+def _dummy_drop(main, last, want_n, log, nodes):
+    """最后一个芯片删不掉时的兜底：先加一个目标外的垫片，再把目标那个用 × 删掉。
+
+    2026-12-07 修两个空转点（probe\\_s3_loop.py / logs\\专业设置-20261207.log）：
+      1) 垫片**不能等于要删的那个**。原来只排除 want_n，结果「已选」只剩 1 个多余
+         专业时，垫片选的就是它自己 → 加自己、删自己，白转 16 轮（一趟 945.8s）。
+      2) 点了 × 要**核一次**它真的没了；没删掉就老实返回 False，别让上层以为成了。
+    """
+    cands = []
+    try:
+        cands += [n for n in pp._grid_items(nodes) if pp._norm(n) not in want_n
+                  and pp._norm(n) != pp._norm(last)]
+    except Exception:
+        pass
+    if not cands:
+        try:
+            cands += [n for n in list(pp._load_cache().keys())
+                      if pp._norm(n) not in want_n and pp._norm(n) != pp._norm(last)]
+        except Exception:
+            pass
+    for dummy in cands[:3]:
+        try:
+            if not pp._add_one(main, dummy, log, nodes=nodes):
+                continue
+        except Exception:
+            continue
+        time.sleep(0.4)
+        nodes2 = pp._all(main)
+        for c in (pp._chips(nodes2) or []):
+            if pp._norm(c[0]) == pp._norm(last):
+                if pp._remove(main, c, nodes2):
+                    pp._park()
+                    time.sleep(0.3)
+                    left = set(pp._norm(x[0])
+                               for x in (pp._chips(pp._all(main)) or []))
+                    if pp._norm(last) in left:
+                        _say(log, '垫片法：点了「%s」的 × 但它还在，不算成功' % last)
+                        return False
+                    _say(log, '垫片法：加了「%s」后把「%s」删掉了' % (dummy, last))
+                    return True
+        _say(log, '垫片法：加了「%s」但没找到「%s」的芯片' % (dummy, last))
+    return False
+
+
+def _align_to(main, want, log, tag=''):
+    """把弹层已选对齐成 want（只增删，不点确定）。返回对齐后的已选名字。
+
+    2026-12-07 改：**有位置就先加，满了就先删**（原来是「先把多余的删光，再加」）。
+    实机（probe\\_s3_loop.py，logs\\专业设置-20261207.log 04:18~04:33）：
+
+      · BOSS 的专业弹层**不允许「已选」被删空** —— 最后一个芯片的 × 点不动、点网格
+        取消也没反应（日志连着 15 行「点网格取消「历史学类」：没反应（现在已选
+        ['历史学类']）」）。
+      · 原来「先删后加」碰到「要把现有专业全换掉」必然撞上这条，于是掉进
+        `_dummy_drop` 垫片法；而垫片选的就是那个唯一的多余专业本身，
+        「加自己 → 删自己」空转到 16 轮打满，一趟目标对齐花了 **945.8 秒**。
+
+    交替做就不会卡：`len(cur) < MAX_MAJORS` 且还有缺项 → 先加（这样「已选」不会
+    只剩 1 颗，× 一直点得动）；满了或者没缺项 → 删一颗多余的。
+    唯一的死路是「只剩 1 颗且它是多余的」，而那时 want 必定还有缺项、位置也一定
+    有（1 < 5），所以上面第一条一定先命中 —— 垫片法实际上再也用不上了。
+
+    另外两个护栏：
+      · 每个专业**只尝试加一次**（加不上就记下来，不再把 14 个门类重扫一遍）；
+      · 连续 2 轮「已选」颗数没变就停手，绝不空转。
+    """
+    want_n = set(pp._norm(w) for w in want)
+    cap = int(getattr(pp, 'MAX_MAJORS', 5) or 5)
+    failed_add = set()
+    failed_del = set()
+    retry_add = set()
+    stall = 0
+    for _i in range(48):
+        nodes = pp._all(main)
+        cur = pp._chips(nodes) or []
+        have = set(pp._norm(c[0]) for c in cur)
+        extra = [c for c in cur if pp._norm(c[0]) not in want_n]
+        missing = [w for w in want if pp._norm(w) not in have]
+        if not extra and not missing:
+            break
+        n_before = len(cur)
+
+        # 2026-12-09 提速（用户原话「删一个加一个太慢，应该删掉所有的一次性加上去」）：
+        # 有多余项时**先集中删**，删不动/删到只剩一颗（且这颗不是目标）才开始加；
+        # 这样不会「删一颗→加一颗→再删一颗」来回切门类。只剩最后一颗且它就是
+        # 多余项时，仍按原规则先加后删（BOSS 不许把已选清空）。
+        want_in_cur = any(pp._norm(c[0]) in want_n for c in cur)
+        can_del_first = bool(extra) and (len(cur) > 1 or want_in_cur)
+
+        if can_del_first:
+            c = next((x for x in extra if pp._norm(x[0]) not in failed_del), None)
+            if c is None:
+                _say(log, '%s多余的 %s 都删不掉，停止对齐'
+                     % (tag, [x[0] for x in extra]))
+                break
+            if len(cur) > 1:
+                okdel = pp._remove(main, c, nodes)
+                if okdel:
+                    time.sleep(0.18)
+                else:
+                    failed_del.add(pp._norm(c[0]))
+                    _say(log, '%s「%s」的 × 点不着，换成点网格取消' % (tag, c[0]))
+                    if not _toggle_off(main, c[0], log, nodes):
+                        _say(log, '%s「%s」也取消不掉，停止对齐' % (tag, c[0]))
+                        break
+                pp._park()
+            else:
+                if not _toggle_off(main, c[0], log, nodes):
+                    if not _dummy_drop(main, c[0], want_n, log, nodes):
+                        _say(log, '%s最后一个「%s」弄不掉，停止对齐' % (tag, c[0]))
+                        break
+        elif missing and len(cur) < cap:
+            w = next((x for x in missing if pp._norm(x) not in failed_add), None)
+            if w is None:
+                _say(log, '%s还差 %s 但都加不上，停止对齐' % (tag, missing))
+                break
+            ok_add = pp._add_one(main, w, log, nodes=nodes)
+            if not ok_add and pp._norm(w) not in retry_add:
+                # 2026-12-13 实机（logs\专业设置-20261213.log 22:41:47）：弹层里
+                # 删完旧芯片后 _add_one 把 14 个门类全点了一遍也加不上「英语」
+                # （日志「门类都点过了」，31 秒白跑）；而同机手工从**空已选**加
+                # 同一个「英语」只要 5.4 秒 —— 是弹层内部布局/滚动脏了，不是专业
+                # 不存在。关掉弹层（取消，不保存）重开一次，再试同一个专业。
+                retry_add.add(pp._norm(w))
+                _say(log, '%s加不上「%s」→ 关掉弹层重开再试一次' % (tag, w))
+                try:
+                    pp._close_picker(main, False, log)
+                except Exception:
+                    pass
+                time.sleep(0.5)
+                if _open_picker(main, log):
+                    nodes = pp._all(main)
+                    ok_add = pp._add_one(main, w, log, nodes=nodes)
+            if not ok_add:
+                failed_add.add(pp._norm(w))
+                _say(log, '%s加不上「%s」（门类都点过了），不再重试' % (tag, w))
+            time.sleep(0.18)
+        elif extra:
+            c = next((x for x in extra if pp._norm(x[0]) not in failed_del), None)
+            if c is None:
+                _say(log, '%s多余的 %s 都删不掉，停止对齐'
+                     % (tag, [x[0] for x in extra]))
+                break
+            if len(cur) > 1:
+                if not pp._remove(main, c, nodes):
+                    failed_del.add(pp._norm(c[0]))
+                    _say(log, '%s「%s」的 × 点不着，换成点网格取消' % (tag, c[0]))
+                    if not _toggle_off(main, c[0], log, nodes):
+                        _say(log, '%s「%s」也取消不掉，停止对齐' % (tag, c[0]))
+                        break
+                pp._park()
+                time.sleep(0.18)
+            else:
+                if not _toggle_off(main, c[0], log, nodes):
+                    if not _dummy_drop(main, c[0], want_n, log, nodes):
+                        _say(log, '%s最后一个「%s」弄不掉，停止对齐' % (tag, c[0]))
+                        break
+        else:
+            _say(log, '%s已选 %d 颗已满（上限 %d），还差 %s —— 加不进去了，停止对齐'
+                 % (tag, len(cur), cap, missing))
+            break
+
+        n_after = len(pp._chips(pp._all(main)) or [])
+        if n_after != n_before:
+            stall = 0
+        else:
+            stall += 1
+            if stall >= 2:
+                _say(log, '%s连续 2 轮「已选」颗数没变，停止对齐（不再空转）'
+                     % (tag,))
+                break
+    return _chip_names(pp._all(main))
+
+
+def _pick_s1(main, want, want_n, log):
+    """两趟保存的中间态：必须「和现在不一样」，也「和目标不一样」，而且不能是空。"""
+    if len(want) >= 2:
+        return list(want[:-1])
+    cands = []
+    try:
+        cands = [n for n in pp._grid_items(pp._all(main)) if pp._norm(n) not in want_n]
+    except Exception:
+        cands = []
+    if not cands:
+        try:
+            cands = [n for n in list(pp._load_cache().keys())
+                     if pp._norm(n) not in want_n]
+        except Exception:
+            cands = []
+    if cands:
+        return [cands[0]]
+    _say(log, '找不到目标外的垫片，中间态只能试「空」（实测空选择存不进去，可能白点）')
+    return []
+
+
+# ------------------------------------------------------------------ 弹层保存
+def _wrap_save_picker(log):
+    """点弹层「确定」之前先等一拍。
+
+    2026-12-06 实测（QE 岗，阈值实验 N=3）：弹层里加完最后一个专业立刻点确定，
+    抽屉「专业」行只挂上 2 个 —— 最后一次选择还没落进 BOSS 的状态就提交了。
+    """
+    orig = getattr(pp, '_save_picker', None)
+    if orig is None or getattr(orig, '_majorcommit', False):
+        return False
+
+    def save_picker_mc(main, log=print):
+        time.sleep(SETTLE)
+        return orig(main, log)
+
+    save_picker_mc.__name__ = '_save_picker'
+    save_picker_mc.__doc__ = getattr(orig, '__doc__', None)
+    save_picker_mc._majorcommit = True
+    pp._save_picker = save_picker_mc
+    return True
+
+
+def _verify_after_save(main, want, want_n, log):
+    """存完重开弹层读一次「已选」，对不上就补齐再存（最多 3 轮）。
+
+    抽屉「专业」行会显示陈旧值（这正是本补丁要修的病），所以不能用它判「存没存上」；
+    重开弹层读已选是唯一能看出「确定丢没丢芯片」的地方。读的时候用「取消」关，
+    实测取消不动已选。
+
+    返回 `(ok, 真实已选)`：
+      · 对上了 → `(True, cur)`，cur 就是弹层里**真正**存着的那些；
+      · 弹层打不开 → `(True, None)`，交给外层条数核对；
+      · 三轮都没对上 → `(False, cur)`。
+
+    2026-12-07：以前只返回 bool，调用方把 `LAST['got']` 写成**存之前**那次
+    `_align_to` 的返回值 —— 实机（logs\\专业设置-20261207.log 04:17:14 / 04:17:19）
+    复核已经确认弹层是 `['阿拉伯语','殡葬服务类','天文学类']`，`LAST['got']` 却写着
+    `['自动化类','安全科学类','海洋科学类','儿科类','阿拉伯语']`。`_after_fix` 拿
+    `LAST['got']` 当重做的 names、当 `rep['picked']` 里的 `专业=`，记错账会直接
+    污染「勾 16 认 12」那类对账。现在改成用复核读到的真实值。
+    """
+    cur = None
+    for rnd in (1, 2, 3):
+        if not _open_picker(main, log):
+            _say(log, '复核：弹层打不开，跳过（交给外层条数核对）')
+            return True, None
+        time.sleep(0.6)
+        cur = _chip_names(pp._all(main))
+        cur_n = set(pp._norm(n) for n in cur)
+        if cur_n == want_n:
+            _say(log, '复核：弹层已选 = %s，和目标一致（确定没丢）' % cur)
+            try:
+                pp._close_picker(main, False, log)
+            except Exception:
+                pass
+            time.sleep(0.4)
+            return True, cur
+        _say(log, '复核第 %d 轮：弹层已选 %s ≠ 目标 %s —— 补齐后再存一次'
+             % (rnd, cur, want))
+        got = _align_to(main, want, log, '复核')
+        if set(pp._norm(x) for x in got) != want_n:
+            _say(log, '复核补齐没对上：%s' % got)
+            continue
+        if not _save(main, log):
+            _say(log, '复核补齐后点弹层「确定」失败')
+            return False, got
+        cur = got
+    _say(log, '复核三轮都没对上，按未存上处理')
+    return False, cur
+
+
+# ------------------------------------------------------------------ 主流程
+def _wrap_apply_majors(log):
+    orig = getattr(pp, 'apply_majors', None)
+    if orig is None or getattr(orig, '_majorcommit', False):
+        return False
+
+    def apply_majors_mc(main, names, log=print, dry=False):
+        raw = [str(n).strip() for n in (names or [])
+               if str(n).strip() not in pp.UNSET]
+        want = raw[:pp.MAX_MAJORS]
+        pp.LAST['dropped'] = raw[pp.MAX_MAJORS:]
+        if len(raw) > pp.MAX_MAJORS:
+            _say(log, '警告：方案给了 %d 个专业，BOSS 弹层上限 %d，后 %d 个不设：%s'
+                 % (len(raw), pp.MAX_MAJORS, len(raw) - pp.MAX_MAJORS,
+                    raw[pp.MAX_MAJORS:]))
+        if dry or not want:
+            return orig(main, names, log=log, dry=dry)
+        _maximize(main, log)
+        if not _open_picker(main, log):
+            return orig(main, names, log=log, dry=dry)     # 让原流程自己报
+        cur = _chip_names(pp._all(main))
+        cur_n = set(pp._norm(x) for x in cur)
+        want_n = set(pp._norm(w) for w in want)
+        _say(log, '本轮要设专业：%s；弹层现在：%s' % (want, cur or '空'))
+        t0 = time.time()
+
+        if cur_n == want_n:
+            # 2026-12-09 提速：弹层已选 == 目标时，原逻辑要「两趟保存」逼 BOSS
+            # 落盘（实测 60~190 秒）。这时线上筛选**可能**已经是这组专业（弹层芯片
+            # 就是从服务端读回来的），直接关弹层返回。
+            # 2026-12-09 晚（诊断包 132037-1506）：`apply_spec` 每岗先点「清除」，
+            # 而**清除不会清弹层已选**（见本文件开头实测），所以「弹层 == 目标」
+            # 完全可能只是上一轮/上一岗残留的芯片。跳过保存 → 外层确定只有 13 条，
+            # 专业 5 个全丢；后面的「重做」又走同一条快路，两轮 13→13 白点。
+            # 现在：只有 BOSS_MAJOR_SKIP_SAME=1 才走快路，重做/复核一律 _FORCE 两趟。
+            import os as _os
+            fast = (str(_os.environ.get("BOSS_MAJOR_SKIP_SAME", "0")).strip() == "1")
+            if fast and not _FORCE['on']:
+                _say(log, '弹层已选与目标一致 → 跳过重设（BOSS_MAJOR_SKIP_SAME=1；'
+                     '第一次省掉两趟保存，条数对不上时重做会强制两趟）')
+                try:
+                    pp._close_picker(main, False, log)
+                except Exception:
+                    pass
+                pp.LAST.update({'ok': True, 'why': '', 'got': cur})
+                return True, ''
+            # 净变化为零：直接点确定 BOSS 什么都不做 → 两趟保存
+            s1 = _pick_s1(main, want, want_n, log)
+            _say(log, '净变化为零 → 两趟保存：先存中间态 %s' % (s1,))
+            got1 = _align_to(main, s1, log, '第一趟')
+            ok1 = _save(main, log)
+            _say(log, '第一趟：已选 %s，弹层确定 %s' % (got1, ok1))
+            if not _open_picker(main, log):
+                why = '两趟保存时弹层重不开'
+                pp.LAST.update({'ok': False, 'why': why, 'got': []})
+                return False, why
+            chk = set(pp._norm(x) for x in _chip_names(pp._all(main)))
+            if chk != set(pp._norm(x) for x in s1):
+                _say(log, '第一趟没存上（重开弹层是 %s，不是 %s），第二趟可能白点'
+                     % (sorted(chk), s1))
+
+        got = _align_to(main, want, log, '目标')
+        ok = _save(main, log)
+        _say(log, '目标趟：已选 %s，弹层确定 %s，用时 %.1fs'
+             % (got, ok, time.time() - t0))
+        if not ok:
+            why = '弹层「确定」没点上（弹层没关掉，专业没保存）'
+            pp.LAST.update({'ok': False, 'why': why, 'got': got})
+            return False, why
+        vok, real = _verify_after_save(main, want, want_n, log)
+        if not vok:
+            why = '弹层确定后复核没对上（确定丢了芯片）'
+            pp.LAST.update({'ok': False, 'why': why, 'got': real or got})
+            return False, why
+        pp.LAST.update({'ok': True, 'why': '', 'got': real or got})
+        _say(log, '专业设好：%s' % (real or got))
+        return True, ''
+
+    apply_majors_mc.__name__ = 'apply_majors'
+    apply_majors_mc.__doc__ = getattr(orig, '__doc__', None)
+    apply_majors_mc._majorcommit = True
+    pp.apply_majors = apply_majors_mc
+    return True
+
+
+# ------------------------------------------------------------------ 严口径核账
+def _redo_majors(main, names, log):
+    """重开抽屉 → 重设专业（走两趟保存）→ 外层确定。"""
+    try:
+        if not fu.open_drawer(main):
+            return False, '重试时抽屉打不开'
+    except Exception as exc:
+        return False, '重试时抽屉打不开：%s' % exc
+    try:
+        _FORCE['on'] = True
+        ok, why = pp.apply_majors(main, names, log=log, dry=False)
+    except Exception as exc:
+        return False, '重试时专业弹层出错：%s' % exc
+    finally:
+        _FORCE['on'] = False
+    if not ok:
+        return False, '重试时专业没设上：%s' % why
+    _REDO['on'] = True
+    try:
+        ok2, why2 = fu.confirm_ex(main, log=log)
+    except Exception as exc:
+        return False, '重试时外层确定出错：%s' % exc
+    finally:
+        _REDO['on'] = False
+    return ok2, (why2 or why)
+
+
+def _after_fix(rep, wanted, base_n, prof_n, count, log):
+    """profpick 记账之后核一遍：工具栏认的条数对不对得上账。"""
+    if not isinstance(count, int):
+        return
+    expect = base_n + prof_n
+    short = expect - count
+    if short <= 0:
+        if not _SEEN['counted']:
+            _SEEN['counted'] = True
+            _say(log, '本机确认：BOSS 把专业算进「筛选·N」（%d 非专业 + %d 专业 = %d 条）'
+                 % (base_n, prof_n, count))
+        return
+    if pp.LAST.get('ok') is not True:
+        return                      # 弹层那边已判失败，profpick 已如实记账
+    try:
+        # 同一组才核：LAST 的 req 与本次 wanted 对不上 = 串岗账，不重做
+        _req = set(pp._norm(str(x)) for x in (pp.LAST.get('req') or []))
+        if _req != set(pp._norm(str(x)) for x in wanted):
+            return
+    except Exception:
+        return
+    _say(log, '账上 %d 条非专业 + %d 个专业，工具栏只认 %s 条 —— 专业这次没提交'
+         % (base_n, prof_n, count))
+    if short > prof_n:
+        _say(log, '差 %d 条，比专业 %d 个还多 —— 不像是专业没提交，只记账不重做'
+             % (short, prof_n))
+        return
+    if not _strict_on() or not _retry_on():
+        return
+    if not _SEEN['counted']:
+        if not _SEEN['warned']:
+            _SEEN['warned'] = True
+            _say(log, '这台机器还没见过「专业算进条数」，先只告警不重做（免得白点）')
+        return
+    names = [str(x).strip() for x in (pp.LAST.get('got') or wanted or [])
+             if str(x).strip() and str(x).strip() not in pp.UNSET]
+    if not names:
+        return
+    main = fu.find_main()
+    if not main:
+        _say(log, '找不到 BOSS 主窗口，不重做')
+        return
+    base = [p for p in (rep.get('picked') or [])
+            if not str(p).startswith('专业=')]
+    last_cnt = count
+    for rnd in range(1, RETRIES + 1):
+        ok2, why2 = _redo_majors(main, names, log)
+        after2 = _count(main)
+        _say(log, '第 %d 轮重做：ok=%s why=%r；工具栏 %s → %s 条（期望 %d）'
+             % (rnd, ok2, why2, last_cnt, after2, expect))
+        if after2 is not None:
+            last_cnt = after2
+        if after2 is not None and after2 >= expect:
+            got = [str(x) for x in (pp.LAST.get('got') or names)]
+            rep['picked'] = base + ['专业=%s' % g for g in got]
+            rep['count'] = after2
+            rep.pop('prof_error', None)
+            _say(log, '重做后专业提交了：账上补回 %d 个专业，工具栏 %s 条'
+                 % (len(got), after2))
+            return
+    pp.LAST['ok'] = False
+    pp.LAST['why'] = ('外层确定后工具栏只认 %s 条（账上 %d 非专业 + %d 专业），'
+                      '重做 %d 轮仍没提交' % (last_cnt, base_n, prof_n, RETRIES))
+    rep['picked'] = base
+    rep['count'] = last_cnt
+    rep['prof_error'] = pp.LAST['why']
+    _say(log, '专业按未设记账：%s' % pp.LAST['why'])
+
+
+def _wrap_fix_picked(log):
+    """盯 profpick 的「按工具栏口径记账」兜底。
+
+    `profpick._fix_picked_after_apply` 在「账上专业数 - 工具栏条数 == 专业个数」时
+    会把专业从 `rep['picked']` 里剥掉，理由是「BOSS 某些版本不把专业算进筛选·N」。
+    本机实测 BOSS **是**算的（12 条非专业 + 4 个专业 = 16 条），所以剥掉 = 专业没提交，
+    而原逻辑会悄悄按「没设」继续跑 —— 操作者看到的就是「选了专业但上面显示不出来」。
+    这里在它记账前后各看一眼：条数对不上且缺口不超过专业个数，就重做。
+    """
+    orig = getattr(pp, '_fix_picked_after_apply', None)
+    if orig is None or getattr(orig, '_majorcommit', False):
+        return False
+
+    def fix_mc(rep, wanted, dry, log=print):
+        base_n = prof_n = None
+        count = None
+        if isinstance(rep, dict) and not dry:
+            picked = rep.get('picked')
+            if isinstance(picked, list):
+                base_n = len([p for p in picked if not str(p).startswith('专业=')])
+                prof_n = len(picked) - base_n
+            cnt = rep.get('count')
+            if isinstance(cnt, int):
+                count = cnt
+        out = orig(rep, wanted, dry, log)
+        try:
+            if prof_n and base_n is not None and not dry:
+                _after_fix(rep, wanted, base_n, prof_n, count, log)
+        except Exception as exc:
+            _say(log, '核「专业有没有真提交」出错（不影响本岗）：%s' % exc)
+        return out
+
+    fix_mc.__name__ = '_fix_picked_after_apply'
+    fix_mc.__doc__ = getattr(orig, '__doc__', None)
+    fix_mc._majorcommit = True
+    pp._fix_picked_after_apply = fix_mc
+    return True
+
+
+# ------------------------------------------------------------------ 外层确定后核对
+def _tidy(main, log):
+    """页脚被浮层挡住时，先把已知的浮层（提示条 / 升级卡片）收拾掉。"""
+    out = []
+    for name, fn in (('提示条', fu.dismiss_toast), ('升级卡片', fu.dismiss_upgrade_card)):
+        try:
+            out.append('%s=%s' % (name, fn(main)))
+        except Exception as exc:
+            out.append('%s 出错 %s' % (name, exc))
+    _say(log, '收拾浮层：%s' % '；'.join(out))
+
+
+def _confirm_majors_ok(want):
+    """本次 confirm 的专业证据：同一组 req + 弹层完整确认。
+
+    返回 'picker' / 'inline' / ''（证据不足）。串岗的 LAST（req 不是本岗
+    这一组）、部分成功、丢失都返回 ''，调用方不得据此放行或记成已设。
+    """
+    try:
+        if not want:
+            return ''
+        nset = lambda xs: set(pp._norm(str(x)) for x in xs)
+        if nset(pp.LAST.get('req') or []) != nset(want):
+            return ''
+        mode = pp.LAST.get('mode')
+        if mode == 'picker':
+            if pp.LAST.get('ok') is not True:
+                return ''
+            if nset(pp.LAST.get('got') or []) != nset(want):
+                return ''          # missing / partial / lost
+            return 'picker'
+        if mode == 'inline':
+            return 'inline'
+    except Exception:
+        pass
+    return ''
+
+
+def _wrap_confirm_ex(log):
+    orig = getattr(fu, 'confirm_ex', None)
+    if orig is None or getattr(orig, '_majorcommit', False):
+        return False
+
+    def _redo(main, names):
+        """重开抽屉 → 重设专业（含两趟保存）→ 外层确定。"""
+        try:
+            if not fu.open_drawer(main):
+                return False, '重试时抽屉打不开'
+        except Exception as exc:
+            return False, '重试时抽屉打不开：%s' % exc
+        try:
+            _FORCE['on'] = True
+            ok, why = pp.apply_majors(main, names, log=log, dry=False)
+        except Exception as exc:
+            ok, why = False, '重试时专业弹层出错：%s' % exc
+        finally:
+            _FORCE['on'] = False
+        if not ok:
+            return False, '重试时专业没设上：%s' % why
+        try:
+            ok2, why2 = orig(main, log=log)
+        except Exception as exc:
+            ok2, why2 = False, '重试时外层确定出错：%s' % exc
+        return ok2, (why2 or why)
+
+    def confirm_ex_mc(main=None, *a, **k):
+        main = main or fu.find_main()
+        names = (pp.ST.get('names') or [])
+        want = [str(n).strip() for n in names if str(n).strip() not in pp.UNSET]
+        if not want or _REDO['on']:
+            return orig(main, *a, **k)
+        # 2026-12-07：本进程已经证明「工具栏条数读不到」时，before 那一次不读了。
+        # 实测一次 chip_count 要 9.51 秒（冻结原函数读一遍 doc() + chip_probe 再读
+        # 一遍，doc() 本身 6.7 秒），before/after 两读就是 19 秒；而在这个客户端上
+        # 这两个数都是废的。after 照旧读一次 —— 万一客户端改回带条数，能立刻发现。
+        # 2026-12-09：读得出来也别每岗读 before —— 它只用来打「18 → 13」这一行，
+        # 正确性靠 after 与 _after_fix 的账。本进程第一次读一次留档，之后只读 after。
+        before = None
+        if _COUNT_OK['usable'] and not _SEEN.get('before_read'):
+            _SEEN['before_read'] = True
+            before = _count(main)
+        ok, why = orig(main, *a, **k)
+        if not ok and _tidy_on() and ('盖住' in str(why) or '浮层' in str(why)):
+            _say(log, '外层确定被浮层挡住：%s —— 先收拾浮层再点一次' % why)
+            _tidy(main, log)
+            time.sleep(0.8)
+            ok, why = orig(main, *a, **k)
+        if not ok:
+            return ok, why
+        mode = _confirm_majors_ok(want)
+        if not mode:
+            _say(log, '专业确认证据不足（同一组/部分成功/未执行）—— '
+                 '不拿工具栏条数下结论，按未设记账、其余条件继续')
+            return ok, why
+        after = _count(main)
+        if after is None:
+            _say(log, '外层确定 ok=%s why=%r；工具栏条数**读不到**'
+                 '（这个客户端版本徽标不带数字）—— 不拿条数当判据，'
+                 '专业是否提交以弹层内存后复核为准（方案专业 %d 个：%s）'
+                 % (ok, why, len(want), want))
+            return ok, why
+        if before is None:
+            _say(log, '外层确定 ok=%s why=%r；工具栏条件数 %s 条（方案专业 %d 个：%s；'
+                 '本进程不再每岗读 before，省约 7~9 秒）'
+                 % (ok, why, after, len(want), want))
+        else:
+            _say(log, '外层确定 ok=%s why=%r；工具栏条件数 %s → %s（方案专业 %d 个：%s）'
+                 % (ok, why, before, after, len(want), want))
+        if not ok:
+            return ok, why
+        if after >= len(want):
+            return ok, why
+        if mode == 'picker' and not _SEEN['counted']:
+            # 本机还没证实「专业计入筛选·N」：条数含关键词等，不能当专业数；
+            # 以本次弹层复核为准，不按总条数重做/判死。
+            _say(log, '本机尚未证实专业计入「筛选·N」—— 以本次弹层复核为准，'
+                 '不按工具栏总条数重做')
+            return ok, why
+        now = time.time()
+        if now - _VERIFY['last'] < _DEDUPE:
+            return ok, why
+        _VERIFY['last'] = now
+        _say(log, '工具栏只认 %s 条，比方案专业 %d 个还少 —— 专业很可能没提交'
+             % (after, len(want)))
+        if not _retry_on():
+            pp.LAST['ok'] = False
+            pp.LAST['why'] = ('外层确定后工具栏只认 %s 条（方案专业 %d 个），专业没提交'
+                              % (after, len(want)))
+            _say(log, '专业按未设记账：%s' % pp.LAST['why'])
+            return ok, why
+        cur_cnt = after
+        for rnd in range(1, RETRIES + 1):
+            ok2, why2 = _redo(main, names)
+            after2 = _count(main)
+            _say(log, '第 %d 轮重做：ok=%s why=%r；工具栏条件数 %s → %s'
+                 % (rnd, ok2, why2, cur_cnt, after2))
+            if after2 is not None and after2 >= len(want):
+                _say(log, '重做后专业提交了（工具栏 %s 条）' % after2)
+                return ok, why
+            cur_cnt = after2 if after2 is not None else cur_cnt
+        pp.LAST['ok'] = False
+        pp.LAST['why'] = ('外层确定后工具栏只认 %s 条（方案专业 %d 个），'
+                          '重做 %d 轮后仍是 %s 条 —— 专业没提交'
+                          % (after, len(want), RETRIES, cur_cnt))
+        _say(log, '专业按未设记账：%s' % pp.LAST['why'])
+        return ok, why
+
+    confirm_ex_mc.__name__ = 'confirm_ex'
+    confirm_ex_mc.__doc__ = getattr(orig, '__doc__', None)
+    confirm_ex_mc._majorcommit = True
+    fu.confirm_ex = confirm_ex_mc
+    return True
+
+
+# ------------------------------------------------------------------ 装
+def install(log=print):
+    if not _on():
+        pu.say(log, '%s BOSS_MAJORCOMMIT=0：本补丁不装' % MARK)
+        return False
+    if pp is None:
+        pu.say(log, '%s 找不到 profpick，不装（不影响跑批）' % MARK)
+        return False
+    if not getattr(fu, '_profpick_installed', False):
+        pu.say(log, '%s profpick 没装（BOSS_PROFPICK=0？），本补丁跟着不装' % MARK)
+        return False
+    if getattr(fu, '_majorcommit_installed', False):
+        return True
+
+    done = []
+    for fn, label in ((_wrap_click_rect, '点击按客户区坐标换算'),
+                      (_wrap_drawer_majors, '抽屉「专业」行只认真专业'),
+                      (_wrap_save_picker, '弹层确定前等 %.1fs' % SETTLE),
+                      (_wrap_apply_majors, '净变化为零走两趟保存 + 存后复核'),
+                      (_wrap_confirm_ex, '外层确定后核工具栏条数'),
+                      (_wrap_fix_picked, '对账后严核「专业有没有真提交」')):
+        try:
+            if fn(log):
+                done.append(label)
+        except Exception as exc:
+            _say(log, '挂「%s」失败：%s' % (label, exc))
+
+    fu._majorcommit_installed = True
+    _say(log, '已装：%s（重试 %s，收拾浮层 %s，严核 %s；日志 logs\\专业设置-*.log；'
+              'BOSS_MAJORCOMMIT=0 可关）'
+         % ('；'.join(done) or '无', '开' if _retry_on() else '关',
+            '开' if _tidy_on() else '关', '开' if _strict_on() else '关'))
+    return bool(done)

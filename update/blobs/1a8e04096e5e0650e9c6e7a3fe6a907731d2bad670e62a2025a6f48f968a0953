@@ -1,0 +1,446 @@
+# -*- coding: utf-8 -*-
+"""onlinecal.py —— 在线简历「抽样校准」+ 独立一页。
+
+操作者原话（2026-12-04）：
+    「如果有在线简历大规模无人放行，可以点一两个人进行在线查看，
+      然后把这个校准的也单独放一页出来，当然速度要快。」
+
+背景
+----
+`postguard._zerohit_rescue`（2026-11-29）在「一整页卡片 0 放行」时，会把整页
+（最多 10 人）逐个点开在线简历读全文复判；最坏 1~2 分钟才翻页。词表深技术词
+（谐振腔调试 / Nd:YAG / KTP倍频…）在卡片上根本不出现，整页读也救不回来时，
+时间全花在「证明没人匹配」上。
+
+本补丁只改「补读多少人」，不改判定
+----------------------------------
+· 默认每页只抽 2 人（`BOSS_ZEROHIT_SAMPLE` / 本页设置可改），点开在线简历读全文，
+  用原版同一套 `_verdict_one` 复判；抽到的人放行就在原流程里照常打招呼。
+· 抽样没救回来就立刻翻页，不再把整页读完；连续 `BOSS_ZEROHIT_PAGES` 页没救回来，
+  这一岗停止补读（延续原逻辑）。
+· `BOSS_ZEROHIT_SAMPLE=0` 或 `all` = 退回旧的整页复判；`BOSS_ZEROHIT_RESCUE=0`
+  整条关。判定、词表、need/must、阈值、次数、点击节奏一个字没动。
+· 每次抽样写一行 `logs/onlinecal.jsonl`（岗位/本页人数/抽了几人/读了几份/放行几人/
+  耗时/每个人结论），给「③ 简历校准」页读；不写简历正文、不写联系方式。
+
+页面
+----
+岗位设置子页签第三页「③ 简历校准」：
+· 看本批/历史抽样：零放行页数、抽样人数、放行人数、总耗时、最近记录；
+· 改「每页抽几人」（1~5）和启用开关，保存到 `logs/onlinecal.json`（改前 .bak）；
+· 只读日志与本地设置，不碰 BOSS 窗口、不触发点击。
+"""
+import io
+import json
+import os
+import sys
+import threading
+import time
+
+_LOCK = threading.Lock()
+_DEFAULT = {"on": True, "sample": 2}
+_MAX_SAMPLE = 5
+_OFF = ("0", "false", "no", "off")
+
+
+def _base():
+    return os.environ.get("BOSS_APPDIR") or os.getcwd()
+
+
+def _logs():
+    d = os.path.join(_base(), "logs")
+    try:
+        os.makedirs(d)
+    except Exception:
+        pass
+    return d
+
+
+def settings_path():
+    return os.path.join(_logs(), "onlinecal.json")
+
+
+def log_path():
+    return os.path.join(_logs(), "onlinecal.jsonl")
+
+
+def _env_sample():
+    raw = os.environ.get("BOSS_ZEROHIT_SAMPLE")
+    if raw is None or str(raw).strip() == "":
+        return None
+    s = str(raw).strip().lower()
+    if s in ("all", "full", "page", "-1"):
+        return 0
+    try:
+        return max(0, min(_MAX_SAMPLE, int(float(s))))
+    except Exception:
+        return None
+
+
+def load_settings():
+    data = dict(_DEFAULT)
+    try:
+        with io.open(settings_path(), encoding="utf-8") as fh:
+            got = json.load(fh)
+        if isinstance(got, dict):
+            if "on" in got:
+                data["on"] = bool(got.get("on"))
+            if "sample" in got:
+                data["sample"] = max(0, min(_MAX_SAMPLE, int(got.get("sample"))))
+    except Exception:
+        pass
+    return data
+
+
+def save_settings(on, sample):
+    """写本地设置；已有文件先 .bak。返回实际写入的 dict。"""
+    data = {"on": bool(on),
+            "sample": max(0, min(_MAX_SAMPLE, int(sample)))}
+    p = settings_path()
+    try:
+        if os.path.isfile(p):
+            bak = p + ".bak_" + time.strftime("%Y%m%d_%H%M%S")
+            try:
+                with io.open(p, "rb") as src, io.open(bak, "wb") as dst:
+                    dst.write(src.read())
+            except Exception:
+                pass
+        tmp = p + ".tmp"
+        with io.open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.replace(tmp, p)
+    except Exception:
+        pass
+    return data
+
+
+def on():
+    """抽样校准是否启用（环境变量优先，然后本地设置）。"""
+    if os.environ.get("BOSS_ZEROHIT_RESCUE", "1").strip().lower() in _OFF:
+        return False
+    try:
+        return bool(load_settings().get("on", True))
+    except Exception:
+        return True
+
+
+def sample_n():
+    """每页抽几个人：环境变量 > 本地设置 > 2。0 = 旧整页复判。"""
+    env = _env_sample()
+    if env is not None:
+        return env
+    try:
+        return max(0, min(_MAX_SAMPLE, int(load_settings().get("sample", 2))))
+    except Exception:
+        return 2
+
+
+def record(rec):
+    """追加一行校准记录（线程安全）。rec 里不要放简历正文/联系方式。"""
+    try:
+        row = dict(rec or {})
+        row.setdefault("ts", time.strftime("%Y-%m-%d %H:%M:%S"))
+        line = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+        with _LOCK:
+            with io.open(log_path(), "a", encoding="utf-8", newline="\n") as fh:
+                fh.write(line + "\n")
+        return True
+    except Exception:
+        return False
+
+
+def recent(n=30):
+    """最近 n 条，新的在后。文件不存在返回 []。"""
+    try:
+        with io.open(log_path(), encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+        out = []
+        for line in lines[-max(1, int(n)):]:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append(json.loads(line))
+            except Exception:
+                continue
+        return out
+    except Exception:
+        return []
+
+
+def stats(n=200):
+    rows = recent(n)
+    out = {"pages": len(rows), "sampled": 0, "viewed": 0, "read": 0,
+           "passed": 0, "secs": 0.0}
+    for r in rows:
+        try:
+            out["sampled"] += int(r.get("sample") or 0)
+            out["viewed"] += int(r.get("viewed") or 0)
+            out["read"] += int(r.get("read") or 0)
+            out["passed"] += int(r.get("passed") or 0)
+            out["secs"] += float(r.get("elapsed") or 0)
+        except Exception:
+            continue
+    return out
+
+
+# ---------------------------------------------------------------- UI
+
+def _arm_page(app, scale=1.5, log=print):
+    """岗位设置子 Notebook 加第三页「简历校准」（幂等）。"""
+    import tkinter as tk
+    from tkinter import ttk
+
+    sub = getattr(app, "_fp_sub", None)
+    if sub is None:
+        return False
+    page = getattr(app, "_onlinecal_page", None)
+    try:
+        if page is not None and page.winfo_exists():
+            return False
+    except Exception:
+        page = None
+    if page is not None:
+        return False
+
+    try:
+        page = ttk.Frame(sub)
+        sub.add(page, text="  ③ 简历校准  ")
+    except Exception as exc:
+        log("[校准] 第三页没加上：%s" % exc)
+        return False
+    app._onlinecal_page = page
+
+    pad = int(8 * (scale or 1.5))
+    page.configure(padding=(pad, pad, pad, pad))
+
+    tk.Label(page, text="在线简历抽样校准（卡片 0 放行时才看全文）",
+             font=("Microsoft YaHei UI", 12, "bold"), anchor="w").pack(
+        fill="x", pady=(0, 2))
+    tk.Label(page,
+             text=("卡片上读不到深技术词时，原来会把整页 10 个人逐个点开读全文，"
+                   "最坏 1~2 分钟才翻页。现在每页只抽 1~2 人点开在线简历，"
+                   "用同一套词/必要条件/排除词复判；抽到就按原流程打招呼，"
+                   "抽不到就立刻翻页。判定口径、阈值、次数、点击节奏都没改。"),
+             font=("Microsoft YaHei UI", 9), fg="#555", justify="left",
+             wraplength=int(620 * (scale or 1.5)), anchor="w").pack(
+        fill="x", pady=(0, pad))
+
+    cfg = load_settings()
+    var_on = tk.BooleanVar(value=bool(cfg.get("on", True)))
+    var_n = tk.StringVar(value=str(int(cfg.get("sample", 2))))
+
+    bar = ttk.Frame(page)
+    bar.pack(fill="x", pady=(0, 4))
+    chk = ttk.Checkbutton(bar, text="启用抽样校准", variable=var_on)
+    chk.pack(side="left")
+    ttk.Label(bar, text="   每页抽").pack(side="left")
+    spn = ttk.Spinbox(bar, from_=1, to=_MAX_SAMPLE, width=3,
+                      textvariable=var_n, justify="center")
+    spn.pack(side="left", padx=(2, 2))
+    ttk.Label(bar, text="人看在线简历（0=旧整页复判，只能改环境变量）").pack(
+        side="left")
+    btn_save = ttk.Button(bar, text="保存")
+    btn_save.pack(side="left", padx=(8, 2))
+    btn_refresh = ttk.Button(bar, text="刷新")
+    btn_refresh.pack(side="left", padx=(2, 0))
+
+    status = tk.Label(page, text="", font=("Microsoft YaHei UI", 9),
+                      fg="#1d4ed8", anchor="w")
+    status.pack(fill="x", pady=(0, 2))
+
+    stat = tk.Label(page, text="", font=("Microsoft YaHei UI", 10, "bold"),
+                    fg="#111", anchor="w")
+    stat.pack(fill="x", pady=(2, 4))
+
+    wrap = ttk.Frame(page)
+    wrap.pack(fill="both", expand=True)
+    cols = ("time", "post", "cards", "sample", "passed", "elapsed", "note")
+    tree = ttk.Treeview(wrap, columns=cols, show="headings", height=9)
+    heads = (("time", "时间", 118), ("post", "岗位", 240),
+             ("cards", "本页人数", 64), ("sample", "抽样", 52),
+             ("passed", "放行", 52), ("elapsed", "耗时(s)", 64),
+             ("note", "结论/说明", 220))
+    for key, text, width in heads:
+        tree.heading(key, text=text)
+        tree.column(key, width=int(width * (scale or 1.5) / 1.5),
+                    anchor="center" if key != "post" and key != "note" else "w",
+                    stretch=(key in ("post", "note")))
+    sb = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
+    tree.configure(yscrollcommand=sb.set)
+    tree.pack(side="left", fill="both", expand=True)
+    sb.pack(side="right", fill="y")
+
+    detail = tk.Text(page, height=5, wrap="word",
+                     font=("Microsoft YaHei UI", 9), fg="#333",
+                     relief="flat", borderwidth=1, bg="#fbfcff")
+    detail.pack(fill="x", pady=(4, 0))
+    detail.configure(state="disabled")
+
+    state = {"recs": []}
+
+    def _note(r):
+        items = r.get("items") or []
+        ok = [str(it.get("name") or "?") for it in items if it.get("ok")]
+        if ok:
+            return "放行：" + "、".join(ok[:4])
+        why = ""
+        for it in items:
+            w = str(it.get("why") or "")
+            if w:
+                why = w
+                break
+        sample = int(r.get("sample") or 0)
+        cards = int(r.get("cards") or 0)
+        if sample < cards:
+            return "抽样未救回；本页余 %d 人没看" % max(0, cards - sample)
+        return ("未救回" + ("：" + why[:40] if why else ""))
+
+    def show_detail(_e=None):
+        sel = tree.selection()
+        if not sel:
+            return
+        try:
+            r = state["recs"][int(sel[0])]
+        except Exception:
+            return
+        lines = ["%s ｜ %s ｜ 本页 %s 人，抽 %s 人，读正文 %s 份，放行 %s 人，%.1f 秒"
+                 % (r.get("ts", ""), r.get("post", ""), r.get("cards", ""),
+                    r.get("sample", ""), r.get("read", ""),
+                    r.get("passed", ""), float(r.get("elapsed") or 0))]
+        for it in (r.get("items") or []):
+            lines.append("· %s：%s%s"
+                         % (it.get("name") or "?",
+                            "放行" if it.get("ok") else "未放行",
+                            ("（%s）" % it.get("why")) if it.get("why") else ""))
+        detail.configure(state="normal")
+        detail.delete("1.0", "end")
+        detail.insert("1.0", "\n".join(lines))
+        detail.configure(state="disabled")
+
+    def refresh():
+        rows = recent(30)
+        state["recs"] = rows
+        try:
+            tree.delete(*tree.get_children())
+        except Exception:
+            pass
+        for i, r in enumerate(reversed(rows)):
+            tree.insert("", "end", iid=str(len(rows) - 1 - i),
+                        values=(r.get("ts", ""), r.get("post", ""),
+                                r.get("cards", ""), r.get("sample", ""),
+                                r.get("passed", ""),
+                                "%.1f" % float(r.get("elapsed") or 0),
+                                _note(r)))
+        s = stats()
+        stat.configure(
+            text=("累计（最近 %d 页）：零放行页 %d ｜ 抽样 %d 人 ｜ 读正文 %d 份 ｜ "
+                  "放行 %d 人 ｜ 抽样总耗时 %.1f 秒"
+                  % (s["pages"], s["pages"], s["sampled"], s["read"],
+                     s["passed"], s["secs"])))
+        try:
+            tree.selection_set(tree.get_children()[0])
+            show_detail()
+        except Exception:
+            pass
+
+    def do_save():
+        try:
+            n = int(float(var_n.get()))
+        except Exception:
+            n = 2
+        n = max(1, min(_MAX_SAMPLE, n))
+        var_n.set(str(n))
+        got = save_settings(bool(var_on.get()), n)
+        status.configure(text="已保存：%s，每页抽 %d 人（立即生效，不用重启）"
+                              % ("启用" if got["on"] else "停用", got["sample"]))
+        refresh()
+
+    def tick():
+        try:
+            if page.winfo_exists() and page.winfo_ismapped():
+                refresh()
+        except Exception:
+            return
+        try:
+            page.after(2000, tick)
+        except Exception:
+            pass
+
+    tree.bind("<<TreeviewSelect>>", show_detail, add="+")
+    btn_save.configure(command=do_save)
+    btn_refresh.configure(command=refresh)
+    refresh()
+    page.after(1500, tick)
+
+    # Ctrl+3 直接切到校准页（Ctrl+1/2 由 fpui 管）
+    try:
+        idx = sub.index(page)
+        app.root.bind_all(
+            "<Control-Key-3>",
+            lambda e: (sub.select(idx) if sub.winfo_ismapped() else None),
+            add="+")
+    except Exception:
+        pass
+    try:
+        log("[校准] 第三页已装上：每页抽 %d 人（%s）"
+            % (sample_n(), "启用" if on() else "停用"))
+    except Exception:
+        pass
+    return True
+
+
+def install(log=print):
+    """把「③ 简历校准」挂到岗位设置子 Notebook（不碰判定/点击）。"""
+    from rpa_replica import ui_theme
+
+    if getattr(ui_theme, "_onlinecal_wrapped", False):
+        return False
+    orig = ui_theme.apply
+
+    def apply3(root, scale=1.0, *a, **k):
+        out = orig(root, scale, *a, **k)
+        try:
+            mod = sys.modules.get("__main__")
+            cls = getattr(mod, "BossGreetApp", None) if mod is not None else None
+            if cls is not None and not getattr(cls, "_onlinecal", False):
+                base = getattr(cls, "_sync_nav", None)
+                if base is not None:
+                    def sync_nav(self, *a, **k):
+                        res = base(self, *a, **k)
+                        try:
+                            _arm_page(self, scale or 1.5, log=log)
+                        except Exception as exc:
+                            log("[校准] 第三页没装上（不影响跑批）：%s" % exc)
+                        return res
+
+                    sync_nav.__name__ = "_sync_nav"
+                    sync_nav.__doc__ = getattr(base, "__doc__", None)
+                    cls._sync_nav = sync_nav
+                # 首屏若已停在岗位设置，_sync_nav 可能早于 _fp_sub 建好；
+                # 构造完再补一次（幂等，不抢焦点）。
+                base_init = getattr(cls, "__init__", None)
+                if base_init is not None:
+                    def init2(self, *a, **k):
+                        res = base_init(self, *a, **k)
+                        try:
+                            self.root.after(
+                                1200,
+                                lambda: _arm_page(self, scale or 1.5, log=log))
+                        except Exception:
+                            pass
+                        return res
+
+                    init2.__name__ = "__init__"
+                    init2.__doc__ = getattr(base_init, "__doc__", None)
+                    cls.__init__ = init2
+                cls._onlinecal = True
+        except Exception as exc:
+            log("[校准] UI 挂钩失败（不影响跑批）：%s" % exc)
+        return out
+
+    apply3.__name__ = "apply"
+    ui_theme.apply = apply3
+    ui_theme._onlinecal_wrapped = True
+    return True

@@ -1,0 +1,103 @@
+# -*- coding: utf-8 -*-
+"""watchfast.py —— 卡片刚读出来过，就别再跑截屏/OCR 那套（2026-11-28）。
+
+外部清单原话
+------------
+    「白屏看门狗在近期 UIA 读树成功时直接跳过截屏像素统计」
+    （验收口径：「白屏检测耗时是否从 82 秒骤降到个位数」）
+
+证据
+----
+11-27 的日志里「[白屏检测] … 耗时=82秒」这类行出现在 UIA 读不到字的时段，走的正是
+`scene.captcha_visual` 里那条「UIA 读不出才跑 OCR」的兜底：一次 `_vision()` 抓窗+识别
+要按秒算，卡在重试里就更久。反过来，**只要最近几秒内卡片还读得出来，页面就不可能是
+白屏/验证页** —— 这是零风险的短路条件。
+
+补丁：
+① 包 `GreetRunner._cards`：一次读出 ≥3 张卡 → 记 `STATE['ok_at'] = now`。
+② 包 `scene.captcha_visual(hwnd, max_age)`：如果 `now - ok_at <= BOSS_WATCH_FAST`（默认 3 秒），
+   直接返回 `(False, "")`（= 画面正常，不是验证页），一次像素都不抓。
+③ 只在「真的要判」的那一刻短路；`max_age`、缓存、OCR 判据全部沿用原版。
+
+不碰：白屏判定逻辑、F5/重启链路、验证码处理（这里只是「判定不是验证页」，从不点验证码）。
+回滚：删 "watchfast"，或 BOSS_WATCH_FAST=0。
+"""
+import os
+import time
+
+STATE = {"ok_at": 0.0, "skips": 0}
+
+
+def _on(name, default="1"):
+    return str(os.environ.get(name, default)).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _window():
+    try:
+        v = float(os.environ.get("BOSS_WATCH_FAST", "3") or 3)
+    except Exception:
+        v = 3.0
+    return max(0.0, v)
+
+
+def install(log=print):
+    try:
+        from . import boss_greet as bg, scene
+    except Exception as exc:
+        log("[白屏快路] 装不上（不影响跑批）：%s" % exc)
+        return False
+    if not _on("BOSS_WATCH_FAST"):
+        log("[白屏快路] BOSS_WATCH_FAST=0，本次不短路")
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None or getattr(cls, "_wf_installed", False):
+        return True
+
+    glog = getattr(bg, "log", None)
+
+    def _say(level, fmt, *a):
+        for fn in (getattr(glog, level, None), getattr(glog, "info", None), log):
+            try:
+                if callable(fn):
+                    fn(fmt % a if a else fmt)
+                    return
+            except Exception:
+                continue
+
+    orig_cards = cls._cards
+
+    def _cards(self):
+        out = orig_cards(self)
+        try:
+            if out and len(out) >= 3:
+                STATE["ok_at"] = time.time()
+        except Exception:
+            pass
+        return out
+
+    _cards.__name__ = "_cards"
+    _cards.__doc__ = getattr(orig_cards, "__doc__", None)
+    cls._cards = _cards
+
+    orig_vis = scene.captcha_visual
+
+    def captcha_visual(hwnd, max_age=12.0):
+        win = _window()
+        if win and STATE["ok_at"] and (time.time() - STATE["ok_at"]) <= win:
+            STATE["skips"] += 1
+            n = STATE["skips"]
+            if n <= 5 or n % 50 == 0:
+                _say("debug", "[白屏快路] 卡片 %.1f 秒前刚读出来过 —— 这次跳过抓屏/OCR"
+                              "（累计 %d 次）", time.time() - STATE["ok_at"], n)
+            return False, ""
+        return orig_vis(hwnd, max_age)
+
+    captcha_visual.__name__ = "captcha_visual"
+    captcha_visual.__doc__ = getattr(orig_vis, "__doc__", None)
+    scene.captcha_visual = captcha_visual
+
+    cls._wf_installed = True
+    log("[白屏快路] 已装：最近 %.0f 秒内读出过卡片就跳过抓屏/OCR（BOSS_WATCH_FAST 可调，0=关）"
+        % _window())
+    return True

@@ -1,0 +1,106 @@
+# -*- coding: utf-8 -*-
+"""comfree.py —— 三级刷新（换页签 → F5 → 换新）之前把 UIA 引用放干净（2026-11-28）。
+
+外部清单原话
+------------
+    「堵 COM 引用泄漏 + 提前换新：补齐 Element / IUIAutomationElementArray 的显式
+     release()，确保每屏扫完后及进入『换页签 → F5 → 重启』三级刷新前主动释放所有
+     缓存句柄。」
+
+先说清本机已经有什么（别重复造）
+--------------------------------
+`uiafast` 补丁已经做了三层释放：`Element.__del__` → Release、find/find_all 的
+condition 用完即放、FindAll 的数组用完即放。所以「显式 release」不缺，缺的是
+**刷新前没有主动把缓存丢掉**，导致旧 Element 还挂在 Python 容器里，`__del__` 不来，
+真 Release 也就不会发生。
+
+本补丁只做这一件事：在 `_recycle_if_stale`（换新）、`_reload_list_page`（F5）、
+`_rebuild_list`（重建列表）**进入原逻辑之前**，调 `_drop_read_cache()` 和
+`_drop_text_snap()`，把这一批缓存句柄的引用断掉；然后记一行「释放了多少个元素」
+（读数来自 `uiafast.STATE['elem_released']`），用来验证「刷新前确实放掉了」。
+
+另外 `restart_when_nodes` 6000→3500 是**配置**改动，不在本补丁里（config 项单独备份改）。
+
+不碰：刷新阈值、重建次数、判定、词表、坐标。回滚：删 "comfree"，或 BOSS_COMFREE=0。
+"""
+import os
+
+
+def _on(name, default="1"):
+    return str(os.environ.get(name, default)).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _released():
+    try:
+        from . import uiafast
+        st = getattr(uiafast, "STATE", None)
+        if isinstance(st, dict):
+            return int(st.get("elem_released", 0) or 0)
+    except Exception:
+        pass
+    return None
+
+
+def install(log=print):
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        log("[释放] 装不上（不影响跑批）：%s" % exc)
+        return False
+    if not _on("BOSS_COMFREE"):
+        log("[释放] BOSS_COMFREE=0，本次不在刷新前清缓存")
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None or getattr(cls, "_cf_installed", False):
+        return True
+
+    glog = getattr(bg, "log", None)
+
+    def _say(level, fmt, *a):
+        for fn in (getattr(glog, level, None), getattr(glog, "info", None), log):
+            try:
+                if callable(fn):
+                    fn(fmt % a if a else fmt)
+                    return
+            except Exception:
+                continue
+
+    def wrap(name, why):
+        orig = getattr(cls, name, None)
+        if orig is None:
+            return
+
+        def wrapper(self, *a, **k):
+            n0 = _released()
+            dropped = 0
+            for fn_name in ("_drop_read_cache", "_drop_text_snap"):
+                fn = getattr(self, fn_name, None)
+                if callable(fn):
+                    try:
+                        fn()
+                        dropped += 1
+                    except Exception as exc:
+                        _say("debug", "[释放] %s 失败（继续）：%s", fn_name, exc)
+            n1 = _released()
+            if n0 is not None and n1 is not None and n1 > n0:
+                _say("info", "[释放] %s 前清缓存：释放 %d 个 UIA 元素（累计 %d）",
+                     why, n1 - n0, n1)
+            try:
+                return orig(self, *a, **k)
+            finally:
+                n2 = _released()
+                if n0 is not None and n2 is not None and n2 > n1:
+                    _say("debug", "[释放] %s 期间又释放 %d 个", why, n2 - n1)
+
+        wrapper.__name__ = name
+        wrapper.__doc__ = getattr(orig, "__doc__", None)
+        setattr(cls, name, wrapper)
+
+    wrap("_recycle_if_stale", "换新")
+    wrap("_reload_list_page", "F5 重载")
+    wrap("_rebuild_list", "重建列表")
+
+    cls._cf_installed = True
+    log("[释放] 已装：换新/F5/重建列表之前先断缓存句柄（BOSS_COMFREE=0 可关）")
+    return True

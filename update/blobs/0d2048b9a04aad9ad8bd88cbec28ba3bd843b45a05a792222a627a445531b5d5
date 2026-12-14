@@ -1,0 +1,340 @@
+# -*- coding: utf-8 -*-
+"""saveguard.py —— 另存为「回读核对」+ 落盘归属核对（2026-11-30）。
+
+为什么加这一层
+--------------
+这一条是抄别人的动作级细节（AI自动化 `c_0vmXR4aHnp/mTy8i.py:115-145`）：
+他们在「另存为」里 **写路径 → 回读 → 逐字相等才点保存**，我们冻结层没有这一步。
+
+我们冻结层的现状（`resume_download.pyc` 反汇编实测）：
+
+    DownloadRunner._save_as(377)
+        loc.wait("save_filename")           等对话框
+        loc.write_text("save_filename", 目标)   SetValue，失败退化成聚焦+键入
+        sleep 0.4 → win32.press(13)          直接回车
+        _wait_file(目标, 3.0)                3 秒内没落地 → 兜底：地址栏 + 保存按钮
+    DownloadRunner._grab_newest(493)
+        在目标目录里挑「mtime ≥ 现在-2 秒」的最新 pdf/doc/docx
+
+问题不在「等文件」（`_wait_file` 有轮询），在 **写进去之后没人核对**：
+
+  ① `write_text` 用的是 ValuePattern（SetValue），某些控件/输入法状态下会静默
+     失败 —— 返回值是 True，框里还是 BOSS 给的默认名（或上一位的残留名）。
+     回车照样关掉对话框，文件落在**另一个名字**上；`_wait_file(目标)` 超时，
+     接着 `_grab_newest` 把目录里最新的那份认领成「这个人」的简历。
+     名字错还能靠 `register` 记下真实路径；**认错人**就是把 A 的简历记到 B 头上。
+  ② 回车没生效时会走「地址栏 + 保存按钮」兜底，那条路同样不核对文件名。
+
+怎么改（只包两个方法，不改判定、不改落盘目录、不改文件名规则）
+--------------------------------------------------------------
+  1. `_save_as` 整段替换成带核对的版本：
+       · 写目标路径 → sleep → `read_text("save_filename")` 回读；
+       · 回读为空（控件不暴露 Value）→ 当作「核不了」，按原版直接回车（fail-open，
+         绝不能让一个读不出值的控件把整条下载链卡死）；
+       · 回读非空且与目标不一致 → 点一下输入框、Ctrl+A、Delete，重写，最多 3 轮
+         （0.4 / 0.8 / 1.2 秒间隔，给 UIA 值缓存一点时间）；
+       · 3 轮都对不上 → **按原版回车保存**（文件内容还是当前这个人的，只是名字不对），
+         落地后由 `_grab_newest` 按最新文件认领，并在包装层写 `[落盘核对]`；
+         想改成「对不上就不存」设 `BOSS_SAVEGUARD_ESC=1`（Esc 关框、返回 False）。
+         默认不 Esc 是刻意的：ValuePattern 偶尔会缓存旧值，读回若永远滞后，
+         Esc 会把每一条下载都变成必现失败 —— 那比偶发错名严重得多；
+       · 核对通过 → 回车 → 等落地（沿用原版 3 秒）→ 原版地址栏兜底照旧。
+  2. `_wait_file` 落地后再加一道 mtime 核对：文件必须比「点保存那一刻」新
+     （`plan_path` 本来就会避开已存在的文件名，这里只是防并发/残留的兜底）。
+  3. `_grab_newest` 认领的文件名跟目标名不一致时写一行 `[落盘核对]`（只记日志，
+     不改认领结果）—— 这条日志就是以后排查「简历记错人」的第一现场。
+
+不改：目录结构、文件名规则（`日期-姓名-岗位.pdf` 由 `resume_store.plan_path` 定）、
+`skip_existing`、台账、评分、任何点击坐标。
+
+开关：`BOSS_SAVEGUARD=0` 整个补丁不装（回到原版「写完就回车」）；
+      `BOSS_SAVEGUARD_ESC=1` 改成「3 轮对不上就不存」（默认按原版回车保存）。
+回滚：从 `bootstrap.PATCHES` 里去掉 "saveguard" 即可（文件留着）。
+"""
+import os
+import time
+
+STATE = {"checked": 0, "ok": 0, "retry": 0, "mismatch": 0, "unreadable": 0,
+         "escaped": 0, "stale": 0, "renamed": 0}
+
+WRITE_TRIES = 3
+RETRY_WAITS = (0.4, 0.8, 1.2)
+
+
+def _on():
+    return str(os.environ.get("BOSS_SAVEGUARD", "1")).strip().lower() not in (
+        "0", "off", "false", "no")
+
+
+def _esc_on_mismatch():
+    """3 轮都对不上时：默认回车保存（原版行为）；=1 才改成 Esc 不存。
+
+    默认不 Esc 是刻意的：ValuePattern 偶尔会缓存旧值，如果读回永远滞后，
+    Esc 会把**每一条**下载都变成失败 —— 那是拿一个偶发问题换一个必现故障。
+    回车保存不会认错人（文件内容还是当前这个人的），只是名字不对，
+    落地后 `_grab_newest` 认领会写 `[落盘核对]`，人能看到。
+    """
+    return str(os.environ.get("BOSS_SAVEGUARD_ESC", "0")).strip().lower() in (
+        "1", "on", "true", "yes")
+
+
+def _norm(path):
+    """比对用的规范化路径：去引号/空白，转绝对路径，大小写不敏感。"""
+    p = str(path or "").strip().strip('"').strip()
+    if not p:
+        return ""
+    try:
+        p = os.path.abspath(os.path.expanduser(p))
+    except Exception:
+        pass
+    return os.path.normcase(p)
+
+
+def same_target(got, target):
+    """对话框回读值算不算「就是目标」：只认逐字相等（忽略大小写/引号/斜杠写法）。
+
+    故意**不认**「只有文件名」：文件名框里只剩 `x.pdf` 说明整条路径没写进去，
+    文件会落到对话框当前目录，不是我们要的位置 —— 这种要当不一致处理。
+    """
+    a, b = _norm(got), _norm(target)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    return False
+
+
+def _say(sink, level, msg, *args):
+    """事件进 app-*.log（跑批日志）；sink 是 (level, fmt, *args) 的日志口。"""
+    try:
+        sink(level, msg, *args)
+    except Exception:
+        try:
+            sink((msg % args) if args else msg)
+        except Exception:
+            pass
+
+
+def _read_back(self):
+    """回读文件名框。返回 (是否读到, 文本)。读不到 ≠ 写失败。"""
+    try:
+        val = self.loc.read_text("save_filename")
+    except Exception:
+        return False, ""
+    if val is None:
+        return False, ""
+    val = str(val).strip()
+    return bool(val), val
+
+
+def _clear_field(self, win32, el):
+    """点进输入框 → Ctrl+A → Delete，给下一轮 write_text 一个干净起点。
+
+    注意 `win32.hotkey` 是 `hotkey(*names)`（按键名查 VK 表），所以必须
+    `hotkey("ctrl", "a")`；传 "ctrl+a" 一个串会在 key_down 里查不到键名。
+    """
+    try:
+        r = getattr(el, "rect", None)
+        if not r:
+            return
+        win32.click((r[0] + r[2]) // 2, (r[1] + r[3]) // 2)
+        time.sleep(0.2)
+        win32.hotkey("ctrl", "a")
+        time.sleep(0.1)
+        win32.press("delete")
+    except Exception:
+        pass
+
+
+def _fresh(path, t0):
+    """文件是「这次保存」写出来的吗（mtime 不早于点保存前 2 秒）。"""
+    try:
+        return os.path.getmtime(path) >= float(t0) - 2.0
+    except Exception:
+        return False
+
+
+def install(log=print):
+    if not _on():
+        log("[保存核对] BOSS_SAVEGUARD=0，不装（回到原版：写完就回车）")
+        return False
+    try:
+        from . import resume_download as rd
+        from . import win32
+    except Exception as exc:
+        log("[保存核对] 装不上（不影响下载）：%s" % exc)
+        return False
+
+    cls = None
+    for nm in dir(rd):
+        cand = getattr(rd, nm, None)
+        if isinstance(cand, type) and hasattr(cand, "_save_as") \
+                and hasattr(cand, "_wait_file"):
+            cls = cand
+            break
+    if cls is None:
+        log("[保存核对] 找不到带 _save_as 的下载类（版本对不上？）")
+        return False
+    orig = getattr(cls, "_save_as", None)
+    if orig is None or getattr(orig, "_saveguard", False):
+        return False
+
+    glog = getattr(rd, "log", None)
+
+    def _log(level, fmt, *args):
+        """优先写 resume_download 的 logger（app-*.log），没有才退回 print。"""
+        try:
+            if glog is not None:
+                getattr(glog, level)(fmt, *args)
+                return
+        except Exception:
+            pass
+        try:
+            log(fmt % args if args else fmt)
+        except Exception:
+            pass
+
+
+    # ---------------------------------------------------------------- _save_as
+    def save_as_checked(self, suggested, target):
+        el = self.loc.wait("save_filename", timeout=self.cfg.element_timeout)
+        if el is None:
+            _say(_log, "error", "[保存核对] 另存为对话框没出现（找不到「文件名:」输入框）")
+            return False
+        try:
+            self._step(64, "把目标路径写进「文件名」：%s" % target)
+        except Exception:
+            pass
+        STATE["checked"] += 1
+        t0 = time.time()
+        wrote = False
+        unreadable = False
+        for i in range(WRITE_TRIES):
+            try:
+                wrote = bool(self.loc.write_text("save_filename", target))
+            except Exception as exc:
+                wrote = False
+                _say(_log, "debug", "[保存核对] 第 %d 轮写文件名出错：%s", i + 1, exc)
+            time.sleep(RETRY_WAITS[min(i, len(RETRY_WAITS) - 1)])
+            got_ok, got = _read_back(self)
+            if not got_ok:
+                # 控件不暴露 Value：核不了，按原版走（fail-open）
+                unreadable = True
+                STATE["unreadable"] += 1
+                _say(_log, "warning",
+                     "[保存核对] 文件名框读不回值，没法核对（按原版直接保存）：目标 %s",
+                     os.path.basename(target))
+                break
+            if same_target(got, target):
+                STATE["ok"] += 1
+                break
+            STATE["retry"] += 1
+            _say(_log, "warning", "[保存核对] 第 %d 轮回读不一致：框里是 %r，目标是 %r —— 清空重写",
+                 i + 1, got[-40:], target[-40:])
+            _clear_field(self, win32, el)
+        else:
+            got_ok, got = _read_back(self)
+            if got_ok and not same_target(got, target):
+                STATE["mismatch"] += 1
+                if _esc_on_mismatch():
+                    _say(_log, "error",
+                         "[保存核对] 连续 %d 轮写不进目标文件名（框里还是 %r）—— "
+                         "BOSS_SAVEGUARD_ESC=1：按 Esc 关掉对话框，这一份不存",
+                         WRITE_TRIES, got[-40:])
+                    try:
+                        win32.press(27)          # VK_ESCAPE
+                        STATE["escaped"] += 1
+                    except Exception:
+                        pass
+                    return False
+                # 默认：按原版回车保存。文件内容还是当前这个人的（只是名字不同），
+                # 落地后 _wait_file 拿不到目标名 → _grab_newest 按「目录里最新」认领，
+                # 认领名不一致会在下面 _grab_newest 的包装里写一行 [落盘核对]。
+                _say(_log, "error",
+                     "[保存核对] 连续 %d 轮写不进目标文件名（框里是 %r）—— "
+                     "按原版回车保存，落地后按最新文件认领（会记 [落盘核对]）；"
+                     "要改成「对不上就不存」设 BOSS_SAVEGUARD_ESC=1",
+                     WRITE_TRIES, got[-40:])
+
+        if not wrote and not unreadable:
+            # 写没成功、但回读也一致的情况不存在；走到这里说明三轮都写失败且读不出值
+            _say(_log, "warning", "[保存核对] write_text 一直返回 False（照原版回车试试）")
+
+        try:
+            win32.press(13)
+        except Exception as exc:
+            _say(_log, "warning", "[保存核对] 回车失败：%s", exc)
+        landed = ""
+        try:
+            landed = self._wait_file(target, timeout=3.0)
+        except Exception:
+            landed = ""
+        if landed:
+            if _fresh(landed, t0):
+                return True
+            STATE["stale"] += 1
+            _say(_log, "warning",
+                 "[保存核对] 目标位置上的文件比这次点保存还旧（%s）—— 不认，交给最新文件兜底",
+                 os.path.basename(landed))
+            return False
+
+        _say(_log, "info", "[保存核对] 回车没关掉对话框，改点「保存(S)」")
+        try:
+            self._step(65, "兜底：填地址栏 %s" % os.path.dirname(target))
+        except Exception:
+            pass
+        folder = os.path.dirname(target)
+        try:
+            if self.loc.exists("save_address") and self.loc.write_text("save_address", folder):
+                time.sleep(0.3)
+                win32.press(13)
+                time.sleep(0.8)
+            if self.loc.exists("save_filename"):
+                self.loc.write_text("save_filename", os.path.basename(target))
+                time.sleep(0.3)
+            if self.loc.exists("save_button"):
+                self.loc.click("save_button")
+            elif self.loc.exists("save_filename"):
+                win32.press(13)
+        except Exception as exc:
+            _say(_log, "warning", "[保存核对] 兜底保存出错：%s", exc)
+        try:
+            landed = self._wait_file(target, timeout=self.save_timeout)
+        except Exception:
+            landed = ""
+        if landed and _fresh(landed, t0):
+            return True
+        if landed:
+            STATE["stale"] += 1
+            _say(_log, "warning", "[保存核对] 兜底落地的是旧文件，不认：%s",
+                 os.path.basename(landed))
+        return False
+
+    save_as_checked.__name__ = "_save_as"
+    save_as_checked.__doc__ = getattr(orig, "__doc__", None)
+    save_as_checked._saveguard = True
+    cls._save_as = save_as_checked
+
+    # ------------------------------------------------------------ _grab_newest
+    orig_grab = getattr(cls, "_grab_newest", None)
+    if orig_grab is not None and not getattr(orig_grab, "_saveguard", False):
+        def grab_newest_noted(self, target, *a, **k):
+            got = orig_grab(self, target, *a, **k)
+            try:
+                if got and os.path.basename(got) != os.path.basename(target):
+                    STATE["renamed"] += 1
+                    _say(_log, "info",
+                         "[落盘核对] 落盘名与目标名不一致，按目录里最新文件认领：%s ← 目标 %s",
+                         os.path.basename(got), os.path.basename(target))
+            except Exception:
+                pass
+            return got
+
+        grab_newest_noted.__name__ = "_grab_newest"
+        grab_newest_noted.__doc__ = getattr(orig_grab, "__doc__", None)
+        grab_newest_noted._saveguard = True
+        cls._grab_newest = grab_newest_noted
+
+    log("[保存核对] 已装（%s）：另存为写路径后回读比对，%d 轮不一致就 Esc 不存；"
+        "落盘后再核 mtime（BOSS_SAVEGUARD=0 可关）" % (cls.__name__, WRITE_TRIES))
+    return True

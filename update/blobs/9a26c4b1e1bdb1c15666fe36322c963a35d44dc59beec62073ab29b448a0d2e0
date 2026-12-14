@@ -1,0 +1,142 @@
+# -*- coding: utf-8 -*-
+"""paywall.py —— 每次真点「打招呼」之前先认付费墙，认出来立刻停批（2026-12-02）。
+
+现场
+----
+BOSS 弹出「今日主动沟通数已达上限，需付费购买」+「聊天加油包 / 商品需付 /
+扫码支付」时，程序还在同一步反复重试「打招呼」（按钮被蒙层挡住，点了没反应，
+日志是「刚才没点着，重试一次」）。quota 的三层识别挂在 `_risk_check` 上，
+约 25 秒才跑一次，而且这条重试路径不一定经过它 —— 所以看起来像“到顶了还在打”。
+
+做法（只读识别，不设任何数量上限）
+----------------------------------
+包 `GreetRunner._click_greet` —— 真点按钮的唯一出口（`greet_loop` 列表按钮
+直点、`_greet_btn` / 在线简历面板都走它）：每次点之前调用 `quota.quick()`：
+  · 界面名字扫描（3 秒一次）+ 整窗 OCR 兜底（8 秒一次）；
+  · 只认无歧义组合：主动沟通数已达上限 / 需付费购买 / 商品需付 /
+    聊天加油包+扫码支付·购买·付费·￥（OCR 只用支付动作词，防广告误伤）；
+  · 命中 → quota.trip_only() 留痕 + `_risk_abort()` 停批 → 本次返回 False，
+    之后每次进来直接 False，一下都不点。调用方看到 summary.aborted 会收工
+    （greet_loop 不再重试，也不报「没点着」）。
+另在 `_greet_btn` 前也挡一道：能更早停，且不会写重复的打招呼记录。
+
+没有「打满 N 个就停」这类逻辑：判断只看界面，不看数量。
+不购买、不扫码、不关闭支付弹窗、不点弹窗里的任何东西。
+
+开关：`BOSS_PAYWALL=0` 关；`BOSS_PAYWALL_GAP` 界面扫描间隔秒（默认 3）；
+      `BOSS_PAYWALL_OCR_GAP` OCR 间隔秒（默认 8）。
+"""
+import os
+import time
+
+STATE = {"installed": 0, "checks": 0, "hits": 0, "aborts": 0, "last": 0.0}
+
+
+def _env_float(name, default):
+    try:
+        v = float(str(os.environ.get(name, "")).strip())
+        return v if v > 0 else default
+    except Exception:
+        return default
+
+
+def _on():
+    return str(os.environ.get("BOSS_PAYWALL", "1")).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def install(log=print):
+    from . import boss_greet as bg
+    from . import quota
+
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None or not _on():
+        return False
+    if getattr(cls, "_paywall_installed", False):
+        return True
+
+    click = getattr(cls, "_click_greet", None)
+    btnfn = getattr(cls, "_greet_btn", None)
+    if click is None:
+        log("[付费墙] 找不到 _click_greet（版本对不上？），不装")
+        return False
+
+    glog = getattr(bg, "log", None) or log
+    gap = _env_float("BOSS_PAYWALL_GAP", 3.0)
+    ocr_gap = _env_float("BOSS_PAYWALL_OCR_GAP", 8.0)
+
+    def _say(level, msg, *a):
+        txt = msg % a if a else msg
+        for fn in (getattr(glog, level, None), getattr(glog, "info", None),
+                   log if callable(log) else None):
+            try:
+                if fn is not None:
+                    fn(txt)
+                    return
+            except Exception:
+                continue
+
+    def _hit(self):
+        """扫到墙：留痕 + 停批（只做一次）。返回 True 表示这次不许点。"""
+        STATE["hits"] += 1
+        if not quota.STATE.get("btn_aborted"):
+            quota.STATE["btn_aborted"] = 1
+            STATE["aborts"] += 1
+            _say("warning",
+                 "[付费墙] 点击前识别到付费墙（%s）—— 本批到此为止，"
+                 "一下都不再点。不代购加油包、不扫码；买了油包重启程序再跑",
+                 quota.STATE.get("trip_why") or "今日主动沟通数已达上限")
+            try:
+                self._risk_abort(quota.STATE.get("trip_why") or
+                                 "[paywall] 今日主动沟通数已达上限")
+            except Exception as exc:
+                _say("debug", "[付费墙] 停批调用失败：%s", exc)
+        return True
+
+    def _check(self):
+        """每次点击前看一眼。返回 True = 有墙，不许点。"""
+        if quota.STATE.get("trip_at"):
+            # 别处（scene.tick / _risk_check）已经认出墙但还没停批：
+            # 这里补一次 _risk_abort，让 greet_loop 不再重试。
+            if not quota.STATE.get("btn_aborted"):
+                return _hit(self)
+            return True
+        if getattr(self, "dry_run", False):
+            return False
+        STATE["checks"] += 1
+        try:
+            hit = quota.quick(self, glog, gap=gap, ocr_gap=ocr_gap)
+        except Exception as exc:
+            _say("debug", "[付费墙] 扫描出错（不影响跑批）：%s", exc)
+            return False
+        return _hit(self) if hit else False
+
+    # ① 真点按钮的唯一出口：列表直点 / _greet_btn / 在线简历面板都经过这里
+    def _click_greet_paywall(self, btn, want, post, *a, **k):
+        if _check(self):
+            return False
+        return click(self, btn, want, post, *a, **k)
+
+    _click_greet_paywall.__name__ = "_click_greet"
+    _click_greet_paywall.__doc__ = getattr(click, "__doc__", None)
+    _click_greet_paywall._paywall = 1
+    _click_greet_paywall._inner = click
+    cls._click_greet = _click_greet_paywall
+
+    # ② _greet_btn 前也挡一道：更早停，且不写重复的打招呼记录
+    if btnfn is not None:
+        def _greet_btn_paywall(self, btn, name, post, *a, **k):
+            if _check(self):
+                return "fail"
+            return btnfn(self, btn, name, post, *a, **k)
+        _greet_btn_paywall.__name__ = "_greet_btn"
+        _greet_btn_paywall.__doc__ = getattr(btnfn, "__doc__", None)
+        _greet_btn_paywall._paywall = 1
+        _greet_btn_paywall._inner = btnfn
+        cls._greet_btn = _greet_btn_paywall
+
+    cls._paywall_installed = True
+    STATE["installed"] = 1
+    _say("info", "[付费墙] 已装：每次点「打招呼」前先看界面（UIA %.0f 秒 / OCR %.0f 秒"
+                 "节流），命中即停批；不设数量上限、不购买、不扫码", gap, ocr_gap)
+    return True

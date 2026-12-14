@@ -1,0 +1,292 @@
+# -*- coding: utf-8 -*-
+"""bigbatch.py —— 设 350 就打 350：拆掉「一批最多 100」的硬闸 + 列表到底先再搜一轮。
+
+为什么加（用户原话）
+--------------------
+> 「我设置350招呼，100左右就自己停住了，不要这样设置逻辑，要想办法去搜」
+
+反汇编 `boss_greet.pyc` 查到的事实（只读，未执行）：
+  · `MAX_GREET_PER_BATCH = 100`；`MAX_GREET_BATCHES = 2`；
+    `MAX_GREET_PER_RUN = 200`（= 2 × 100）。
+  · `_greet_one_post` 里：`n = _daily_allow(left)` → `clamp_batch_count(n)`
+    → 超过 100 直接砍成 100，并记 `本次额度已用完` / `本次额度不足…`。
+    原文案写死「一批最多 100 是硬规矩，不是建议」。
+  · `_greet_paged`（按页判）里：`self._list_exhausted` 为真 → 直接
+    「列表已经滚到底…本岗位收工」return，后面的换页签/F5/续命阶梯根本轮不到。
+  · `scrollgate.py` 同岗连续 2 次慢滚就置 `_list_exhausted=True` —— 打了一百来个
+    之后列表变慢，很容易被当成「到底了」。
+
+补丁做三件事
+------------
+① 放开程序自己的单岗/单次上限（默认单岗 1000、单次 2000）：
+   `BOSS_BATCH_PER_POST` / `BOSS_BATCH_PER_RUN` 可调；超过上限才截，并在日志里
+   把「原目标 → 实际上限」说清楚。
+   **不动** BOSS 自己的今日上限/验证/付费墙，也**不动**账号日额度档
+   （`logs/accounts/quota_profiles.json` 里 daily_limit 该多少还是多少；
+   安装时会读一眼并提醒）。
+② 列表滚到底不当场收工：先换「推荐/最新」页签，再 F5，都不行回推荐页等列表；
+   刷新成功就把剩下的目标再扫一轮（默认 1 轮，`BOSS_SEARCH_MORE` 可调）。
+   只刷新，**不改筛选/词表/阈值/必要条件**；刷完还是没新人就照实收工。
+③ 日志留痕：每次再搜写清岗位、已打/目标、第几轮、新增几个。
+
+开关与回滚
+----------
+`BOSS_BIGBATCH=0` 全关；`BOSS_SEARCH_MORE=0` 只放开上限、不做再搜。
+回滚：从 `bootstrap.PATCHES` 删 `"bigbatch"`（文件留着），
+`bootstrap.py` 改动前原件 `bootstrap.py.bak_20261201_bigbatch`。
+"""
+import json
+import os
+
+APP_DIR = os.environ.get("BOSS_APPDIR") or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))
+
+
+def _on(name="BOSS_BIGBATCH", default="1"):
+    return str(os.environ.get(name, default)).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _num(name, default, lo=None, hi=None):
+    try:
+        v = int(float(str(os.environ.get(name, default)).strip()))
+    except Exception:
+        v = int(default)
+    if lo is not None:
+        v = max(v, lo)
+    if hi is not None:
+        v = min(v, hi)
+    return v
+
+
+def _say(log, level, fmt, *args):
+    try:
+        from . import boss_greet
+        glog = getattr(boss_greet, "log", None)
+        if glog is not None:
+            getattr(glog, level)(fmt, *args)
+            return
+    except Exception:
+        pass
+    try:
+        log((fmt % args) if args else fmt)
+    except Exception:
+        pass
+
+
+def _stopped(runner):
+    try:
+        s = getattr(runner, "summary", None)
+        if s is not None and getattr(s, "aborted", False):
+            return True
+    except Exception:
+        pass
+    try:
+        gs = getattr(runner, "_gs_state", None)
+        if isinstance(gs, dict) and gs.get("stop"):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _quota_hint(log):
+    """读一眼账号日额度档，只提醒，不改。"""
+    p = os.path.join(APP_DIR, "logs", "accounts", "quota_profiles.json")
+    try:
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        return
+    rows = []
+    try:
+        for acct, prof in (d.get("accounts") or d).items():
+            if not isinstance(prof, dict):
+                continue
+            lim = int(prof.get("daily_limit") or 0)
+            if lim > 0:
+                rows.append("%s=%d" % (acct, lim))
+    except Exception:
+        return
+    if rows:
+        _say(log, "warning",
+             "[大单] 账号日额度档里还有上限：%s（在「账号权益」里改；本补丁不动它）",
+             "、".join(rows[:5]))
+
+
+# ------------------------------------------------------------------ ① 放开上限
+def apply_caps(log=print):
+    """把程序自己的 100/200 硬闸放宽到可配置值。返回 True = 这次改了。"""
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        log("[大单] 拿不到 boss_greet（不装）：%s" % exc)
+        return False
+
+    per_post = _num("BOSS_BATCH_PER_POST", 1000, 100, 5000)
+    per_run = _num("BOSS_BATCH_PER_RUN", 2000, 100, 20000)
+    per_run = max(per_run, per_post)
+    batches = max(1, per_run // per_post)
+
+    old_post = int(getattr(bg, "MAX_GREET_PER_BATCH", 0) or 0)
+    old_run = int(getattr(bg, "MAX_GREET_PER_RUN", 0) or 0)
+    old_batches = int(getattr(bg, "MAX_GREET_BATCHES", 0) or 0)
+    if (old_post, old_run, old_batches) == (per_post, per_run, batches):
+        return False
+
+    bg.MAX_GREET_PER_BATCH = per_post
+    bg.MAX_GREET_PER_RUN = per_run
+    bg.MAX_GREET_BATCHES = batches
+    _say(log, "warning",
+         "[大单] 单岗上限 %d → %d、单次上限 %d → %d（%d 批 × %d 次）。"
+         "这是程序自己的闸；BOSS 的今日上限/验证/付费墙照旧拦，账号日额度照旧算。"
+         "要改：BOSS_BATCH_PER_POST / BOSS_BATCH_PER_RUN。",
+         old_post or 100, per_post, old_run or 200, per_run, batches, per_post)
+    _quota_hint(log)
+    return True
+
+
+# ------------------------------------------------------------------ ② 列表到底再搜
+def _refresh_list(runner, post, done, log=print):
+    """换页签 → F5 → 回推荐页等列表。只刷新，不碰筛选。"""
+    acts = []
+
+    def _call(label, fn, *a):
+        if not callable(fn):
+            acts.append("%s=无" % label)
+            return None
+        try:
+            out = fn(*a)
+            acts.append("%s=%s" % (label, "ok" if out else out))
+            return out
+        except Exception as exc:
+            if type(exc).__name__ == "Aborted":
+                raise
+            acts.append("%s!%s" % (label, type(exc).__name__))
+            return None
+
+    ok = _call("换页签", getattr(runner, "_refresh_reco_tab", None), post, done)
+    if not ok:
+        ok = _call("F5", getattr(runner, "_reload_list_page", None), post, done)
+    if not ok:
+        back = _call("回推荐", getattr(runner, "_goto_recommend", None))
+        ready = _call("等列表", getattr(runner, "_wait_list_ready", None), 12.0)
+        ok = bool(ready) or bool(back)
+    _say(log, "info", "[大单] 现场刷新：%s", "，".join(acts))
+    return bool(ok)
+
+
+def make_paged_wrapper(orig, log=print, rounds=None):
+    """包 `_greet_paged`：列表到底且没打够时，刷新现场再搜一轮。"""
+    if rounds is None:
+        rounds = _num("BOSS_SEARCH_MORE", 1, 0, 5)
+
+    def _greet_paged_more(self, post, target, *a, **k):
+        try:
+            tgt = int(target)
+        except Exception:
+            tgt = 0
+        summary = getattr(self, "summary", None)
+        post_target0 = getattr(summary, "post_target", None)
+        total = int(orig(self, post, target, *a, **k) or 0)
+
+        if rounds > 0:
+            for r in range(1, rounds + 1):
+                try:
+                    if tgt and total >= tgt:
+                        break
+                    if _stopped(self):
+                        break
+                    if not getattr(self, "_list_exhausted", False):
+                        break
+                    if str(getattr(self, "_post_stop_reason", "") or ""):
+                        break
+                except Exception:
+                    break
+
+                name = str(getattr(post, "post_name", "") or "")
+                left = max(1, tgt - total) if tgt else int(target)
+                _say(log, "warning",
+                     "[大单] 岗位「%s」列表滚到底，只打成 %d/%d —— 换页签/F5 再搜"
+                     "第 %d/%d 轮（还剩 %d 个没打）",
+                     name, total, tgt or -1, r, rounds, left)
+                try:
+                    if not _refresh_list(self, post, total, log):
+                        _say(log, "info", "[大单] 岗位「%s」现场刷不回来，"
+                                          "按列表到底收工（%d 个）", name, total)
+                        break
+                except Exception as exc:
+                    if type(exc).__name__ == "Aborted":
+                        raise
+                    _say(log, "warning", "[大单] 再搜前刷新出错（按到底收工）：%s", exc)
+                    break
+
+                if _stopped(self):
+                    break
+                try:
+                    self._list_exhausted = False
+                except Exception:
+                    pass
+                try:
+                    add = int(orig(self, post, left, *a, **k) or 0)
+                except Exception as exc:
+                    if type(exc).__name__ == "Aborted":
+                        raise
+                    _say(log, "warning", "[大单] 再搜这一轮出错（按已打收工）：%s", exc)
+                    break
+                total += add
+                if add <= 0:
+                    _say(log, "info",
+                         "[大单] 岗位「%s」再搜一轮新增 0 —— 这一岗的池子确实见底，"
+                         "按列表到底收工（本岗 %d 个）", name, total)
+                    break
+                _say(log, "info", "[大单] 岗位「%s」再搜一轮 +%d，累计 %d/%d",
+                     name, add, total, tgt or -1)
+
+        try:
+            if post_target0 is not None and summary is not None:
+                summary.post_target = post_target0
+        except Exception:
+            pass
+        return total
+
+    _greet_paged_more.__name__ = "_greet_paged"
+    _greet_paged_more.__doc__ = getattr(orig, "__doc__", None)
+    _greet_paged_more._bigbatch = True
+    return _greet_paged_more
+
+
+def wrap_runner(cls, log=print, rounds=None):
+    if getattr(cls, "_bigbatch_paged", False):
+        return True
+    orig = getattr(cls, "_greet_paged", None)
+    if not callable(orig):
+        return False
+    setattr(cls, "_greet_paged", make_paged_wrapper(orig, log=log, rounds=rounds))
+    cls._bigbatch_paged = True
+    return True
+
+
+def install(log=print):
+    if not _on():
+        log("[大单] BOSS_BIGBATCH=0，不装（单岗仍 100、单次仍 200，列表到底仍直接收工）")
+        return False
+
+    caps_ok = apply_caps(log)
+
+    paged_ok = False
+    try:
+        from . import boss_greet
+        cls = getattr(boss_greet, "GreetRunner", None)
+        if cls is None:
+            log("[大单] 找不到 GreetRunner（版本对不上？）")
+        else:
+            paged_ok = wrap_runner(cls, log=log)
+    except Exception as exc:
+        log("[大单] 列表到底再搜装不上（不影响上限）：%s" % exc)
+
+    if paged_ok:
+        log("[大单] 已装：列表滚到底但没打够 → 换页签/F5 再搜 ≤%d 轮"
+            "（只刷新，不改筛选/词表/阈值；BOSS_SEARCH_MORE=0 可关）"
+            % _num("BOSS_SEARCH_MORE", 1, 0, 5))
+    return bool(caps_ok or paged_ok)

@@ -1,0 +1,167 @@
+# 修复记录 2026-11-23 03：后台安静模式（后台打招呼不抢前台）
+
+用户诉求（2026-11-23）：
+
+> 「有什么办法可以让他在后台打招呼不影响我鼠标键盘」
+
+---
+
+## 一、实测：根因是一条，不是一堆
+
+### 1.1 对照实验（2026-11-23 10:0x，只读，不点不发送招呼）
+
+| 客户端 | 启动命令行 | 前台时 UIA 树 | **后台（失焦）时** |
+|---|---|---|---|
+| 你手动开的那只 | `boss-zhipin.exe`（**就这一行，没参数**） | 631 条 | **0 条** |
+| 程序自己拉的（带两个标志） | `boss-zhipin.exe --force-renderer-accessibility --disable-features=CalculateNativeWinOcclusion` | 18 条 | **18 条** |
+
+对照组做法：另起一个**独立 `--user-data-dir`** 的实例（跟你那只完全隔离），
+测完只杀差集里的 PID —— 你原来那 8 个进程一个没动，焦点也还回去了。
+
+### 1.2 因果链
+
+```
+程序复用了你手动开的那只客户端
+   → 那只没带 --force-renderer-accessibility
+   → Chromium 失焦就不建无障碍树（UIA 读出来是空的）
+   → 程序读不到任何东西（人名、卡片、按钮全读不到）
+   → 只好抢前台
+   → 抢前台就把你正在用的窗口顶掉
+```
+
+字节码自己也知道这茬（`_bring_boss_front` 的原话）：
+
+> 「Chromium 的辅助功能树是『用到了才建』的。窗口只是被别的窗口盖住时，
+> UIA 树就是空的 —— 实测同一窗口 text_count 一直是 0，set_foreground 之后
+> 1 秒内变成 1050。」
+
+而 `--force-renderer-accessibility` 就是让它**不用焦点也建树**的那个开关。
+
+### 1.3 程序自己拉客户端时，标志一直都在
+
+日志实锤（`logs/app-20261026.log` 起）：
+
+```
+启动客户端：D:\新建文件夹 (2)\boss\boss-zhipin\boss-zhipin.exe
+  参数=['--force-renderer-accessibility', '--disable-features=CalculateNativeWinOcclusion']
+```
+
+问题在于 `adopt_running_client()`：它只要「同一份 exe + 界面读得出字」就**直接复用**，
+**不检查命令行有没有标志**。所以你手动开的那只（没标志）被原样接管了 → 根因成立。
+
+---
+
+## 二、跑批里到底还有哪些动作会碰你
+
+全量扫了活 pyc 里所有会动鼠标/发按键/抢焦点的调用点：
+
+| 方法 | 干什么 | 在不在主流程 |
+|---|---|---|
+| `_ensure_front` | **抢前台**（`SetForegroundWindow` + `BringWindowToTop` + `AttachThreadInput`） | ✅ 几乎每个动作前都调 —— **最大的干扰源** |
+| `_scroll_cards_raw` | `move_to` + `wheel` + `press` —— **挪你的鼠标滚轮** | ✅ 翻列表时，每次都干 |
+| `_open_card` | `click`（物理坐标点击，开在线简历） | ✅ |
+| `_close_detail` | `click` + `press`（ESC） | ✅ |
+| `_click_greet` | `click`（物理点击）—— 但它**也**有 `invoke` | ✅ 点招呼优先走 Invoke |
+| `_click_next_resume` | `click` + `move_to` —— 点详情页的「下一个」箭头 | ⚠️ `greet_detail_walk` 模式 |
+| `_next_by_key` | `press(39)`（Right 键）+ `set_focus` | ⚠️ 同上 |
+| `_reload_list_page` | `post_key`（PostMessage）+ 兜底 `press` | 列表刷不出新人时，每岗最多 1 次 |
+| `_search_post` | `click` + `hotkey` + `type_text` | 准备阶段选岗位，不在跑批里 |
+| `_scroll_find_post` | `click` + `hotkey` + `press` | 准备阶段，不在跑批里 |
+
+**好消息**：点「打招呼」本身优先走 UIA `Invoke`（`uia.Element` 只有 `invoke()`，
+**没有 click 方法**），Invoke 不动鼠标、不需要焦点。
+
+---
+
+## 三、本次改了什么：`rpa_replica/quiet.py`（新增补丁）
+
+### 3.1 认得出客户端带没带标志
+
+`quiet.client_a11y_state(hwnd)`：拿窗口的 pid → psutil 读主进程命令行 →
+看有没有 `--force-renderer-accessibility`。读不到就按「没带」处理
+（宁可老实地抢前台，也不要在读不到树的时候硬撑）。
+
+### 3.2 带标志 → 不抢前台
+
+包 `GreetRunner._ensure_front`：
+
+* 安静模式开 **且** 客户端带标志 → **直接返回，不抢前台**（计数记下省了几次）
+* 客户端没带标志 → **照旧抢前台**，并写一条醒目日志 + 一条 `summary.details`：
+
+  > 「安静模式没生效：客户端没带 `--force-renderer-accessibility`，后台跑不了
+  > （会抢前台）。关掉这只让程序自己拉一只。」
+
+### 3.3 埋点：先量清楚，再决定改哪一条
+
+给 `win32` 的 `click` / `move_to` / `wheel` / `press` / `set_foreground`
+各套一个**只计数不改行为**的包装。一岗跑完报：
+
+```
+[安静模式] 岗位「采购项目代表」这一轮：物理点击 3 次、移鼠标 2 次、
+滚轮 0 次、模拟按键 0 次、抢前台 0 次（其中 0 次省掉了）
+```
+
+**下一批跑完就知道：除了抢前台，物理鼠标/键盘到底还剩多少** ——
+剩下的那些再逐个改成 PostMessage / UIA 等价动作（有实测数据，不瞎改）。
+
+### 3.4 开关
+
+`config.json` → `greet.quiet_background`（默认 `true`）。
+
+注意：字节码的 `GreetConfig` **不认未知键**（实测：`from_dict` 把未知键丢了），
+所以这个开关由 `quiet.py` 自己读 `config.json`（按 mtime 缓存），
+写在这儿是为了你能看见、能改。
+
+---
+
+## 四、回归（`probe/test_quiet.py`，20 项全过）
+
+| 组 | 查了什么 |
+|---|---|
+| A | 装得上、幂等（再装一次不重复包） |
+| B | 客户端**带**标志 → **没抢前台**；省掉的次数记对 |
+| C | 客户端**没带**标志 → 照旧抢前台；且写进 `summary.details` |
+| D | `quiet_background=false` → 照旧抢前台 |
+| E | `win32` 五个函数的埋点都装上了，且真的在计数 |
+| F | 一岗跑完报统计（物理点击 3、移鼠标 2…） |
+| G | 真的读当前客户端命令行：判定为「没带标志」（与实测一致） |
+
+装配链自检：12 个补丁（含 quiet）全部装上，无冲突。
+
+---
+
+## 五、要你做的一件事
+
+**跑批前，把你现在手动开的那只 BOSS 关掉。**
+
+程序自己拉的那只带无障碍标志（后台读得到树、不抢前台）；你手动开的那只不带
+（后台读不到树，只能抢前台）。关掉之后程序会自己拉一只 —— **第一次可能要你扫一次码**。
+
+不想关也行：程序会照旧抢前台，但日志里会写清楚为什么。
+
+---
+
+## 六、改动文件清单
+
+| 文件 | 改了什么 |
+|---|---|
+| `rpa_replica/quiet.py` | **新增** —— 后台安静模式（认标志 + 不抢前台 + 埋点） |
+| `rpa_replica/bootstrap.py` | `PATCHES` 末尾加 `"quiet"` |
+| `config.json` | 加 `greet.quiet_background = true`（1 行） |
+
+新增测试（本机）：`probe/test_quiet.py`。
+实测脚本：`probe/_t_bgread2.py`（后台/前台读树对比）、
+`probe/_t_a11y_boss.py`（带标志实例的后台读树对照实验）、
+`probe/_t_mousecall.py`（全量扫物理鼠标/键盘调用点）。
+
+---
+
+## 七、还没做的（等下一批数据）
+
+- **滚列表**（`_scroll_cards_raw`：挪鼠标 + 滚轮）改成 PostMessage 发给
+  BOSS 窗口 —— **要先看埋点数据**（到底翻了多少次列表）再动。
+- **开/关在线简历**（`_open_card` / `_close_detail`）的物理点击改成 UIA Invoke。
+- `_click_next_resume` / `_next_by_key`（Right 键 + 坐标点箭头）改成不发按键。
+  —— 这两条只在 `greet_detail_walk` 模式里用，等确认走不走那条路再定。
+
+以上三条都**只在带标志的客户端上实测过再上**，不拿你的跑批做实验。

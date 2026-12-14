@@ -1,0 +1,1827 @@
+# -*- coding: utf-8 -*-
+"""fpui.py —— 岗位设置页补丁（2026-11-22）。
+
+1) 子页签「① 岗位·关键词·画像·JD / ② 筛选条件」切换兜底：
+   实测「①②」两个章节块的点击切不动（ttk 自带 tab 命中在该环境失效）。
+   两条不依赖坐标的路：
+   · 全局点击里看被点控件的文本——「筛选条件」→切 tab1，「岗位·…·画像」→切 tab0；
+   · 键盘 Ctrl+1 / Ctrl+2 直接切两章（bind_all，输入框里也不冲突）。
+2) 「已保存：」密集文本改一行一个岗位（用户要求把「岗位」「筛选条件」两块
+   做好看）。原函数照跑（它还管岗位下拉刷新），跑完只重排 label 文本。
+3) 切到岗位设置页自动回顶：canvas 保留上次滚动位置，页签顶部的章节块在
+   视口外，每次进来都得先滚一大段。
+4) 「专业」打开选（2026-12-02 重做）：
+   ② 章顶部加一行「打开选专业…」→ 独立选择器：
+     大类下拉（14 个门类）→ 小类列表（Ctrl/Shift 多选、双击加入）→ 右侧已选
+     （可移除/清空，BOSS 上限 5 个，满了就禁用「加入」）→ 目录里没有的名字可手填。
+   目录来源：logs/专业目录.json（从客户端弹层扫出来的精确目录）优先；没有就用
+   rpa_replica/majorcat.py 里的内置快照。选择器里点「从客户端刷新目录」会逐个大类
+   扫一遍当前 BOSS 弹层并落盘，之后目录就是 BOSS 当场的名字。
+   写入的是「当前选中岗位」的方案（filter["专业"]），不同岗位各选各的；
+   确定后只改方案、不碰 config，还要点「保存方案」。
+5) 关键词「现状：」行实时刷新（2026-12-01 用户原话：「我都删完了，还保存了，
+   下面怎么还显示有50多个词，这个不应该是实时修改吗」）：
+   冻结字节码只在 _fp_fill_kw（载入岗位）时刷这一行，_fp_save 存完不刷，
+   打字更不刷 → 删光保存后仍挂着旧词表。这里包 _fp_mark_dirty（六个输入框
+   的 trace 都走它）和 _fp_save：输入一变就按当前输入重画（标「未保存」），
+   保存成功后再按存下的内容重画（去掉「未保存」）。口径直接复用原版
+   _fp_read_kw / _fp_show_kw_words，和真正写进 config 的完全一致。
+6) 2026-12-03 界面简化（操作者原话：岗位设置占太大、筛选弹窗太复杂、
+   选专业要有一级标题二级标题）：
+   · 专业选择器改成「一级门类 → 二级专业类」的勾选树：点专业类勾上/取消，
+     双击门类 = 该门类全选/全不选，带搜索、手填、全选理工、清空、从客户端
+     刷新目录；底部按钮固定可见（先摆底再摆树）。
+   · 岗位设置页：「已保存 N 个岗位方案」只留一行摘要 + 「查看全部…」弹窗；
+     历史关键词列表压到 4 行、JD 框 6 行、画像 3 行，两句超长说明改短。
+   · 筛选条件页：63 个专业复选框的墙收进顶部「打开选专业…」；每个小节
+     标题点一下收起/展开（只藏控件，勾选状态和方案一点不动）。
+7) 2026-12-04 粘贴再加固（操作者原话：「这个加分词无法粘贴上去，修复一下」）：
+   · Win32 剪贴板读取加 5 次重试（远程桌面 rdpclip / WPS 会短暂占住剪贴板）；
+   · CF_UNICODETEXT 读不到时退 CF_TEXT/CF_OEMTEXT（GBK→UTF-8→latin-1）；
+   · 输入框右键菜单加「粘贴 / 全选 / 清空」，键事件被输入法吃掉也有路；
+   · TCombobox/TSpinbox 一并接管；带 validate 的 ttk.Entry 插入被拒时整框替换。
+8) 2026-12-04 岗位名单按登录账号隔离（配合 rpa_replica/acctpost.py）：
+   「管理岗位」弹窗认当前账号：标题带「当前账号：X」，读/写都走
+   logs/accounts/<账号>/postcfg.json；没账号（未识别）才写 config.json。
+   「保存方案」等由 acctpost 在保存口统一拦，这里不用重复处理。
+9) 2026-12-04 加分词粘贴入口（操作者原话：「加分项这里面要可接受粘贴进去文字哦」）：
+   岗位设置页「加分词」输入框旁边加一颗「粘贴」按钮；这个框自己再单独绑
+   <<Paste>> / Ctrl+V / Shift+Insert，不再只靠全类绑定。输入法/远程桌面/主题
+   重绑把键吃掉时，鼠标点「粘贴」也能把剪贴板文字灌进去；多行自动接成一行。
+   BOSS_KWPASTE=0 可关（只关这颗按钮和单独绑定，全类粘贴还在）。
+"""
+import os
+import sys
+import time
+import tkinter as tk
+from tkinter import ttk
+
+# 目录数据在 rpa_replica/majorcat.py（14 个门类 + 专业类，支持从客户端刷新）。
+# 旧版 MAJOR_TREE 把「专业类」和「具体专业」混在一起，BOSS 弹层里点不到，
+# 2026-12-02 已整段换掉。
+
+
+def install(log=print):
+    from rpa_replica import ui_theme
+
+    # 2026-12-02 v2.15.61：筛选目录只增不减（BOSS 抽屉选项按岗位现推，
+    # 读 B 岗不能把 A 岗读到的选项覆盖掉）。
+    try:
+        _install_catalog_union(log=log)
+    except Exception as exc:
+        log("[fpui] 筛选目录合并没装上（不影响勾选）：%s" % exc)
+
+    if getattr(ui_theme, "_fpui_wrapped", False):
+        return False
+    orig = ui_theme.apply
+
+    def apply2(root, scale=1.0, *a, **k):
+        out = orig(root, scale, *a, **k)
+        try:
+            _install_paste(root, log=log)
+        except Exception as exc:
+            log("[fpui] 粘贴接管没装上（不影响别的）：%s" % exc)
+        try:
+            mod = sys.modules.get("__main__")
+            cls = getattr(mod, "BossGreetApp", None) if mod is not None else None
+            if cls is not None and not getattr(cls, "_fpui", False):
+                state = {"app": None}
+                tab_h = [int(31 * (scale or 1.5))]   # tab 条物理高（1.5 倍实测 47）
+
+                base = getattr(cls, "_sync_nav", None)
+                if base is not None:
+                    def sync_nav(self, *a, **k):
+                        state["app"] = self
+                        res = base(self, *a, **k)
+                        # 岗位设置页自动回顶（canvas 会记住上次的滚动位置）
+                        try:
+                            pv = getattr(self, "_fp_page_canvas", None)
+                            nb = getattr(self, "nb", None)
+                            if pv is not None and nb is not None:
+                                cur = str(nb.tab(nb.select(), "text"))
+                                if "岗位设置" in cur:
+                                    pv.yview_moveto(0.0)
+                        except Exception:
+                            pass
+                        # 「具体专业」入口行（② 章顶部，幂等）
+                        try:
+                            _arm_major(self, scale or 1.5, log=log)
+                        except Exception as exc:
+                            log("[fpui] 具体专业入口没装上（不影响别的）：%s" % exc)
+                        # 「管理岗位」入口（① 章岗位下拉旁，幂等）
+                        try:
+                            _arm_post_mgr(self, scale or 1.5, log=log)
+                        except Exception as exc:
+                            log("[fpui] 岗位管理入口没装上（不影响别的）：%s" % exc)
+                        return res
+
+                    cls._sync_nav = sync_nav
+
+                def _sub():
+                    app = state["app"]
+                    if app is None:
+                        return None
+                    s = getattr(app, "_fp_sub", None)
+                    if s is None or not s.winfo_ismapped():
+                        return None
+                    return s
+
+                def on_any_click(e):
+                    """全局点击兜底：只在点击落在 notebook 本体上时才拦截。
+                    按钮/输入框等控件的点击直接放行——否则 press 阶段就切章，
+                    release 时按钮已不在，command 永远不触发。"""
+                    try:
+                        if e.widget is not getattr(state["app"], "_fp_sub", None):
+                            return
+                        s = _sub()
+                        if s is None:
+                            return
+                        cur = s.index(s.select())
+                        rx = root.winfo_pointerx() - s.winfo_rootx()
+                        ry = root.winfo_pointery() - s.winfo_rooty()
+                        if 0 <= rx <= s.winfo_width():
+                            for dy in (0, -39, 39, -78, 78):
+                                yy = int(ry + dy)
+                                if yy < 0 or yy > tab_h[0] + 39:
+                                    continue
+                                try:
+                                    idx = s.index("@%d,%d" % (int(rx), yy))
+                                except Exception:
+                                    continue
+                                if idx >= 0 and idx != cur:
+                                    s.select(idx)
+                                    log("[fpui] tab click -> %d "
+                                        "(rel %d,%d dy%+d)"
+                                        % (idx, rx, ry, dy))
+                                    return
+                    except Exception:
+                        pass
+
+                def on_key(e):
+                    """Ctrl+1 / Ctrl+2 切章；Ctrl+M 打开专业选择器。"""
+                    try:
+                        s = _sub()
+                        if s is None:
+                            return
+                        if e.keysym not in ("1", "2", "m", "M"):
+                            return
+                        if e.keysym in ("m", "M"):
+                            app = state["app"]
+                            if app is not None:
+                                try:
+                                    _open_major_picker(app, scale or 1.5,
+                                                       lambda: None, log=log)
+                                    log("[fpui] Ctrl+M -> 打开专业选择器")
+                                except Exception as exc:
+                                    log("[fpui] Ctrl+M 选择器失败：%s" % exc)
+                            return
+                        idx = int(e.keysym) - 1
+                        if idx != s.index(s.select()):
+                            s.select(idx)
+                            log("[fpui] Ctrl+%d -> 第 %d 章" % (idx + 1, idx + 1))
+                    except Exception:
+                        pass
+
+                try:
+                    root.bind_all("<Button-1>", on_any_click, add="+")
+                    root.bind_all("<Control-Key-1>", on_key, add="+")
+                    root.bind_all("<Control-Key-2>", on_key, add="+")
+                    root.bind_all("<Control-Key-m>", on_key, add="+")
+                    root.bind_all("<Control-Key-M>", on_key, add="+")
+                except Exception:
+                    pass
+
+                base_rf = getattr(cls, "_fp_refresh_have", None)
+                if base_rf is not None:
+                    def refresh(self, *a, **k):
+                        base_rf(self, *a, **k)
+                        try:
+                            _pretty_have(self)
+                        except Exception:
+                            pass
+
+                    cls._fp_refresh_have = refresh
+
+                base_dirty = getattr(cls, "_fp_mark_dirty", None)
+                if base_dirty is not None:
+                    def mark_dirty(self, *a, **k):
+                        res = base_dirty(self, *a, **k)
+                        try:
+                            _kw_view_from_inputs(
+                                self,
+                                unsaved=bool(getattr(self, "_fp_dirty", False)),
+                                log=log)
+                        except Exception:
+                            pass
+                        return res
+
+                    cls._fp_mark_dirty = mark_dirty
+
+                base_save = getattr(cls, "_fp_save", None)
+                if base_save is not None:
+                    def save(self, *a, **k):
+                        res = base_save(self, *a, **k)
+                        try:
+                            # 保存成功才会清 _fp_dirty；提前返回（没选岗位 /
+                            # 刚自动载入一遍）就不动「现状」行。
+                            if not getattr(self, "_fp_dirty", False):
+                                _kw_view_from_inputs(self, unsaved=False,
+                                                     log=log)
+                        except Exception as exc:
+                            log("[fpui] 保存后刷「现状」行失败"
+                                "（不影响保存）：%s" % exc)
+                        return res
+
+                    cls._fp_save = save
+
+                base_cat = getattr(cls, "_fp_catalog_with", None)
+                if base_cat is not None:
+                    def catalog_with(self, spec):
+                        cat = base_cat(self, spec)
+                        try:
+                            _merge_all_saved_options(self, cat)
+                        except Exception as exc:
+                            log("[fpui] 合并各岗位已存选项失败"
+                                "（不影响勾选）：%s" % exc)
+                        try:
+                            merge_major_options(cat, _majors_appdir(self))
+                        except Exception as exc:
+                            log("[fpui] 合并专业目录失败（不影响勾选）：%s" % exc)
+                        return cat
+
+                    cls._fp_catalog_with = catalog_with
+
+                # 2026-12-03：每次重画筛选区后瘦身一次（专业勾选墙收起、
+                # 小节标题可点着折叠）。重画会把控件全重建，所以必须跟着包。
+                base_render = getattr(cls, "_fp_render", None)
+                if base_render is not None:
+                    def render(self, *a, **k):
+                        res = base_render(self, *a, **k)
+                        try:
+                            _compact_filter(self, log=log)
+                        except Exception as exc:
+                            log("[fpui] 筛选页瘦身失败（不影响勾选）：%s" % exc)
+                        try:
+                            rf = getattr(self, "_fp_major_refresh", None)
+                            if rf:
+                                rf()
+                        except Exception:
+                            pass
+                        return res
+
+                    cls._fp_render = render
+
+                base_tick = getattr(cls, "_fp_sec_tick", None)
+                if base_tick is not None:
+                    def sec_tick(self, sec, *a, **k):
+                        res = base_tick(self, sec, *a, **k)
+                        try:
+                            quiet = bool(k.get("quiet", a[0] if a else False))
+                            if not quiet and sec == "专业":
+                                vars_ = (getattr(self, "_fp_vars", {}) or {}).get(sec) or {}
+                                n = sum(1 for v in vars_.values() if v.get())
+                                if n > 5:
+                                    self._fp_msg(
+                                        "专业勾了 %d 个：BOSS 弹层最多 5 个，"
+                                        "跑批时只设前 5 个（建议用上面的"
+                                        "「打开选专业…」）" % n, "#b45309")
+                        except Exception:
+                            pass
+                        return res
+
+                    cls._fp_sec_tick = sec_tick
+
+                cls._fpui = True
+                log("[fpui] 已挂：章节钮点击兜底 + Ctrl+1/2 切章 + "
+                    "岗位设置回顶 + 「已保存」列表化 + 关键词「现状」行实时刷新"
+                    " + 专业目录并入筛选页 + 各岗位筛选选项统一（只增不减）")
+        except Exception as exc:
+            log("[fpui] 挂载失败（不影响主程序）：%s" % exc)
+        return out
+
+    ui_theme.apply = apply2
+    ui_theme._fpui_wrapped = True
+    return True
+
+
+def _pretty_have(app):
+    """把「已保存：A（…）、B（…）、C（…）」排成一行一个岗位。"""
+    lbl = getattr(app, "lbl_fp_have", None)
+    if lbl is None:
+        return
+    txt = str(lbl.cget("text"))
+    if not txt.startswith("已保存："):
+        return
+    body = txt[len("已保存："):]
+    # 按括号外的顿号切段（岗位名/描述里的括号配对保护）
+    segs, buf, depth = [], "", 0
+    for ch in body:
+        if ch == "（":
+            depth += 1
+        elif ch == "）":
+            depth = max(0, depth - 1)
+        if ch == "、" and depth == 0:
+            segs.append(buf)
+            buf = ""
+        else:
+            buf += ch
+    if buf.strip():
+        segs.append(buf)
+    segs = [s.strip() for s in segs if s.strip()]
+    if len(segs) <= 1:
+        return
+    merged = []
+    for s in segs:
+        if "（" not in s and merged:
+            merged[-1] += "、" + s     # 缺描述的碎段并回上一条
+        else:
+            merged.append(s)
+    full = ("已保存 %d 个岗位方案：\n" % len(merged)
+            + "\n".join("· " + s for s in merged))
+    try:
+        lbl._fp_full_text = full
+        lbl.configure(text="已保存 %d 个岗位方案（点右边「查看全部」看明细）"
+                           % len(merged), justify="left", anchor="nw")
+    except Exception:
+        pass
+    # 2026-12-03：14 行明细占掉大半屏 —— 主页面只留一行摘要，明细进弹窗。
+    try:
+        par = lbl.master
+        if not getattr(par, "_fp_have_btn", None):
+            btn = ttk.Button(par, text="查看全部…",
+                             command=lambda: _open_saved_dialog(app))
+            btn.pack(side="left", padx=(10, 0))
+            par._fp_have_btn = btn
+    except Exception:
+        pass
+
+
+# ------------------------------------------------- 关键词「现状」行实时刷新
+
+def _kw_view_from_inputs(app, unsaved=False, log=print):
+    """按输入框当前内容重画「现状：」行；unsaved=True 时标「未保存」。
+
+    冻结字节码只在 _fp_fill_kw（载入岗位）时刷这一行，保存、打字都不刷。
+    这里复用原版 _fp_read_kw / _fp_show_kw_words，口径与真正写进 config 的
+    完全一致 —— 不会出现「显示一套、存的是另一套」。
+    """
+    rd = getattr(app, "_fp_read_kw", None)
+    show = getattr(app, "_fp_show_kw_words", None)
+    if rd is None or show is None:
+        return False
+    got = rd()                      # 原版返回 (entry, note) 两元组
+    entry = got[0] if isinstance(got, tuple) else got
+    show(entry or {})
+    if unsaved:
+        var = getattr(app, "var_fp_kw_view", None)
+        try:
+            t = str(var.get() or "")
+            if t and "未保存" not in t:
+                var.set(t + " ｜ 未保存")
+        except Exception:
+            pass
+    return True
+
+
+# ---------------------------------------------------------------- 粘贴修复
+
+def _clip_text_win32(retries=5, wait=0.02):
+    """直接读 Windows 剪贴板（Unicode 优先，ANSI 兜底）。
+
+    2026-12-03 操作者：「这个加分词无法粘贴上去」。Tk 自己的 clipboard_get
+    只在「本进程碰过剪贴板」时可靠，从 BOSS/浏览器/远程桌面复制过来的文字
+    经常读成空 —— pyc 里为此专门写了 win_clipboard_text（同一个原因）。
+    这里不再依赖 Tk，直接走 Win32。
+
+    2026-12-04 再加两件事（操作者又报同一处粘不上）：
+    · OpenClipboard 会被别的程序短暂占住（远程桌面 rdpclip、WPS、输入法），
+      失败就 20ms 后重试，最多 5 次，不再一次失败就放弃；
+    · 只给 CF_TEXT/CF_OEMTEXT 的复制源（老程序、部分远程桌面）也要读出来，
+      ANSI 按 GBK → UTF-8 → latin-1 依次试。
+    """
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        k = ctypes.windll.kernel32
+        u.GetClipboardData.restype = ctypes.c_void_p       # 64 位句柄，别截成 int
+        k.GlobalLock.restype = ctypes.c_void_p
+        k.GlobalLock.argtypes = [ctypes.c_void_p]
+        k.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        tries = max(1, int(retries or 1))
+        pause = max(0.0, float(wait or 0))
+        for i in range(tries):
+            opened = False
+            try:
+                opened = bool(u.OpenClipboard(None))
+                if not opened:
+                    continue
+                # 1) CF_UNICODETEXT
+                if u.IsClipboardFormatAvailable(13):
+                    h = u.GetClipboardData(13)
+                    if h:
+                        ptr = k.GlobalLock(ctypes.c_void_p(h))
+                        if ptr:
+                            try:
+                                s = ctypes.wstring_at(ptr)
+                            finally:
+                                k.GlobalUnlock(ctypes.c_void_p(h))
+                            if s:
+                                return s
+                # 2) CF_TEXT / CF_OEMTEXT
+                for fmt in (1, 7):
+                    if not u.IsClipboardFormatAvailable(fmt):
+                        continue
+                    h = u.GetClipboardData(fmt)
+                    if not h:
+                        continue
+                    ptr = k.GlobalLock(ctypes.c_void_p(h))
+                    if not ptr:
+                        continue
+                    try:
+                        raw = ctypes.string_at(ptr)
+                    finally:
+                        k.GlobalUnlock(ctypes.c_void_p(h))
+                    raw = raw.split(b"\x00")[0]
+                    if not raw:
+                        continue
+                    for enc in ("gbk", "utf-8", "latin-1"):
+                        try:
+                            s = raw.decode(enc)
+                        except Exception:
+                            continue
+                        if s.strip():
+                            return s
+            except Exception:
+                pass
+            finally:
+                if opened:
+                    try:
+                        u.CloseClipboard()
+                    except Exception:
+                        pass
+            if i + 1 < tries and pause:
+                time.sleep(pause)
+    except Exception:
+        return ""
+    return ""
+
+
+def _clip_read(root):
+    """读剪贴板文字：先问 Tk，读不到直读 Win32（Unicode→ANSI，带重试）。"""
+    txt = ""
+    try:
+        txt = root.clipboard_get()
+    except Exception:
+        txt = ""
+    if not txt:
+        txt = _clip_text_win32()
+    return txt
+
+
+def _norm_text(w, txt):
+    """单行输入框里把换行接成空格；多行控件原样保留。"""
+    txt = str(txt).replace("\r\n", "\n").replace("\r", "\n")
+    try:
+        cls = str(w.winfo_class())
+    except Exception:
+        cls = ""
+    if cls in ("TEntry", "Entry", "TCombobox", "TSpinbox"):
+        txt = " ".join(s for s in txt.split("\n") if s.strip()).strip()
+    return txt
+
+
+def _paste_into(w, txt):
+    """把 txt 插到光标处（有选区就替换）。禁用/只读控件不动。"""
+    if not txt:
+        return False
+    try:
+        state = str(w.cget("state"))
+    except Exception:
+        state = "normal"
+    if state in ("disabled", "readonly"):
+        return False
+    try:
+        if w.selection_present():
+            w.delete("sel.first", "sel.last")
+    except Exception:
+        pass
+    try:
+        w.insert("insert", txt)
+    except Exception:
+        pass
+    else:
+        try:
+            w.see("insert")       # ttk.Entry 没有 see，失败不算插入失败
+        except Exception:
+            pass
+        return True
+    # 带 validate 的 ttk.Entry 会拒绝 insert("insert")，退成整框替换。
+    try:
+        if str(w.winfo_class()) in ("TEntry", "Entry", "TCombobox"):
+            w.delete(0, "end")
+            w.insert(0, txt)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _install_paste(root, log=print):
+    """接管输入框粘贴：Ctrl+V、Shift+Insert、右键菜单。
+
+    只替 `<<Paste>>` 这个虚拟事件（Tk 的 Ctrl+V 就是发它），不额外绑
+    `<Control-v>`，避免一次按键粘两遍。读剪贴板顺序：Tk → Win32。
+    2026-12-04：再加右键菜单「粘贴 / 全选 / 清空」——键事件被输入法或远程
+    桌面吃掉时，右键这条路照样能贴；单行框里换行自动接成空格。
+    """
+    if getattr(root, "_fp_paste_ok", False):
+        return False
+
+    warned = set()
+
+    def _once(key, msg):
+        if key in warned:
+            return
+        warned.add(key)
+        try:
+            log(msg)
+        except Exception:
+            pass
+
+    def _norm(w, txt):
+        return _norm_text(w, txt)
+
+    def _read_clip():
+        return _clip_read(root)
+
+    def _paste_now(w):
+        txt = _read_clip()
+        if not txt:
+            _once("empty", "[fpui] 粘贴：剪贴板里读不到文字（Tk/Win32 都是空），"
+                           "先复制一次再试；右键菜单同样能贴")
+            return False
+        return _paste_into(w, _norm(w, txt))
+
+    def _do(ev):
+        _paste_now(ev.widget)
+        return "break"
+
+    done = False
+    for cls in ("TEntry", "Entry", "Text", "TCombobox", "TSpinbox"):
+        try:
+            root.bind_class(cls, "<<Paste>>", _do)
+            done = True
+        except Exception:
+            pass
+    for cls in ("TEntry", "Entry", "TCombobox", "TSpinbox"):
+        try:
+            root.bind_class(cls, "<Shift-Insert>", _do)
+        except Exception:
+            pass
+
+    # ---- 右键菜单（键事件被吃时的兜底路径）----
+    try:
+        menu = tk.Menu(root, tearoff=0)
+
+        def _all(w):
+            try:
+                w.selection_range(0, "end")
+            except Exception:
+                try:
+                    w.tag_add("sel", "1.0", "end-1c")
+                except Exception:
+                    pass
+
+        def _clear(w):
+            try:
+                if str(w.winfo_class()) == "Text":
+                    w.delete("1.0", "end")
+                else:
+                    w.delete(0, "end")
+            except Exception:
+                pass
+
+        def _pop(ev):
+            w = ev.widget
+            try:
+                st = str(w.cget("state"))
+            except Exception:
+                st = "normal"
+            menu.delete(0, "end")
+            menu.add_command(label="粘贴", command=lambda: _paste_now(w))
+            menu.add_command(label="全选", command=lambda: _all(w))
+            menu.add_separator()
+            menu.add_command(label="清空", state="normal" if st == "normal" else "disabled",
+                             command=lambda: _clear(w))
+            try:
+                menu.tk_popup(ev.x_root, ev.y_root)
+            except Exception:
+                pass
+            finally:
+                try:
+                    menu.grab_release()
+                except Exception:
+                    pass
+            return "break"
+
+        for cls in ("TEntry", "Entry", "Text", "TCombobox", "TSpinbox"):
+            try:
+                root.bind_class(cls, "<Button-3>", _pop)
+            except Exception:
+                pass
+    except Exception as exc:
+        _once("menu", "[fpui] 粘贴右键菜单没装上（Ctrl+V 还能用）：%s" % exc)
+
+    root._fp_paste_ok = True
+    if done:
+        try:
+            log("[fpui] 粘贴已接管：输入框 Ctrl+V / Shift+Insert / 右键菜单，"
+                "先读 Tk 剪贴板，读不到直读 Win32（Unicode→ANSI，带重试）")
+        except Exception:
+            pass
+    return done
+
+
+# ------------------------------------------------------------ 具体专业「打开选」
+
+def _majors_appdir(app):
+    p = getattr(app, "appdir", None)
+    if p:
+        return p
+    return os.environ.get("BOSS_APPDIR") or os.getcwd()
+
+
+def _majors_in_spec(spec):
+    from rpa_replica import majorcat as mc
+    return [str(m).strip() for m in ((spec or {}).get("专业") or [])
+            if str(m).strip() not in mc.UNSET]
+
+
+def _dump_tree(w, path, depth=0, out=None):
+    """诊断用：把 Tk 控件树写进文件（BOSS_FPUI_DUMP=1 才跑）。"""
+    if out is None:
+        out = []
+    try:
+        info = []
+        for k in ("text", "variable"):
+            try:
+                v = w.cget(k)
+                if v:
+                    info.append("%s=%r" % (k, str(v)))
+            except Exception:
+                pass
+        try:
+            pk = w.pack_info()
+            if pk:
+                info.append("pack=%r" % (pk,))
+        except Exception:
+            pass
+        try:
+            gd = w.grid_info()
+            if gd:
+                info.append("grid=%r" % (gd,))
+        except Exception:
+            pass
+        out.append("%s%s %s %s" % ("  " * depth, w.winfo_class(),
+                                   str(w).split(".")[-1], " ".join(info)))
+    except Exception:
+        pass
+    try:
+        kids = w.winfo_children()
+    except Exception:
+        kids = []
+    for c in kids:
+        _dump_tree(c, path, depth + 1, out)
+    if depth == 0:
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(out) + "\n")
+        except Exception:
+            pass
+    return out
+
+
+def _install_catalog_union(log=print):
+    """把 filter_ui.save_catalog 改成「旧目录 ∪ 这次读到的」再落盘。
+
+    BOSS 的筛选抽屉是按当前岗位现推选项的：读 A 岗写一份目录，切到 B 岗再读
+    又整份覆盖成 B 的。结果就是用户切岗位时看到的筛选项「每个岗位有点不一样」，
+    A 岗读到的冷门选项在 B 岗页面上消失。这里并进已有目录，只增不减。
+    """
+    from rpa_replica import filter_ui as fu
+    if getattr(fu, "_fpui_savecat", False):
+        return False
+    orig = fu.save_catalog
+
+    def save_catalog(cat, path=None):
+        try:
+            old = fu.load_catalog(path)
+            # merge_catalog 是 *cats 变参：别传列表，否则整份被当成一个 cat
+            merged = fu.merge_catalog(old, cat)
+        except Exception as exc:
+            log("[fpui] 合并筛选目录失败（按原样写）：%s" % exc)
+            merged = cat
+        return orig(merged, path)
+
+    fu.save_catalog = save_catalog
+    fu._fpui_savecat = True
+    return True
+
+
+def _merge_all_saved_options(app, cat):
+    """把所有岗位已存 filter（含主界面模板）里的选项并进目录。
+
+    原版 `_fp_catalog_with` 只并「当前岗位」那一份：A 岗存过的选项，切到 B 岗
+    就不在勾选列表里 —— 用户看到的就是「每个岗位的筛选条件有点小小的不一样」。
+    这里并全量，选项只增不减，切到哪个岗位看到的都是同一套可选值。
+    """
+    from rpa_replica import filter_ui as fu
+    if not isinstance(cat, dict):
+        return cat
+    try:
+        sliders = set(fu.slider_sections())
+    except Exception:
+        sliders = {"年龄"}
+    specs = []
+    try:
+        for k in app._fp_all_keys():
+            specs.append(app._fp_spec_of(k))
+    except Exception:
+        pass
+    try:
+        tpl = getattr(getattr(app, "greet", None), "filter_spec", None)
+        if isinstance(tpl, dict):
+            specs.append(tpl)
+    except Exception:
+        pass
+    for spec in specs:
+        if not isinstance(spec, dict):
+            continue
+        for sec, vals in spec.items():
+            sec = str(sec or "").strip()
+            if not sec or sec in sliders:
+                continue
+            if isinstance(vals, str):
+                vals = [vals]
+            try:
+                bucket = cat.setdefault(sec, [])
+            except Exception:
+                continue
+            for v in vals or []:
+                v = str(v or "").strip()
+                if v and v not in bucket:
+                    bucket.append(v)
+    return cat
+
+
+def merge_major_options(cat, appdir=None):
+    """把 majorcat 的完整专业目录并进筛选页的「专业」小节。
+
+    原版 BUILTIN_CATALOG 里的专业只有 12 个老名字；BOSS 现在有 14 个门类、
+    几十个专业类，用户想勾「安全科学类」「体育学类」时根本找不到。
+    这里把 seed + live（logs/专业目录.json）全并进去，界面和「打开选专业…」
+    用同一份目录；「不限」保持第一个。
+    """
+    from rpa_replica import majorcat as mc
+    try:
+        names = mc.all_subs(mc.load(appdir)[0])
+    except Exception:
+        return cat
+    if not names:
+        return cat
+    try:
+        opts = cat.setdefault("专业", [])
+    except Exception:
+        return cat
+    if "不限" not in opts:
+        opts.insert(0, "不限")
+    for n in names:
+        if n not in opts:
+            opts.append(n)
+    return cat
+
+
+def _arm_major(app, scale, log=print):
+    """② 章（page_b）顶部加「专业」入口行（幂等）。"""
+    sub = getattr(app, "_fp_sub", None)
+    if sub is None:
+        return
+    try:
+        tabs = sub.tabs()
+        if len(tabs) < 2:
+            return
+        page_b = sub.nametowidget(str(tabs[1]))
+    except Exception:
+        return
+    if getattr(page_b, "_fpui_major_armed", False):
+        return
+    page_b._fpui_major_armed = True
+    if os.environ.get("BOSS_FPUI_DUMP", "0") == "1":
+        try:
+            p1 = os.path.join(_majors_appdir(app), "logs", "fpui-tree-b.txt")
+            p2 = os.path.join(_majors_appdir(app), "logs", "fpui-tree-a.txt")
+            _dump_tree(page_b, p1)
+            page_a = sub.nametowidget(str(tabs[0]))
+            _dump_tree(page_a, p2)
+            log("[fpui] 控件树已写 %s / %s" % (p1, p2))
+        except Exception as exc:
+            log("[fpui] 控件树 dump 失败：%r" % exc)
+    # 诊断用：BOSS_FPUI_GOTO=1 启动时直接切到「岗位设置」（截图核对界面用）；
+    # =2 再切到子页签「② 筛选条件」。
+    if os.environ.get("BOSS_FPUI_GOTO") in ("1", "2"):
+        try:
+            nb = getattr(app, "nb", None)
+            if nb is not None:
+                for t in nb.tabs():
+                    if "岗位设置" in str(nb.tab(t, "text")):
+                        nb.select(t)
+                        log("[fpui] 诊断：已切到岗位设置")
+                        break
+            if os.environ.get("BOSS_FPUI_GOTO") == "2":
+                sub.select(1)
+                log("[fpui] 诊断：已切到筛选条件")
+        except Exception as exc:
+            log("[fpui] 诊断切页失败：%r" % exc)
+
+    row = tk.Frame(page_b, bg="#f6f8fc")
+    kids = page_b.winfo_children()
+    placed = False
+    if kids:
+        try:
+            row.pack(side="top", fill="x", padx=8, pady=(6, 2), before=kids[0])
+            placed = True
+        except Exception:
+            placed = False
+    if not placed:
+        row.pack(side="top", fill="x", padx=8, pady=(6, 2))
+
+    def refresh_label():
+        try:
+            from rpa_replica import majorcat as mc
+            spec = app._fp_current_spec()
+            names = _majors_in_spec(spec)
+            cat, _src = mc.load(_majors_appdir(app))
+            bad = mc.unknown(cat, names)
+            if names:
+                txt = "专业已选 %d 个：%s" % (
+                    len(names),
+                    "、".join(names[:5]) + ("…" if len(names) > 5 else ""))
+                if len(names) > mc.MAX_MAJORS:
+                    txt += ("（超过 %d 个，打开选专业后只保留前 %d 个）"
+                            % (mc.MAX_MAJORS, mc.MAX_MAJORS))
+                if bad:
+                    txt += "（⚠ %s 不在目录里）" % "、".join(bad[:2])
+            else:
+                txt = "没选专业（不限）；点「打开选专业…」按一级门类 / 二级专业类勾"
+            lbl.config(text=txt)
+        except Exception:
+            lbl.config(text="专业：读取本岗位方案失败（不影响保存）")
+
+    def open_picker():
+        log("[fpui] 打开专业选择器")
+        try:
+            _open_major_picker(app, scale, refresh_label, log=log)
+        except Exception as exc:
+            log("[fpui] 专业选择器没开起来：%s" % exc)
+
+    def clear_extra():
+        try:
+            spec = app._fp_current_spec()
+        except Exception:
+            return
+        if "专业" in spec or _majors_in_spec(spec):
+            spec["专业"] = ["不限"]
+        try:
+            app._fp_render(spec)
+        except Exception:
+            pass
+        refresh_label()
+
+    lbl = tk.Label(row, text="", bg="#f6f8fc", fg="#555",
+                   font=("Microsoft YaHei UI", 10), anchor="w",
+                   justify="left", wraplength=int(520 * (scale or 1.0)))
+    lbl.pack(side="left", padx=(8, 10))
+    app._fp_major_refresh = refresh_label
+
+    ttk.Button(row, text="清空", command=clear_extra).pack(side="right",
+                                                           padx=(0, 4))
+    ttk.Button(row, text="打开选专业…",
+               command=open_picker).pack(side="right", padx=(0, 4))
+    row.bind("<Button-1>", lambda _e: open_picker())
+    refresh_label()
+    try:
+        app.root.update_idletasks()
+    except Exception:
+        pass
+
+
+def _open_major_picker(app, scale, on_done, log=print):
+    """专业选择器 v2（2026-12-03）：一级门类 / 二级专业类 的勾选树。
+
+    操作者原话：「程序选专业这一块也得改，要有一级标题二级标题」。
+    一棵树：门类（工学/理学/医学…）是父项，展开就是该门类下的专业类；
+    点专业类切换勾选，双击门类 = 该门类全选/全不选；顶部搜索，底部可手填。
+    写入的仍是当前岗位方案的 filter["专业"]（确定后还要点「保存方案」）。
+    """
+    from rpa_replica import majorcat as mc
+
+    scale = float(scale or 1.0)
+    appdir = _majors_appdir(app)
+    try:
+        spec = app._fp_current_spec()
+        if not isinstance(spec, dict):
+            spec = {}
+    except Exception:
+        spec = {}
+
+    catalog, src = mc.load(appdir)
+    raw_sel = _majors_in_spec(spec)
+    sel = mc.Selection(raw_sel, mc.MAX_MAJORS)
+    trimmed = list(raw_sel[:mc.MAX_MAJORS]) if len(raw_sel) > mc.MAX_MAJORS else []
+    state = {"catalog": catalog, "src": src, "open": set()}
+
+    root = app.root
+    win = tk.Toplevel(root)
+    win.title("选专业（一级门类 → 二级专业类）")
+    win.transient(root)
+    win.configure(bg="#f6f8fc")
+    try:
+        sw = root.winfo_screenwidth()
+        sh = root.winfo_screenheight()
+    except Exception:
+        sw, sh = 1280, 720
+    w = max(560, min(int(720 * scale), sw - 80))
+    h = max(420, min(int(640 * scale), sh - 120))
+    win.geometry("%dx%d+%d+%d" % (w, h, max(0, (sw - w) // 2),
+                                  max(0, (sh - h) // 3)))
+    win.minsize(520, 380)
+    win.resizable(True, True)
+
+    F = ("Microsoft YaHei UI", 10)
+    Fb = ("Microsoft YaHei UI", 10, "bold")
+
+    # ---- 顶行：搜索 + 计数 ----
+    top = tk.Frame(win, bg="#f6f8fc")
+    top.pack(fill="x", padx=10, pady=(10, 4))
+    tk.Label(top, text="搜专业类：", bg="#f6f8fc", font=F).pack(side="left")
+    q_var = tk.StringVar()
+    ttk.Entry(top, textvariable=q_var, font=F).pack(
+        side="left", fill="x", expand=True, padx=(0, 8))
+    cnt_lbl = tk.Label(top, text="", bg="#f6f8fc", fg="#333", font=Fb)
+    cnt_lbl.pack(side="right")
+
+    tk.Label(win, text="点专业类 = 勾上/取消；双击门类 = 该门类全选/全不选",
+             bg="#f6f8fc", fg="#666", font=("Microsoft YaHei UI", 9),
+             anchor="w").pack(fill="x", padx=12)
+
+    # ---- 树 ----
+    body = tk.Frame(win, bg="#f6f8fc")
+    tree = ttk.Treeview(body, show="tree", selectmode="browse")
+    tsb = ttk.Scrollbar(body, orient="vertical", command=tree.yview)
+    tree.configure(yscrollcommand=tsb.set)
+    tree.pack(side="left", fill="both", expand=True)
+    tsb.pack(side="right", fill="y")
+    try:
+        tree.column("#0", width=int(430 * scale), stretch=True)
+        tree.tag_configure("cat", font=Fb)
+    except Exception:
+        pass
+
+    # ---- 手填 ----
+    cust = tk.Frame(win, bg="#f6f8fc")
+    tk.Label(cust, text="目录里没有？手填：", bg="#f6f8fc", font=F).pack(side="left")
+    cust_var = tk.StringVar()
+    ent_c = ttk.Entry(cust, textvariable=cust_var, font=F)
+    ent_c.pack(side="left", fill="x", expand=True, padx=(0, 6))
+    ttk.Button(cust, text="加入已选",
+               command=lambda: _add_custom()).pack(side="right")
+
+    # ---- 已选摘要 ----
+    sel_lbl = tk.Label(win, text="", bg="#f6f8fc", fg="#555", font=F,
+                       anchor="w", justify="left", wraplength=w - 30)
+
+    # ---- 底行 ----
+    foot = tk.Frame(win, bg="#f6f8fc")
+    stat = tk.Label(foot, text="", bg="#f6f8fc", fg="#666", font=F,
+                    anchor="w", justify="left",
+                    wraplength=int(w * 0.52))
+    stat.pack(side="left", fill="x", expand=True)
+    ttk.Button(foot, text="确定（写入本岗位）",
+               command=lambda: _commit()).pack(side="right", padx=(6, 0))
+    ttk.Button(foot, text="取消", command=win.destroy).pack(side="right")
+    b_ref = ttk.Button(foot, text="从客户端刷新目录")
+    b_ref.pack(side="right", padx=(0, 6))
+    ttk.Button(foot, text="清空",
+               command=lambda: (sel.clear(), _rebuild())).pack(side="right",
+                                                               padx=(0, 6))
+    ttk.Button(foot, text="按理工补满",
+               command=lambda: _stem_all()).pack(side="right", padx=(0, 6))
+
+    # 先摆底部（按钮永远可见），树占剩下的空间
+    foot.pack(side="bottom", fill="x", padx=10, pady=(4, 10))
+    sel_lbl.pack(side="bottom", fill="x", padx=12)
+    cust.pack(side="bottom", fill="x", padx=10, pady=(0, 2))
+    body.pack(fill="both", expand=True, padx=10, pady=(2, 4))
+
+    def _say(msg, color="#666"):
+        stat.config(text=msg, fg=color)
+
+    def _sync_count():
+        n = len(sel)
+        if n >= mc.MAX_MAJORS:
+            cnt_lbl.config(
+                text="已选 %d 个（已满，BOSS 一次最多 %d 个）"
+                     % (n, mc.MAX_MAJORS),
+                fg="#b45309")
+        else:
+            cnt_lbl.config(
+                text="已选 %d 个（最多 %d 个）" % (n, mc.MAX_MAJORS),
+                fg="#333")
+        names = sel.chips()
+        if names:
+            prev = "、".join(names[:6]) + ("…" if len(names) > 6 else "")
+        else:
+            prev = "还没选（= 不限）"
+        sel_lbl.config(text=prev)
+
+    def _rebuild():
+        q = q_var.get().strip()
+        try:
+            tree.delete(*tree.get_children())
+        except Exception:
+            pass
+        for cat, subs in state["catalog"].items():
+            vis = [s for s in subs if not q or q in s or q in cat]
+            if q and not vis:
+                continue
+            chosen = sum(1 for s in subs if s in sel)
+            iid = "c::" + cat
+            opened = (iid in state["open"]) or bool(q) or chosen > 0
+            flag = "▾" if opened else "▸"
+            try:
+                tree.insert("", "end", iid=iid,
+                            text="%s %s（已选 %d / %d）"
+                                 % (flag, cat, chosen, len(subs)),
+                            open=opened, tags=("cat",))
+            except Exception:
+                continue
+            for s in vis:
+                sid = "s::" + cat + "::" + s
+                try:
+                    tree.insert(iid, "end", iid=sid,
+                                text=("☑ " if s in sel else "☐ ") + s)
+                except Exception:
+                    pass
+        extra = [n for n in sel.chips()
+                 if mc.unknown(state["catalog"], [n])]
+        if extra:
+            iid = "c::未归类"
+            try:
+                tree.insert("", "end", iid=iid,
+                            text="▾ 未归类（手填 %d）" % len(extra),
+                            open=True, tags=("cat",))
+                for n in extra:
+                    tree.insert(iid, "end", iid="s::未归类::" + n,
+                                text="☑ " + n)
+            except Exception:
+                pass
+        _sync_count()
+
+    def _remember_open():
+        try:
+            for iid in tree.get_children():
+                if tree.item(iid, "open"):
+                    state["open"].add(iid)
+                else:
+                    state["open"].discard(iid)
+        except Exception:
+            pass
+
+    def _toggle_child(iid):
+        if not iid.startswith("s::"):
+            return
+        try:
+            _c, name = iid[3:].split("::", 1)
+        except Exception:
+            return
+        if name in sel:
+            sel.remove(name)
+        else:
+            if not sel.add(name):
+                _say("已选满 %d 个（BOSS 一次最多）：先去掉一个再加" % sel.max_n,
+                     "#b45309")
+                return
+        _rebuild()
+
+    def _toggle_cat(cat):
+        subs = list(state["catalog"].get(cat) or [])
+        if not subs:
+            return
+        if all(s in sel for s in subs):
+            for s in subs:
+                sel.remove(s)
+        else:
+            for s in subs:
+                if not sel.add(s):
+                    _say("已选满 %d 个，%s 只加了一部分"
+                         % (sel.max_n, cat), "#b45309")
+                    break
+        _rebuild()
+
+    _last = {"iid": "", "t": 0.0}
+
+    def _on_click(e):
+        try:
+            iid = tree.identify_row(e.y)
+            elem = tree.identify_element(e.x, e.y)
+        except Exception:
+            return
+        if not iid or elem == "Treeitem.indicator":
+            return
+        if iid.startswith("s::"):
+            # 双击同一个专业类只算一次（否则 press 两次 = 勾上又取消）
+            now = time.time()
+            if iid == _last["iid"] and now - _last["t"] < 0.4:
+                _last["t"] = now
+                return "break"
+            _last["iid"], _last["t"] = iid, now
+            _remember_open()
+            _toggle_child(iid)
+            return "break"
+
+    def _on_dbl(e):
+        try:
+            iid = tree.identify_row(e.y)
+        except Exception:
+            return
+        if iid and iid.startswith("c::"):
+            cat = iid[3:]
+            if cat in state["catalog"]:
+                _remember_open()
+                _toggle_cat(cat)
+
+    def _stem_all():
+        for cat in ("工学", "理学", "医学"):
+            for s in state["catalog"].get(cat) or ():
+                if s in sel:
+                    continue
+                if not sel.add(s):
+                    _rebuild()
+                    _say("已按 工学 → 理学 → 医学 的顺序加满 %d 个"
+                         "（BOSS 一次最多 %d 个）" % (len(sel), sel.max_n),
+                         "#0a7d28")
+                    return
+        _rebuild()
+        _say("已把工学 / 理学 / 医学的专业类加进已选（共 %d 个，最多 %d 个）"
+             % (len(sel), sel.max_n), "#0a7d28")
+
+    def _add_custom():
+        n = cust_var.get().strip()
+        if not n:
+            return
+        if n in sel:
+            _say("「%s」已经在已选里了" % n, "#666")
+            return
+        if not sel.add(n):
+            _say("已选满了（%d 个），先移除一个" % sel.max_n, "#b45309")
+            return
+        cust_var.set("")
+        _remember_open()
+        _rebuild()
+        bad = mc.unknown(state["catalog"], [n])
+        if bad:
+            _say("已加入「%s」，它不在目录里（跑批时可能设不上），"
+                 "已放在「未归类」" % n, "#b45309")
+        else:
+            _say("已加入「%s」" % n, "#0a7d28")
+
+    q_var.trace_add("write", lambda *_a: _rebuild())
+    tree.bind("<Button-1>", _on_click, add="+")
+    tree.bind("<Double-Button-1>", _on_dbl, add="+")
+    ent_c.bind("<Return>", lambda _e: _add_custom())
+
+    def _src_text():
+        if state["src"] == "live":
+            try:
+                import io
+                import json
+                with io.open(mc.live_path(appdir), encoding="utf-8") as f:
+                    d = json.load(f)
+                ts = str(d.get("scanned_at") or "")
+            except Exception:
+                ts = ""
+            return "目录：客户端" + (" %s" % ts[5:16] if ts else "")
+        return "目录：内置快照"
+
+    def _refresh_from_client():
+        try:
+            from rpa_replica import filter_ui as fu
+            from rpa_replica import updater
+        except Exception as exc:
+            _say("刷新失败：补丁模块没加载（%s）" % exc, "#b91c1c")
+            return
+        try:
+            busy, why = updater.busy(appdir)
+        except Exception:
+            busy, why = False, ""
+        if busy:
+            _say("跑批中不刷新目录（%s）：等这批结束" % why, "#b91c1c")
+            return
+        main = None
+        try:
+            main = fu.find_main()
+        except Exception:
+            pass
+        if not main:
+            _say("没找到 BOSS 主窗口：先把客户端打开（程序启动的客户端才带"
+                 "无障碍参数）", "#b91c1c")
+            return
+        try:
+            from rpa_replica import win32 as _w32
+            _w32.show_window(main)
+            _w32.set_foreground(main)
+            time.sleep(0.35)
+        except Exception:
+            pass
+        opened = False
+        b_ref.configure(state="disabled")
+        _say("正在读客户端弹层（约 10~20 秒，别操作 BOSS 窗口）…", "#1d4ed8")
+        win.configure(cursor="watch")
+        try:
+            win.update_idletasks()
+            if not fu.drawer_open(main):
+                _say("先打开 BOSS 筛选抽屉…", "#1d4ed8")
+                win.update_idletasks()
+                opened = bool(fu.open_drawer(main, timeout=6.0))
+                if not opened:
+                    raise RuntimeError("打不开筛选抽屉：客户端可能不在"
+                                       "「推荐牛人」页")
+            cat = mc.scan_from_client(main, log=log)
+            mc.save_live(appdir, cat)
+            state["catalog"], state["src"] = mc.load(appdir)
+            _rebuild()
+            _say("目录已按客户端刷新：%d 个门类 / %d 个专业类"
+                 % (len(state["catalog"]), len(mc.all_subs(state["catalog"]))),
+                 "#0a7d28")
+        except Exception as exc:
+            _say("刷新失败：%s" % exc, "#b91c1c")
+        finally:
+            if opened:
+                try:
+                    fu.close_drawer(main)
+                except Exception:
+                    pass
+            try:
+                win.lift()
+                win.attributes("-topmost", True)
+                win.attributes("-topmost", False)
+                win.focus_force()
+            except Exception:
+                pass
+            win.configure(cursor="")
+            b_ref.configure(state="normal")
+
+    b_ref.configure(command=_refresh_from_client)
+
+    def _commit():
+        try:
+            spec2 = app._fp_current_spec()
+            if not isinstance(spec2, dict):
+                raise RuntimeError("拿不到当前岗位方案")
+        except Exception as exc:
+            _say("写不进去：%s" % exc, "#b91c1c")
+            return
+        names = sel.chips()
+        bad = mc.unknown(state["catalog"], names)
+        spec2["专业"] = names or ["不限"]
+        try:
+            app._fp_render(spec2)
+        except Exception as exc:
+            log("[fpui] 写入方案后重画失败（方案内容已改）：%s" % exc)
+        try:
+            if names:
+                app._fp_msg("本岗位专业已写入 %d 个，记得点「保存方案」。"
+                            % len(names), "#0a7d28")
+            else:
+                app._fp_msg("本岗位专业设为「不限」，记得点「保存方案」。",
+                            "#0a7d28")
+        except Exception:
+            pass
+        log("[fpui] 专业写入方案：%s%s" % (names or ["不限"],
+                                        ("（目录外：%s）" % bad) if bad else ""))
+        win.destroy()
+        try:
+            on_done()
+        except Exception:
+            pass
+
+    _rebuild()
+    if trimmed:
+        _say("本岗位方案原来有 %d 个专业，BOSS 一次最多 %d 个：已保留前 %d 个，"
+             "确定后方案里只留这 %d 个。"
+             % (len(raw_sel), mc.MAX_MAJORS, len(trimmed), len(trimmed)),
+             "#b45309")
+    elif state["src"] != "live":
+        _say("内置快照（部分门类为空）：点「从客户端刷新目录」读 BOSS 弹层，"
+             "约 10~20 秒。一次最多选 %d 个专业。" % mc.MAX_MAJORS, "#b45309")
+    else:
+        _say("目录来自客户端；BOSS 一次最多 %d 个专业，选满就加不进了。"
+             % mc.MAX_MAJORS, "#666")
+    try:
+        win.focus_set()
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------- 岗位设置页瘦身（2026-12-03）
+
+def _open_saved_dialog(app, log=print):
+    """「已保存 N 个岗位方案」明细弹窗（主页面只留一行摘要）。"""
+    lbl = getattr(app, "lbl_fp_have", None)
+    if lbl is None:
+        return
+    body = getattr(lbl, "_fp_full_text", None) or str(lbl.cget("text"))
+    win = tk.Toplevel(app.root)
+    win.title("已保存的岗位方案")
+    win.transient(app.root)
+    win.configure(bg="#f6f8fc")
+    try:
+        sw = app.root.winfo_screenwidth()
+        sh = app.root.winfo_screenheight()
+    except Exception:
+        sw, sh = 1280, 720
+    w, h = min(760, sw - 120), min(560, sh - 140)
+    win.geometry("%dx%d+%d+%d" % (w, h, max(0, (sw - w) // 2),
+                                  max(0, (sh - h) // 3)))
+    box = tk.Frame(win, bg="#f6f8fc")
+    box.pack(fill="both", expand=True, padx=10, pady=(10, 4))
+    txt = tk.Text(box, wrap="word", font=("Microsoft YaHei UI", 10),
+                  bg="#ffffff", relief="solid", borderwidth=1)
+    sb = ttk.Scrollbar(box, orient="vertical", command=txt.yview)
+    txt.configure(yscrollcommand=sb.set)
+    txt.pack(side="left", fill="both", expand=True)
+    sb.pack(side="right", fill="y")
+    txt.insert("1.0", body)
+    txt.configure(state="disabled")
+    foot = tk.Frame(win, bg="#f6f8fc")
+    foot.pack(fill="x", padx=10, pady=(0, 10))
+    ttk.Button(foot, text="关闭", command=win.destroy).pack(side="right")
+    try:
+        win.focus_set()
+    except Exception:
+        pass
+
+
+def _compact_page_a(page_a, log=print):
+    """岗位设置页瘦身：历史关键词列表、JD 框、两句超长说明。"""
+    seen = {"hist": False, "jd": False, "prof": False}
+
+    def ctx_text(w):
+        p = w
+        for _ in range(4):
+            p = getattr(p, "master", None)
+            if p is None:
+                break
+            try:
+                t = str(p.cget("text"))
+            except Exception:
+                t = ""
+            if t:
+                return t
+        return ""
+
+    def walk(w):
+        try:
+            kids = w.winfo_children()
+        except Exception:
+            return
+        for c in kids:
+            try:
+                cls = c.winfo_class()
+            except Exception:
+                cls = ""
+            if cls == "Listbox" and not seen["hist"]:
+                try:
+                    c.configure(height=4)
+                    c.master.pack_configure(expand=0, fill="x")
+                    seen["hist"] = True
+                except Exception:
+                    pass
+            elif cls == "Text":
+                head = ctx_text(c)
+                if "JD" in head and not seen["jd"]:
+                    try:
+                        c.configure(height=6)
+                        seen["jd"] = True
+                    except Exception:
+                        pass
+                elif "画像" in head and not seen["prof"]:
+                    try:
+                        c.configure(height=3)
+                        seen["prof"] = True
+                    except Exception:
+                        pass
+            elif cls in ("TLabel", "Label"):
+                try:
+                    t = str(c.cget("text"))
+                except Exception:
+                    t = ""
+                if t.startswith("内置 13 类岗位"):
+                    try:
+                        c.configure(text="内置 13 类岗位；岗位名尾巴"
+                                         "（ _ 深圳 14-18K ）会先去掉再对，"
+                                         "对不上 = 这一岗没有要求，程序会明说。")
+                    except Exception:
+                        pass
+                elif t.startswith("举例（机加件采购）"):
+                    try:
+                        c.configure(text="举例（机加件采购）：年龄 28-38、大专+、"
+                                         "一年两跳/两年三跳不要、平均在职 <2 年不要、"
+                                         "13-15K。（已存成示例方案，选它可看）")
+                    except Exception:
+                        pass
+            walk(c)
+
+    try:
+        walk(page_a)
+    except Exception as exc:
+        log("[fpui] 岗位设置页瘦身失败（不影响使用）：%s" % exc)
+
+
+# ---------------------------------------------------- 筛选条件页瘦身（2026-12-03）
+
+def _bind_fold(lf):
+    """小节标题点一下 = 收起/展开（只藏子控件，勾选状态全保留）。"""
+    if getattr(lf, "_fp_fold", None) is not None:
+        return
+    st = {"on": False, "text": str(lf.cget("text")), "info": {}}
+    lf._fp_fold = st
+    try:
+        lf.configure(text="▾" + st["text"])
+    except Exception:
+        pass
+
+    def toggle(_e=None):
+        try:
+            kids = lf.winfo_children()
+        except Exception:
+            return
+        if not st["on"]:
+            st["info"] = {}
+            for c in kids:
+                try:
+                    if c.winfo_manager() == "pack":
+                        st["info"][str(c)] = c.pack_info()
+                except Exception:
+                    pass
+            for c in kids:
+                try:
+                    c.pack_forget()
+                except Exception:
+                    pass
+            st["on"] = True
+            try:
+                lf.configure(text="▸" + st["text"])
+            except Exception:
+                pass
+        else:
+            for c in kids:
+                inf = st["info"].get(str(c))
+                if not inf:
+                    continue
+                opts = {}
+                for k in ("side", "fill", "expand", "padx", "pady",
+                          "ipadx", "ipady", "anchor"):
+                    if k in inf:
+                        opts[k] = inf[k]
+                try:
+                    c.pack(**opts)
+                except Exception:
+                    pass
+            st["on"] = False
+            try:
+                lf.configure(text="▾" + st["text"])
+            except Exception:
+                pass
+
+    try:
+        lf.bind("<Button-1>", toggle, add="+")
+    except Exception:
+        pass
+
+
+def _compact_filter(app, log=print):
+    """筛选页瘦身：63 个专业复选框的墙收进顶部「打开选专业…」，小节可折叠。"""
+    holder = getattr(app, "_fp_holder", None)
+    if holder is None:
+        return
+    try:
+        kids = holder.winfo_children()
+    except Exception:
+        return
+    for lf in kids:
+        try:
+            cls = lf.winfo_class()
+        except Exception:
+            continue
+        if not str(cls).endswith("Labelframe"):
+            continue
+        try:
+            t = str(lf.cget("text")).strip()
+        except Exception:
+            t = ""
+        if t.startswith("专业"):
+            try:
+                if lf.winfo_manager():
+                    lf.pack_forget()
+            except Exception:
+                pass
+            continue
+        _bind_fold(lf)
+
+
+# ------------------------------------------------------------ 加分词粘贴入口
+
+def _kwpaste_on():
+    return str(os.environ.get("BOSS_KWPASTE", "1") or "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def _find_var_entry(page, var):
+    """在 page 里找 textvariable 正好是 var 的输入框。"""
+    want = str(var)
+    stack = [page]
+    while stack:
+        w = stack.pop()
+        try:
+            kids = list(w.winfo_children())
+        except Exception:
+            kids = []
+        for c in kids:
+            try:
+                cls = str(c.winfo_class())
+            except Exception:
+                cls = ""
+            if cls in ("TEntry", "Entry", "TCombobox", "TSpinbox"):
+                try:
+                    if str(c.cget("textvariable") or "") == want:
+                        return c
+                except Exception:
+                    pass
+            stack.append(c)
+    return None
+
+
+def _arm_kw_paste(app, log=print):
+    """岗位设置页「加分词」旁边加一颗「粘贴」按钮，并单独绑 Ctrl+V。
+
+    2026-12-04 操作者又提：「加分项这里面要可接受粘贴进去文字」。原来只靠
+    bind_class 接管 <<Paste>>，遇到输入法/远程桌面/主题重绑就可能整条失效；
+    这里在这个输入框自己身上再绑一次，另给鼠标一颗明确按钮 —— 键被吃也能贴。
+    只动「加分词」这一个框，不碰必要条件/排除词/词表内容/阈值。
+    """
+    if not _kwpaste_on():
+        return False
+    sub = getattr(app, "_fp_sub", None)
+    if sub is None:
+        return False
+    try:
+        tabs = sub.tabs()
+        if not tabs:
+            return False
+        page_a = sub.nametowidget(str(tabs[0]))
+    except Exception:
+        return False
+    target = _find_var_entry(page_a, getattr(app, "var_fp_kw", ""))
+    if target is None or getattr(target, "_fp_kw_paste", False):
+        return False
+
+    def _msg(txt, color="#b45309"):
+        try:
+            app._fp_msg(txt, color)
+        except Exception:
+            try:
+                log("[fpui] " + txt)
+            except Exception:
+                pass
+
+    def do_paste(_e=None):
+        txt = _clip_read(app.root)
+        if not txt:
+            _msg("剪贴板里没有文字：先在别处复制一次，再点「粘贴」。")
+            return "break"
+        txt = _norm_text(target, txt)
+        if not _paste_into(target, txt):
+            _msg("这个输入框现在不能粘贴（可能被禁用/只读）。")
+            return "break"
+        try:
+            target.focus_set()
+            target.icursor("end")
+        except Exception:
+            pass
+        try:
+            app._fp_mark_dirty()
+        except Exception:
+            pass
+        try:
+            log("[fpui] 加分词已从剪贴板粘贴 %d 字" % len(txt))
+        except Exception:
+            pass
+        return "break"
+
+    for seq in ("<<Paste>>", "<Control-v>", "<Control-V>", "<Shift-Insert>"):
+        try:
+            target.bind(seq, do_paste, add="+")
+        except Exception:
+            pass
+    try:
+        row = int(target.grid_info().get("row", 1))
+    except Exception:
+        row = 1
+    try:
+        btn = ttk.Button(target.master, text="粘贴", width=5, command=do_paste)
+        btn.grid(row=row, column=4, padx=(0, 6), sticky="w")
+        target._fp_kw_paste_btn = btn
+    except Exception:
+        btn = None
+    target._fp_kw_paste = True
+    try:
+        log("[fpui] 加分词输入框已加「粘贴」按钮 + 单独 Ctrl+V/Shift+Insert 绑定"
+            + ("" if btn is not None else "（按钮没摆上，快捷键仍可用）"))
+    except Exception:
+        pass
+    return True
+
+
+# ------------------------------------------------------------ 岗位名单管理
+
+def _arm_post_mgr(app, scale, log=print):
+    """① 章岗位下拉旁加「管理岗位」按钮（幂等）。纯本地增删岗位名，不读客户端。"""
+    sub = getattr(app, "_fp_sub", None)
+    if sub is None:
+        return
+    try:
+        tabs = sub.tabs()
+        if len(tabs) < 1:
+            return
+        page_a = sub.nametowidget(str(tabs[0]))
+    except Exception:
+        return
+    if getattr(page_a, "_fpui_postmgr_armed", False):
+        return
+    page_a._fpui_postmgr_armed = True
+    # 2026-12-04：加分词输入框的可见「粘贴」按钮 + 单独 Ctrl+V 绑定。
+    try:
+        _arm_kw_paste(app, log=log)
+    except Exception as exc:
+        log("[fpui] 加分词粘贴按钮没装上（不影响 Ctrl+V）：%s" % exc)
+    # 2026-12-03：岗位设置页瘦身（历史关键词列表 / JD 框 / 两句长说明）。
+    _compact_page_a(page_a, log=log)
+
+    # 找岗位下拉所在的 line1 frame（cb_fp_post 的 parent）
+    cb = getattr(app, "cb_fp_post", None)
+    if cb is None:
+        return
+    try:
+        line1 = cb.master
+    except Exception:
+        return
+
+    def open_mgr():
+        _open_post_mgr(app, scale, log=log)
+
+    btn = ttk.Button(line1, text="管理岗位", width=8, command=open_mgr)
+    btn.pack(side="left", padx=(4, 0))
+    try:
+        log("[fpui] 岗位管理按钮已装")
+    except Exception:
+        pass
+
+
+def _open_post_mgr(app, scale, log=print):
+    """岗位名单管理弹窗：增/删岗位名，纯本地写 config，不读客户端。"""
+    import json
+    import io
+    import os
+    import shutil
+    import time
+
+    CONFIG = os.path.join(os.environ.get("BOSS_APPDIR", "."), "config.json")
+    try:
+        from . import acctpost as _ap
+    except Exception:
+        _ap = None
+    acct = ""
+    try:
+        acct = _ap.current_acct() if _ap is not None else ""
+    except Exception:
+        acct = ""
+
+    def load_names():
+        # 2026-12-04：登录账号确认后，名单按账号分舱（logs/accounts/<账号>/postcfg.json）
+        if _ap is not None and acct:
+            try:
+                n = _ap.post_names()
+                if n is not None:
+                    return n
+            except Exception:
+                pass
+        try:
+            with io.open(CONFIG, encoding="utf-8") as fh:
+                data = json.load(fh)
+            return list(data.get("greet", {}).get("post_names", []) or [])
+        except Exception:
+            return []
+
+    def save_names(names):
+        # 有账号 → 只写该账号的名单；没账号 → 维持原样写 config.json
+        if _ap is not None and acct:
+            try:
+                if _ap.save_post_names(names):
+                    return
+            except Exception:
+                pass
+        try:
+            with io.open(CONFIG, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            data = {}
+        data.setdefault("greet", {})["post_names"] = list(names)
+        bak = CONFIG + ".bak_postmgr_" + time.strftime("%Y%m%d_%H%M%S")
+        try:
+            shutil.copy2(CONFIG, bak)
+        except Exception:
+            pass
+        tmp = CONFIG + ".tmp_postmgr"
+        with io.open(tmp, "w", encoding="utf-8", newline="") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.replace(tmp, CONFIG)
+
+    names = load_names()
+
+    win = tk.Toplevel(app.root)
+    win.title("管理岗位名单（纯本地，不读客户端）"
+               + (" · 当前账号：%s" % acct if acct else ""))
+    win.transient(app.root)
+    win.geometry("%dx%d" % (int(520 * scale), int(420 * scale)))
+    win.configure(bg="#f6f8fc")
+
+    top = tk.Frame(win, bg="#f6f8fc")
+    top.pack(fill="x", padx=10, pady=(10, 4))
+    tk.Label(top, text="添加岗位：", bg="#f6f8fc",
+             font=("Microsoft YaHei UI", 10)).pack(side="left")
+    var_new = tk.StringVar()
+    ent = ttk.Entry(top, textvariable=var_new, font=("Microsoft YaHei UI", 11))
+    ent.pack(side="left", fill="x", expand=True, padx=(2, 4))
+
+    def add_name():
+        n = var_new.get().strip()
+        if not n:
+            return
+        if n in names:
+            return
+        names.append(n)
+        refresh()
+        var_new.set("")
+
+    ttk.Button(top, text="添加", command=add_name).pack(side="right")
+
+    body = tk.Frame(win, bg="#f6f8fc")
+    body.pack(fill="both", expand=True, padx=10, pady=4)
+    lst = tk.Listbox(body, font=("Microsoft YaHei UI", 11),
+                     selectmode="extended", activestyle="none",
+                     selectbackground="#dbeafe", selectforeground="#1e3a8a")
+    vsb = ttk.Scrollbar(body, orient="vertical", command=lst.yview)
+    lst.configure(yscrollcommand=vsb.set)
+    lst.pack(side="left", fill="both", expand=True)
+    vsb.pack(side="right", fill="y")
+
+    def refresh():
+        lst.delete(0, "end")
+        for n in names:
+            lst.insert("end", n)
+
+    def del_sel():
+        sel = list(lst.curselection())
+        if not sel:
+            return
+        for i in reversed(sel):
+            names.pop(i)
+        refresh()
+
+    bottom = tk.Frame(win, bg="#f6f8fc")
+    bottom.pack(fill="x", padx=10, pady=(4, 10))
+    ttk.Button(bottom, text="删除选中", command=del_sel).pack(side="left")
+    ttk.Button(bottom, text=("保存到本账号" if acct else "保存到 config.json"),
+               command=lambda: (save_names(names),
+                                app._fp_msg("岗位名单已保存（%d 个）" % len(names), "#0a7d28"),
+                                win.destroy())).pack(side="left", padx=8)
+    ttk.Button(bottom, text="取消", command=win.destroy).pack(side="right")
+
+    refresh()
+    try:
+        win.focus_set()
+    except Exception:
+        pass

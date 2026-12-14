@@ -1,0 +1,194 @@
+# -*- coding: utf-8 -*-
+"""occlcolor.py —— 修「抽屉『确定』被浮层盖住」的**误判**（颜色常量过期，不是真遮挡）。
+
+真因（2026-12-07 04:0x 实机，probe\\_occl_verify.py / \\_pix_probe.py）
+--------------------------------------------------------------------------
+冻结的 `filter_ui.pyc` 里，`confirm_covered(main, rect)` 靠 `_patch_stats`
+统计「确定」按钮那块像素的青色占比来判断它有没有被浮层盖住：
+
+    CONFIRM_TEAL   = (0, 191, 189)     # 也就是 #00BFBF
+    TEAL_TOL       = 24
+    TEAL_MIN_RATIO = 0.22              # 青色占比 >= 22% 才算「没被盖住」
+
+本机实测（2560x1600 / 150%，抽屉开着、弹层已关）：
+
+    抽屉「确定」(2141,1391,2184,1414)  主色 #00A6A7 = (0,166,167)  占 70.8%
+    与 CONFIRM_TEAL 的通道差 = (0, 25, 22)  →  G 通道差 25 > 容差 24
+    → near(CONFIRM_TEAL±24) 占比 = 0.000  →  teal = 0%  →  判「被浮层盖住了」
+
+按钮**就在那儿、就是青色的、没有任何东西盖它**（WindowFromPoint 全是 BOSS 自己的
+渲染子窗；像素采样 70.8% 是 #00A6A7）。是 BOSS 把按钮底色从 #00BFBF 换成了 #00A6A7，
+G 通道差了 25，正好比容差多 1 —— 于是**每一轮**外层「确定」都被判成遮挡，
+`confirm_ex` 拒绝提交 → 筛选条件永远落不了地 → 表现为「筛选设不上 / 停批」。
+冻结代码自己的注释写着「筛选白丢了，11-01 四次运行都是这么丢的」，同一条路。
+
+这个补丁做什么
+--------------
+只换 `_patch_stats` 里的**颜色分类器**，不动任何判定阈值：
+
+  · 坐标换算、抓图方式、返回形状、`TEAL_MIN_RATIO` / `WHITE_MAX_RATIO` 全部照旧；
+  · 青色判据从「必须落在 CONFIRM_TEAL±24 这个点上」改成
+    「**原来那条仍然成立**」**或**「广义青色：绿蓝都明显高于红（g-r>=60 且 b-r>=60）
+    且绿蓝都不低（g>=120 且 b>=120）」；
+  · 纯白判据（r,g,b 都 >=248）一个字不改 —— 真被白浮层盖住时青色占比照样是 0，
+    照样会被拦住，**不会因为这个补丁放过任何真遮挡**。
+
+实测区分度（同一块图，probe\\_occl_verify.py）：
+
+    抽屉「确定」（真青色按钮）   near=0.000   广义青色=0.628   纯白=0.193
+    抽屉「清除」（灰白按钮）     near=0.000   广义青色=0.000   纯白=0.514
+
+不做的事
+--------
+不改 `TEAL_MIN_RATIO` / `WHITE_MAX_RATIO` / `TEAL_TOL` 任何一个数；
+不改词表、筛选阈值、次数、点击节奏；不点界面、不发输入、不碰登录态。
+
+闸门与回滚
+----------
+  · `BOSS_OCCLCOLOR=0` 整个不装；删 `bootstrap.PATCHES` 里的 "occlcolor" 同效。
+  · 抓图形状和冻结代码不一致时**原样退回原函数**，不猜。
+"""
+import time
+
+from . import patchutil as pu
+
+STATE = {
+    "calls": 0,          # _patch_stats 被调几次
+    "rescued": 0,        # 原判据算 0、广义青色算得上的次数（真正救回来的）
+    "fallback": 0,       # 抓图形状不对，退回原函数的次数
+    "errors": 0,
+    "last_rect": None,
+    "last_near": None,
+    "last_hue": None,
+    "last_white": None,
+    "last_t": 0.0,
+    "logged": 0,
+}
+
+_LOG = [None]
+_ORIG = [None]
+
+
+def _say(msg, *a):
+    pu.say(_LOG[0], msg, *a)
+
+
+def report():
+    return dict(STATE)
+
+
+def _on(name, default=True):
+    return pu.env_on(name, default)
+
+
+def _stats(fu, main, rect):
+    """照冻结代码的算法重算一遍，多算一条广义青色。返回 (near, hue, white) 或 None。"""
+    got = fu._win32.grab_window_array(main)
+    if not got:
+        return None
+    try:
+        arr, off = got
+        ox, oy = off
+    except Exception:
+        # 形状不是 (arr, (ox, oy))：不猜，交给调用方退回原函数
+        raise ValueError("grab_window_array 形状不是 (arr,(ox,oy))：%r" % (type(got),))
+
+    h, w = arr.shape[:2]
+    x0 = int(rect[0]) - int(ox) + 2
+    y0 = int(rect[1]) - int(oy) + 2
+    x1 = int(rect[2]) - int(ox) - 2
+    y1 = int(rect[3]) - int(oy) - 2
+    x0 = max(0, min(w - 1, x0))
+    y0 = max(0, min(h - 1, y0))
+    x1 = max(x0 + 1, min(w, x1))
+    y1 = max(y0 + 1, min(h, y1))
+
+    reg = arr[y0:y1, x0:x1].astype('int16')
+    if reg.size == 0:
+        return None
+    r = reg[:, :, 0]
+    g = reg[:, :, 1]
+    b = reg[:, :, 2]
+
+    teal0 = getattr(fu, "CONFIRM_TEAL", (0, 191, 189))
+    tol = getattr(fu, "TEAL_TOL", 24)
+    near = ((abs(r - teal0[0]) <= tol) & (abs(g - teal0[1]) <= tol)
+            & (abs(b - teal0[2]) <= tol))
+    # 广义青色：按钮本体色 + 它的抗锯齿边都是「绿蓝明显高于红、绿蓝都不低」。
+    # 白浮层 / 灰按钮 / 深色浮层都过不了这一条。
+    hue = ((g - r >= 60) & (b - r >= 60) & (g >= 120) & (b >= 120))
+    white = (r >= 248) & (g >= 248) & (b >= 248)
+    return float(near.mean()), float(hue.mean()), float(white.mean())
+
+
+def _wrap(fu):
+    orig = getattr(fu, "_patch_stats", None)
+    if not callable(orig) or getattr(orig, "_occlcolor", False):
+        return False
+    if not hasattr(fu, "_win32") or not hasattr(fu._win32, "grab_window_array"):
+        _say("[确定色] filter_ui._win32.grab_window_array 不可用，不装")
+        return False
+    _ORIG[0] = orig
+
+    def _patch_stats(main, rect):
+        STATE["calls"] += 1
+        STATE["last_rect"] = tuple(int(v) for v in rect) if rect else None
+        STATE["last_t"] = time.time()
+        try:
+            st = _stats(fu, main, rect)
+        except ValueError:
+            STATE["fallback"] += 1
+            return _ORIG[0](main, rect)
+        except Exception:
+            STATE["errors"] += 1
+            return None
+        if st is None:
+            return None
+        near, hue, white = st
+        STATE["last_near"] = near
+        STATE["last_hue"] = hue
+        STATE["last_white"] = white
+        teal = max(near, hue)
+        if near < getattr(fu, "TEAL_MIN_RATIO", 0.22) <= hue:
+            STATE["rescued"] += 1
+            if STATE["logged"] < 3:
+                STATE["logged"] += 1
+                _say("[确定色] 「确定」按钮颜色已不是 CONFIRM_TEAL%s：原判据青色 "
+                     "%.0f%%，广义青色 %.0f%%，纯白 %.0f%% —— 按广义青色算（按钮在，"
+                     "没被盖住）。rect=%s"
+                     % (getattr(fu, "CONFIRM_TEAL", "?"), near * 100.0,
+                        hue * 100.0, white * 100.0, STATE["last_rect"]))
+        return teal, white
+
+    _patch_stats.__name__ = "_patch_stats"
+    _patch_stats.__doc__ = getattr(orig, "__doc__", None)
+    _patch_stats._occlcolor = True
+    fu._patch_stats = _patch_stats
+    return True
+
+
+def install(log=None):
+    """装补丁。开关关掉 / 找不到 filter_ui / 已经装过 → 返回 False。"""
+    _LOG[0] = log
+    if not _on("BOSS_OCCLCOLOR", True):
+        _say("[确定色] BOSS_OCCLCOLOR=0，不装")
+        return False
+    try:
+        from . import filter_ui as fu
+    except Exception as exc:
+        _say("[确定色] filter_ui 导入失败，不装：%r" % (exc,))
+        return False
+    if getattr(fu, "_occlcolor", False):
+        return False
+    if not _wrap(fu):
+        _say("[确定色] 什么都没挂上")
+        return False
+    fu._occlcolor = True
+    _say("[确定色] 已装：filter_ui._patch_stats 的青色判据加了「广义青色」一条 —— "
+         "实测 BOSS 把抽屉「确定」底色从 #00BFBF 换成了 #00A6A7，G 通道与 "
+         "CONFIRM_TEAL=(0,191,189) 差 25 > 容差 24，原判据把真按钮算成 0% 青色，"
+         "于是每轮都误判「被浮层盖住」、拒绝提交筛选（冻结代码注释里的「筛选白丢了」"
+         "就是这条）。TEAL_MIN_RATIO / WHITE_MAX_RATIO / 纯白判据一个字没改，"
+         "真被白浮层盖住照样拦得住（实测：真按钮广义青色 0.628，灰白按钮 0.000）。"
+         "BOSS_OCCLCOLOR=0 可关。")
+    return True

@@ -1,0 +1,14 @@
+@echo off
+rem 打开「招呼总览」窗口（换电脑也能用：先找 PATH 里的 pythonw，再找常见安装位置）
+setlocal
+set "PYW="
+where pythonw.exe >nul 2>&1 && set "PYW=pythonw.exe"
+if not defined PYW if exist "%LOCALAPPDATA%\Programs\Python\Python310\pythonw.exe" set "PYW=%LOCALAPPDATA%\Programs\Python\Python310\pythonw.exe"
+if not defined PYW if exist "D:\Python310\pythonw.exe" set "PYW=D:\Python310\pythonw.exe"
+if not defined PYW if exist "C:\Python310\pythonw.exe" set "PYW=C:\Python310\pythonw.exe"
+if not defined PYW (
+  echo 没找到 pythonw.exe。装 Python 3.10 时勾上 "Add python.exe to PATH"，或改这个 bat 里的路径。
+  pause
+  exit /b 1
+)
+start "" "%PYW%" "%~dp0招呼总览.pyw"

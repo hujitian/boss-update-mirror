@@ -1,0 +1,737 @@
+# -*- coding: utf-8 -*-
+"""recyclegate.py —— 慢/刷不出人先自救，最后才重启；重启后先回「推荐」页再扶岗。
+
+现场（2026-12-05，操作者另一台虚拟机）
+--------------------------------------
+① 「每次选完岗位还有条件之后 boss 就会重启，这样很浪费时间」
+② 「感觉问题就是出在重启之后，就无法找到打招呼那个界面了」
+③ 「对于数变慢或者刷不出来人，可以经常去点一下筛选条件刷新，以及最新和推荐
+   两个按钮来回切换，实在这样还是卡的不动再去重启」
+
+根因（boss_greet.pyc 静态反汇编 + 调用点确认，不靠猜）
+------------------------------------------------------
+    _greet_one_post        : _recycle_if_stale → select_post → _apply_filters
+    _note_filter_applied   : _health_note        ← 筛选刚设完就采一次健康账
+    greet_loop/_greet_approved : _health_note → _unstick_empty_list → _restart_if_degraded
+    _restart_if_degraded   : _recycle_if_stale(force_why=…) → _rehome_after_revive
+                             （**重新 select_post + _apply_filters** = 刚选好的白选一遍）
+    _rehome_after_revive   : 只 `_wait_post_selector(15)`，**从不重新进「推荐」页**；
+                             扶不回（选不回岗/打开职位点不开/重设筛选失败）就返回
+                             False → 调用方 `_risk_abort` **停掉整批**
+
+  · 「慢」的判据（`_slow_reasons`）：节点 ≥ greet.restart_when_nodes（config 里是
+    **3500**，我们自己的 preflight 认定它是演练值、正常值 6000）、读按钮 p50 ≥ 2.5 秒、
+    内存 ≥ 2500MB；外加 tuning.py 的 3000MB 硬线（越过所有频率闸）。
+  · 字节码里 `_enter_recommend`（等页面画好 → 点「推荐」→ 等岗位选择器，循环到预算
+    用完）**只有 `prepare` 调**。岗中重启后的回岗流程一次都不调；msgnav 只做单次点击
+    （`nav_click_recommend`），客户端重启后停在骨架页时点不动 —— 这就是「重启之后
+    找不到打招呼那个界面」。
+  · 便宜的招其实都在程序里：` _rebuild_list`（点「筛选→确定」把列表重拉一遍，7~18 秒，
+    筛选条件不动、不换客户端、不掉登录）、`_refresh_reco_tab`（点「最新/推荐」换一批人）、
+    `_reload_list_page`（F5）。只是触发太晚、额度太死。
+
+本补丁做什么（两层包装，都在这一份文件里，不叠第三层）
+------------------------------------------------------
+【闸门】包 `_restart_if_degraded`（本补丁排在 PATCHES 倒数第二，是最外层）：
+  ① 客户端**真卡死**（未响应 / 没有窗口 / 窗口读不出字）→ 放行重启（白屏自救那套
+     一个字不拦）。
+  ② 否则先自救，按操作者定的顺序：**点筛选条件刷新 → 最新/推荐来回切 → F5**。
+     任一级刷出列表 → 不重启（岗位和筛选不用重做）。
+     · 页签这一级：把 uinav 自己的「本岗用过哪些页签」账重置成只留最近点过的那个，
+       逼它去点另一个 = 真的来回切；`RECO_TAB_FORBIDDEN`（精选，要畅聊卡）一次都不点。
+       额度由本补丁的 BOSS_AID_TAB_MAX 管（默认每岗 4 次）。
+     · 刚选完岗位和筛选条件（这一岗还没打出第 1 个招呼）就判慢 → 既不点抽屉也不重启。
+  ③ 自救用完：列表还有卡、读得出字 → 不重启（重启换不来新人）；
+     一张卡都没有了 → 才放行重启，且因慢重启每批最多 N 次（默认 1）。
+  ④ config 里 `greet.restart_when_nodes` 还停在演练值 3500 → 抬回正常值 6000；
+     你自己改成别的数一律不动。
+
+【回岗兜底】包 `_rehome_after_revive`：
+  重启后顶部岗位选择器没出来（客户端停在首页/消息页，或页面还没画出来）→ 先调
+  `_enter_recommend(budget)`（等页面画好 → 点推荐 → 等选择器，循环到预算用完）；
+  原流程扶不回时再进一次「推荐」页、只重试这一次。扶回了就接着打，扶不回照旧停
+  （绝不在错页面上继续点人）。
+
+为什么自救成了还敢给调用方返回 True（force_why 那条路）
+------------------------------------------------------
+  `_unstick_empty_list` 拿到 False 会直接判「真到底」收工，拿到 True 才接着扫；
+  它拿到 True 之后**不会**去调 `_rehome_after_revive`（字节码里 rehome 的调用点只有
+  `_restart_if_degraded` 自己、`_hung_gate`、`_watchdog`、`_light_watch`、
+  `_empty_batch_rescue`），而本补丁排在 PATCHES 最外层、treealive 那层「返回后无条件
+  ensure()」根本不会被调到 —— 所以这个 True 不会引发一次假的回岗。它日志里那句
+  「换了一只新客户端」是固定文案，本补丁会在前面补一行说明「这次没有重启客户端」。
+
+不碰什么（这一条是硬规矩，2026-12-05 补丁层审计逐条核过）
+--------------------------------------------------------
+判定、词表、keywords_must、点击节奏、年龄换新阈值、内存硬线、锁屏/登录/验证码 ——
+一概不碰。也不自己杀进程、不自己拉客户端、不点打招呼、不解验证码。
+
+另外三条「不写」是审计抓出来的旧版越界，这版全部去掉了：
+  · **不往 config 上加属性**：`cfg.reco_tab_max` / `cfg.reload_max` 一律只读。
+    旧版在属性不存在时会 `setattr` 上去（等于偷偷改阈值），现在配置说几就是几 ——
+    `reco_tab_max < 2` 就不切页签，`reload_max` 用完就不再按 F5，日志写明。
+  · **不清字节码/别层的计数器**：`_scrolls_since_rebuild` / `_rebuild_ts` /
+    `_last_health_nodes` / `_reloads_this_post` 一个都不写（tuning、endurance、
+    rebuildcap 各有一套账，外层再清一次就是三套账互相踩）。
+  · **不认别人的额度当自己的**：本闸「因慢重启每批 N 次」只数**本闸自己放行**的
+    那几次（字节码的 `_restarts_this_batch` 是全因计数，白屏自救也会 +1，
+    拿它当额度会把必要的重启挤掉）。
+
+开关（都可回滚）
+----------------
+BOSS_RECYCLE_GATE=0                  关掉整个补丁（回到改之前）
+BOSS_AID=0                           只留旧闸门，不做自救阶梯
+BOSS_SLOW_RESTART_MAX_PER_BATCH=1    因慢重启每批最多几次
+BOSS_AID_REBUILD_MAX=2               每岗点几次「筛选→确定」重建
+BOSS_AID_TAB_MAX=4                   每岗来回切几次 最新/推荐
+BOSS_AID_F5_MAX=1                    每岗 F5 几次
+BOSS_AID_ENTER_BUDGET=45             重启后进「推荐」页的预算秒
+BOSS_AID_REHOME_RETRY=1              回岗扶不回时再试几次（0 = 不重试）
+"""
+import os
+import time
+
+# 因慢重启每批最多几次（真卡死不算，那是必须重启）。
+MAX_SLOW_PER_BATCH = 1
+# 只有还停在这个演练值上时才纠正；用户自己改成别的数就以用户为准。
+DRILL_NODES = 3500
+NORMAL_NODES = 6000
+
+# 自救阶梯的每岗额度
+AID_REBUILD_MAX = 2      # 点「筛选→确定」重拉列表
+AID_TAB_MAX = 4          # 最新/推荐 来回切
+AID_F5_MAX = 1           # F5 重载
+AID_ENTER_BUDGET = 45.0  # 重启后进「推荐」页的预算秒
+AID_REHOME_RETRY = 1     # 回岗扶不回时再试几次
+
+STATE = {
+    "blocked": 0,     # 本进程累计拦下几次重启
+    "allowed": 0,     # 本进程累计放行几次
+    "aid_ok": 0,      # 自救成功几次（没重启就接着打）
+    "aid_fail": 0,    # 自救没成几次
+    "rehome_aid": 0,  # 回岗兜底介入几次
+}
+
+# 每岗自救额度（换岗清零）
+_AID = {
+    "post": "",
+    "rebuild": 0,
+    "tab": 0,
+    "f5": 0,
+    "last_tab": "",
+}
+
+
+# ---------------------------------------------------------------- 开关
+
+def _enabled():
+    return str(os.environ.get("BOSS_RECYCLE_GATE", "1")).strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def _aid_on():
+    return str(os.environ.get("BOSS_AID", "1")).strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def _int_env(name, default, lo=0):
+    try:
+        return max(lo, int(os.environ.get(name, default)))
+    except Exception:
+        return default
+
+
+def _max_slow():
+    return _int_env("BOSS_SLOW_RESTART_MAX_PER_BATCH", MAX_SLOW_PER_BATCH)
+
+
+def _enter_budget():
+    try:
+        return max(5.0, float(os.environ.get("BOSS_AID_ENTER_BUDGET",
+                                             AID_ENTER_BUDGET)))
+    except Exception:
+        return AID_ENTER_BUDGET
+
+
+def _rehome_retry():
+    return _int_env("BOSS_AID_REHOME_RETRY", AID_REHOME_RETRY)
+
+
+def _aid_max(kind):
+    return _int_env("BOSS_AID_%s_MAX" % kind.upper(),
+                    {"rebuild": AID_REBUILD_MAX, "tab": AID_TAB_MAX,
+                     "f5": AID_F5_MAX}[kind])
+
+
+# ---------------------------------------------------------------- 小工具
+
+def _say(bg, log, fmt, *a):
+    """优先走程序自己的 logger（进 logs 下的日志文件），没有再退回 print。"""
+    try:
+        text = (fmt % a) if a else fmt
+    except Exception:
+        text = fmt
+    gl = getattr(bg, "log", None)
+    for fn in (getattr(gl, "warning", None), getattr(gl, "info", None),
+               log if callable(log) else None):
+        try:
+            if fn is not None:
+                fn(text)
+                return
+        except Exception:
+            continue
+
+
+def _pname(post):
+    try:
+        return str(getattr(post, "post_name", "") or post or "")
+    except Exception:
+        return ""
+
+
+def _hwnd(self):
+    try:
+        h = int(getattr(self, "hwnd", 0) or 0)
+    except Exception:
+        h = 0
+    if not h:
+        try:
+            h = int(getattr(getattr(self, "loc", None), "hwnd", 0) or 0)
+        except Exception:
+            h = 0
+    return h
+
+
+def _need(bg):
+    try:
+        return int(getattr(bg, "MIN_READABLE_TEXTS", 8) or 8)
+    except Exception:
+        return 8
+
+
+def _must_restart(self, bg):
+    """这一刻是不是「不重启就没法干活」。
+
+    返回 (True/False, 原因)。拿不准一律 False（不重启）—— 客户端真读不出字时
+    白屏自救阶梯会接手，不靠这条路。
+    """
+    if bool(getattr(self, "_scroll_blocked_by_hang", False)):
+        return True, "客户端未响应"
+    h = _hwnd(self)
+    if not h:
+        return True, "没有客户端窗口句柄"
+    try:
+        n = int(bg._text_count(h, tries=1, gap=0) or 0)
+    except Exception as exc:
+        return False, "可读性探测失败（%s）—— 按不重启处理" % exc
+    need = _need(bg)
+    if n < need:
+        return True, "窗口只读得出 %d 条字（要 ≥ %d）" % (n, need)
+    return False, "窗口读得出 %d 条字" % n
+
+
+def _settle_texts(self, bg, budget=None):
+    """等窗口把字画出来再判死活。
+
+    现场（12-11 22:23 / 多次「筛完就重启」）：刚点完筛选/切完页签，列表重绘
+    的 1~3 秒里 UIA 只暴露 3 条字，`_must_restart` 立刻判「读不出」→ 重启。
+    重启回来又要重新选岗 + 重设筛选，就是「筛一次重启一次」。
+
+    返回 (是否恢复, 最后读到的条数)。只在「本岗 0 个招呼」时用；已经打过招呼的
+    岗中卡死还是走原来的即刻判定，不拖时间。
+    """
+    h = _hwnd(self)
+    if not h:
+        return False, 0
+    if budget is None:
+        try:
+            budget = float(str(os.environ.get(
+                "BOSS_RECYCLE_SETTLE_SEC", "")).strip())
+        except Exception:
+            budget = 12.0
+    try:
+        budget = float(budget)
+    except Exception:
+        budget = 12.0
+    budget = min(30.0, max(0.0, budget))
+    need = _need(bg)
+    t0 = time.monotonic()
+    n = 0
+    while True:
+        gate = getattr(self, '_stop_gate', None)
+        if callable(gate):
+            gate()
+        try:
+            n = int(bg._text_count(h, tries=1, gap=0) or 0)
+        except Exception:
+            n = 0
+        if n >= need:
+            return True, n
+        if time.monotonic() - t0 >= budget:
+            return False, n
+        time.sleep(1.0)
+
+
+def _no_cards(self):
+    """列表是不是确实一张卡都没有（读不到算「不知道」= False）。"""
+    try:
+        items = self.loc.card_items()
+    except Exception:
+        return False
+    if items is None:
+        return False
+    try:
+        return len(items) == 0
+    except Exception:
+        return False
+
+
+def _batch_restarts(self):
+    """字节码自己的「本批已经重启过几次」（全因计数，只用来认「换批了」）。"""
+    try:
+        return int(getattr(self, "_restarts_this_batch", 0) or 0)
+    except Exception:
+        return 0
+
+
+# 本闸自己的「这一批因为慢放行过几次重启」。只数本闸放行的 —— 字节码那个
+# `_restarts_this_batch` 是全因计数（白屏自救、内存硬线都会 +1），拿它当额度会把
+# 必要的重启挤掉（审计 C18）。换批靠「字节码计数变小了」来认，只会更严不会更松。
+_BATCH = {"last_seen": 0, "slow": 0}
+
+
+def _slow_restarts_this_batch(self):
+    n = _batch_restarts(self)
+    if n < _BATCH["last_seen"]:
+        _BATCH["slow"] = 0
+    _BATCH["last_seen"] = n
+    return _BATCH["slow"]
+
+
+def _note_slow_restart(self):
+    """记一次「本闸因为慢放行重启」。**不**在这里快照字节码计数 ——
+    计数是原方法里才 +1 的，这里快照就永远看不到「变小了」，换批就认不出来。"""
+    _BATCH["slow"] += 1
+
+
+def _may_act(self, bg):
+    """这一刻允许不允许动现场（复用 recover 的安全闸，不另写一套）。"""
+    try:
+        from . import recover
+        if not recover.may_act(self, bg):
+            return False
+    except Exception:
+        if getattr(self, "dry_run", False):
+            return False
+        if getattr(getattr(self, "summary", None), "aborted", False):
+            return False
+        if getattr(self, "_scroll_blocked_by_hang", False):
+            return False
+        if getattr(self, "_scroll_blocked_by_lock", False):
+            return False
+        fn = getattr(bg, "desktop_locked", None)
+        if callable(fn):
+            try:
+                if fn():
+                    return False
+            except Exception:
+                pass
+    try:
+        from . import pausereal
+        if pausereal._paused(self):
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def _aid_reset(pname):
+    if pname and pname != _AID["post"]:
+        _AID["post"] = pname
+        _AID["rebuild"] = 0
+        _AID["tab"] = 0
+        _AID["f5"] = 0
+        _AID["last_tab"] = ""
+
+
+def _fix_nodes(self, bg, log):
+    """config 里 restart_when_nodes 还停在演练值 3500 → 抬回正常值 6000。
+
+    只认 3500 这一个演练值；用户自己改成别的数（5000 / 8000 / 0）一律不动。
+    放在 `_restart_if_degraded` 入口做，而不是包 `__init__`：包 __init__ 会把
+    resumejob 逐字对齐好的签名盖成 (self, *a, **k)，真栈签名探针会判失败。
+    """
+    try:
+        cfg = getattr(self, "cfg", None)
+        if cfg is None:
+            return
+        cur = int(getattr(cfg, "restart_when_nodes", 0) or 0)
+        if cur != DRILL_NODES:
+            return
+        cfg.restart_when_nodes = NORMAL_NODES
+        _say(bg, log,
+             "[重启闸] greet.restart_when_nodes %d → %d：3500 是演练值"
+             "（preflight 自己写着「正常值 6000」），3500 会让程序很频繁地重启客户端。"
+             "你自己改成别的数我不会动。",
+             cur, NORMAL_NODES)
+    except Exception as exc:
+        try:
+            log("[重启闸] 节点阈值纠正失败（按原值跑）：%s" % exc)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- 自救三级
+
+def _step_rebuild(self, bg, log, post, done):
+    """① 点「筛选→确定」把列表重拉一遍（筛选条件不动、不换客户端）。
+
+    只调字节码现成的 `_rebuild_list`，**一个计数器都不写**：滚动账/重建时间戳/
+    健康账是 tuning、endurance、rebuildcap 三层各记一套的，外层再清一次就成了
+    第四套账（审计 C5）。本闸的额度只记在 `_AID` 里。
+    """
+    if _AID["rebuild"] >= _aid_max("rebuild"):
+        return False, "点筛选重建的额度用完了（本岗 %d 次）" % _AID["rebuild"]
+    _AID["rebuild"] += 1
+    try:
+        ok = bool(self._rebuild_list(post, "变慢/刷不出人：点筛选重拉列表",
+                                     int(done or 0)))
+    except Exception as exc:
+        return False, "重建出错（%s）" % exc
+    return ok, "点「筛选→确定」把列表重拉了一遍（筛选条件不动）"
+
+
+def _uinav_tabs():
+    """uinav 模块级 `STATE["tabs"]`（{岗位名: [点过的页签]}）；拿不到返回 None。"""
+    try:
+        from . import uinav
+    except Exception:
+        return None
+    st = getattr(uinav, "STATE", None)
+    if not isinstance(st, dict):
+        return None
+    tabs = st.get("tabs")
+    return tabs if isinstance(tabs, dict) else None
+
+
+def _step_tab(self, bg, log, post, done):
+    """② 最新/推荐 来回切：把 uinav 的「本岗用过哪些页签」账重置成只留最近那个，
+    逼它去点另一个。
+
+    旧版写的是 `self._reco_tabs_used`（**没人读**，uinav 用的是模块级
+    `STATE["tabs"]`），还顺手改 `cfg.reco_tab_max` —— 属性不存在时会永久留在配置
+    对象上（审计 C2/C4）。现在：配置只读（`reco_tab_max < 2` 就不切），只动 uinav
+    自己那份本岗账，且额度由本闸的 BOSS_AID_TAB_MAX 管。
+    """
+    if _AID["tab"] >= _aid_max("tab"):
+        return False, "页签额度用完了（本岗 %d 次）" % _AID["tab"]
+    cfg = getattr(self, "cfg", None)
+    try:
+        cap = int(getattr(cfg, "reco_tab_max", 2) or 0)
+    except Exception:
+        cap = 2
+    if cap < 2:
+        return False, ("配置里 reco_tab_max=%d（不足 2）：按配置不切页签，"
+                       "不偷偷放宽" % cap)
+    key = str(getattr(post, "post_name", "")
+              or getattr(self, "_cur_post", "") or "")
+    tabs = _uinav_tabs()
+    prev = _AID.get("last_tab") or ""
+    before = []
+    if tabs is not None:
+        used = list(tabs.get(key) or [])
+        if prev:
+            before = [prev]                      # 逼它点另一个
+        elif len(used) >= 2:
+            before = [used[-1]]                  # 两个都点过：只留最近那个
+        elif len(used) == 1:
+            before = [used[0]]
+        tabs[key] = list(before)
+        _say(bg, log, "[自救] 本岗页签账重置为 %s，逼它点另一个页签"
+                      "（本闸额度每岗 %d 次，配置 reco_tab_max=%d 只读）",
+             before or ["（空）"], _aid_max("tab"), cap)
+    try:
+        ok = bool(self._refresh_reco_tab(post, done))
+    except Exception as exc:
+        return False, "切页签出错（%s）" % exc
+    if ok:
+        _AID["tab"] += 1
+        now = list(tabs.get(key) or []) if tabs is not None else []
+        if len(now) > len(before):
+            _AID["last_tab"] = now[-1]
+    return ok, "点了「%s」页签换一批人" % (_AID.get("last_tab") or "最新/推荐")
+
+
+def _step_f5(self, bg, log, post, done):
+    """③ F5 重载这一页（筛选条件不丢）。
+
+    配置 `reload_max` 和字节码的 `_reloads_this_post` 都**只读**：额度用完就跳过，
+    不改配置、也不把计数器清零（审计 C4/C6 —— 那是字节码自己的账）。
+    """
+    if _AID["f5"] >= _aid_max("f5"):
+        return False, "F5 额度用完了（本岗 %d 次）" % _AID["f5"]
+    cfg = getattr(self, "cfg", None)
+    try:
+        cap = int(getattr(cfg, "reload_max", 1) or 0)
+    except Exception:
+        cap = 1
+    if cap <= 0:
+        return False, "配置里 reload_max=%d：按配置不按 F5" % cap
+    try:
+        used = int(getattr(self, "_reloads_this_post", 0) or 0)
+    except Exception:
+        used = 0
+    if used >= cap:
+        return False, ("本岗 F5 额度已用完（%d/%d，配置 reload_max）：不重复点，"
+                       "也不改配置" % (used, cap))
+    try:
+        ok = bool(self._reload_list_page(post, done))
+    except Exception as exc:
+        return False, "F5 出错（%s）" % exc
+    if ok:
+        _AID["f5"] += 1
+    return ok, "按 F5 把这一页重载了一遍（筛选条件不丢）"
+
+
+_AID_STEPS = (
+    ("rebuild", "点筛选条件刷新", _step_rebuild),
+    ("tab", "最新/推荐来回切", _step_tab),
+    ("f5", "F5 重载", _step_f5),
+)
+
+
+def _run_aid(self, bg, log, post, done):
+    """按操作者定的顺序把便宜招用一遍。返回 (成没成, 说明)。"""
+    tried = []
+    for kind, label, fn in _AID_STEPS:
+        if not _may_act(self, bg):
+            return False, "现场现在不许动（已叫停 / 锁屏 / 暂停）"
+        ok, detail = fn(self, bg, log, post, done)
+        if ok:
+            STATE["aid_ok"] += 1
+            _say(bg, log,
+                 "[自救] %s —— 列表刷出来了，不重启客户端（岗位和筛选条件不用重做；"
+                 "本进程累计自救 %d 次）", detail, STATE["aid_ok"])
+            return True, detail
+        STATE["aid_fail"] += 1
+        tried.append("%s：%s" % (label, detail))
+        _say(bg, log, "[自救] %s没成（%s）", label, detail)
+    return False, "；".join(tried)
+
+
+# ---------------------------------------------------------------- 回岗兜底
+
+def _selector_ready(self):
+    try:
+        return bool(self._wait_post_selector(2.0))
+    except Exception:
+        return False
+
+
+def _enter_recommend(self, bg, log):
+    """按「等页面画好 → 点推荐 → 等岗位选择器」重新进推荐页（字节码现成的）。"""
+    budget = _enter_budget()
+    try:
+        ok = bool(self._enter_recommend(budget))
+    except Exception as exc:
+        _say(bg, log, "[回岗兜底] 进「推荐」页出错：%s", exc)
+        ok = False
+    if not ok:
+        try:
+            ok = bool(self._goto_recommend())
+        except Exception:
+            ok = False
+    if ok:
+        _say(bg, log, "[回岗兜底] 已回到「推荐」页（顶部岗位选择器已出现）")
+    else:
+        _say(bg, log, "[回岗兜底] 没能进「推荐」页（页面可能还没画出来，"
+                      "或前台被别的窗口占着）")
+    return ok
+
+
+# ---------------------------------------------------------------- 安装
+
+def install(log=print):
+    """装上闸门 + 回岗兜底。返回 True = 装上了。"""
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        try:
+            log("[重启闸] 装不上（不影响跑批）：%s" % exc)
+        except Exception:
+            pass
+        return False
+
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        try:
+            log("[重启闸] 找不到 GreetRunner（版本对不上？）")
+        except Exception:
+            pass
+        return False
+    if getattr(cls, "_recyclegate_installed", False):
+        return False
+
+    # ---------- ① 重启闸：先自救，真卡死才重启 ----------
+    _orig_restart = cls._restart_if_degraded
+
+    def _restart_if_degraded_gate(self, *a, **k):
+        if not _enabled() or getattr(self, "dry_run", False):
+            return _orig_restart(self, *a, **k)
+
+        # 演练值 3500 → 6000：放在这里改，不包 __init__ ——
+        # 包 __init__ 会把 resumejob 逐字对齐好的签名盖成 (self, *a, **k)，
+        # 真栈签名探针（_probe_stack_sig.py）会当场判失败。
+        _fix_nodes(self, bg, log)
+
+        post = k.get("post", a[0] if len(a) > 0 else None)
+        done = k.get("done", a[1] if len(a) > 1 else 0)
+        why = k.get("force_why", a[2] if len(a) > 2 else "")
+        why = str(why or "")
+        try:
+            n_done = int(done or 0)
+        except Exception:
+            n_done = 0
+        pname = _pname(post)
+        _aid_reset(pname)
+
+        # ① 真卡死：未响应 / 没窗口 / 读不出字 —— 自救点了也白点，放行重启。
+        must, detail = _must_restart(self, bg)
+        if must:
+            # 2026-12-12：刚设完筛选/刚切岗时，列表重绘的几秒里 UIA 只读出 3 条字，
+            # 不是真死。本岗还 0 个招呼就先等窗口画完；恢复了就绝不重启。
+            if n_done <= 0 and detail.startswith("窗口只读得出"):
+                t0 = time.monotonic()
+                ok, n2 = _settle_texts(self, bg)
+                waited = time.monotonic() - t0
+                if ok:
+                    STATE["blocked"] += 1
+                    _say(bg, log,
+                         "[重启闸] 刚设完筛选/切岗，窗口暂时只读出（%s），等了 "
+                         "%.1f 秒恢复到 %d 条字 —— 不重启，接着筛/打招呼"
+                         "（累计已拦 %d 次）",
+                         detail, waited, n2, STATE["blocked"])
+                    return False
+                # 节点暂缺不能证明客户端已死。未响应/句柄丢失仍走原有救援。
+                if _hwnd(self) and not getattr(self, '_scroll_blocked_by_hang', False):
+                    STATE['blocked'] += 1
+                    why = '筛选后等待 %.1f 秒仍读不到列表，停止本批，不反复重启客户端' % waited
+                    _say(bg, log, '[重启闸] %s', why)
+                    raise bg.Aborted(why)
+                detail = "%s；等了 %.1f 秒仍读不出" % (detail, waited)
+            STATE["allowed"] += 1
+            _say(bg, log, "[重启闸] 客户端真卡住了（%s）—— 放行重启"
+                          "（本进程累计放行 %d 次）", detail, STATE["allowed"])
+            return _orig_restart(self, *a, **k)
+
+        no_cards = _no_cards(self)
+
+        # ①.5 本岗还没打出第 1 个招呼、又不是真卡死：不管自救开没开，都不许重启。
+        # 刚选完岗位/设完筛选就换客户端，重启回来 `_rehome_after_revive` 又要
+        # 重选岗 + 重设筛选 —— 现场「筛选好几遍 + 反复重启」的根就在这。
+        # 真要换新，等本岗打出招呼后按保养线走（_recycle_if_stale）。
+        if n_done <= 0:
+            STATE["blocked"] += 1
+            _say(bg, log,
+                 "[重启闸] 刚选完岗位和筛选条件就判「慢」（%s）：这一岗还没打出"
+                 "第 1 个招呼（列表有卡=%s）—— 不点抽屉、不换页签、不 F5、"
+                 "不重启，接着筛选/打招呼（累计已拦 %d 次）",
+                 detail, "是" if no_cards else "否", STATE["blocked"])
+            return False
+
+        # ② 不是真卡死：先自救（点筛选刷新 → 最新/推荐来回切 → F5）。
+        if _aid_on():
+            if n_done > 0:
+                ok, _d = _run_aid(self, bg, log, post, n_done)
+                if ok:
+                    if why:
+                        # 调用方（`_unstick_empty_list`）拿到 False 会直接判「真到底」
+                        # 收工，拿到 True 才接着扫 —— 所以这里必须给 True。它拿到 True
+                        # 之后不会去调 `_rehome_after_revive`（字节码里 rehome 的调用点
+                        # 只有 `_restart_if_degraded` 自己 / `_hung_gate` / `_watchdog` /
+                        # `_light_watch` / `_empty_batch_rescue`），本闸又在最外层、
+                        # treealive 的「返回后无条件 ensure()」不会被调到，所以这个 True
+                        # 不会引发一次假的回岗。它日志里那句「换了一只新客户端」是固定
+                        # 文案，这里补一行说清：本次没重启。
+                        _say(bg, log,
+                             "[重启闸] 列表刷出来了：这次**没有重启客户端**"
+                             "（调用方日志里那句「换了一只新客户端」是固定说法）")
+                        return True
+                    return False
+
+        # ③ 自救用完（或关掉了自救）：只有「一张卡都没有」才值得重启。
+        if not no_cards:
+            STATE["blocked"] += 1
+            _say(bg, log,
+                 "[重启闸] 不重启客户端：%s；列表还有卡、读得出字，只是慢/没新人 —— "
+                 "重启换不来新人，还容易把好客户端关掉（累计已拦 %d 次）",
+                 detail, STATE["blocked"])
+            return False
+        if _slow_restarts_this_batch(self) >= _max_slow():
+            STATE["blocked"] += 1
+            _say(bg, log,
+                 "[重启闸] 列表已经一张卡都没有，但本批已经因为慢重启过 %d 次"
+                 "（因慢重启上限 %d）—— 这次不重启（累计已拦 %d 次）",
+                 _slow_restarts_this_batch(self), _max_slow(), STATE["blocked"])
+            return False
+        STATE["allowed"] += 1
+        _note_slow_restart(self)
+        _say(bg, log, "[重启闸] 自救用完还是一张卡都没有 —— 放行重启"
+                      "（本进程累计放行 %d 次）", STATE["allowed"])
+        return _orig_restart(self, *a, **k)
+
+    _restart_if_degraded_gate.__name__ = "_restart_if_degraded"
+    _restart_if_degraded_gate.__doc__ = getattr(_orig_restart, "__doc__", None)
+    cls._restart_if_degraded = _restart_if_degraded_gate
+
+    # ---------- ② 回岗兜底：重启后先回「推荐」页 ----------
+    _orig_rehome = getattr(cls, "_rehome_after_revive", None)
+    if callable(_orig_rehome) and not getattr(_orig_rehome, "_recyclegate_rh",
+                                              False):
+        def _rehome_after_revive_aid(self, post=None, *a, **k):
+            if (not _enabled() or not _aid_on()
+                    or getattr(self, "dry_run", False)):
+                return _orig_rehome(self, post, *a, **k)
+            if not _selector_ready(self):
+                STATE["rehome_aid"] += 1
+                _say(bg, log,
+                     "[回岗兜底] 重启后顶部岗位选择器没出来（客户端可能停在首页/消息页，"
+                     "或页面还没画出来）—— 先按「等页面画好 → 点推荐 → 等选择器」"
+                     "重新进「推荐」页（预算 %.0f 秒）", _enter_budget())
+                _enter_recommend(self, bg, log)
+            try:
+                ok = bool(_orig_rehome(self, post, *a, **k))
+            except Exception as exc:
+                _say(bg, log, "[回岗兜底] 原回岗流程抛了 %s：%s",
+                     type(exc).__name__, exc)
+                ok = False
+            if ok:
+                return True
+            if _rehome_retry() <= 0:
+                return False
+            _say(bg, log, "[回岗兜底] 原流程扶不回岗位 —— 再进一次「推荐」页，"
+                          "只重试这一次")
+            _enter_recommend(self, bg, log)
+            try:
+                return bool(_orig_rehome(self, post, *a, **k))
+            except Exception as exc:
+                _say(bg, log, "[回岗兜底] 重试时抛了 %s：%s",
+                     type(exc).__name__, exc)
+                return False
+
+        _rehome_after_revive_aid.__name__ = "_rehome_after_revive"
+        _rehome_after_revive_aid.__doc__ = getattr(_orig_rehome, "__doc__", None)
+        _rehome_after_revive_aid._recyclegate_rh = True
+        cls._rehome_after_revive = _rehome_after_revive_aid
+
+    cls._recyclegate_installed = True
+    try:
+        log("[重启闸] 已装：慢/刷不出人先自救（点筛选刷新 %d 次 → 最新/推荐来回切 "
+            "%d 次 → F5 %d 次），真卡死才重启；因慢重启每批最多 %d 次；"
+            "restart_when_nodes 演练值 %d → %d；重启后先回「推荐」页再扶岗"
+            "（BOSS_RECYCLE_GATE=0 可关）"
+            % (_aid_max("rebuild"), _aid_max("tab"), _aid_max("f5"), _max_slow(),
+               DRILL_NODES, NORMAL_NODES))
+    except Exception:
+        pass
+    return True

@@ -1,0 +1,149 @@
+# 修复记录 2026-11-26 01：150% 缩放把界面右侧切掉（按钮排 / 状态行）
+
+用户 2026-11-26 截图 + 原话：
+
+> 「类似的都帮我看看，这完全就是搞笑呢」
+
+截图是「岗位设置」页底部那排按钮：`保 存 方 案（写进 config.json）` `重新载入`
+`核对关键词（只读）` `从 BOSS 读一遍` `删除这个岗位的方案` —— 最右边那颗被切一半，
+底下那行状态字也只剩左半截。
+
+---
+
+## 一、现场证据（不改代码就能确认的部分）
+
+### 1.1 日志里两条现成的数
+
+```
+[ui] scale=1.5 tk-scaling=2.00 dpi=144
+窗口尺寸 1804x993（DPI 缩放 1.50，屏幕 1920x1080）
+```
+
+### 1.2 窗口尺寸是**按 scale 乘**出来的（字节码 `_build` 原文反汇编）
+
+```
+_w = min(int(1390 * self.scale), int(sw * 0.94))
+_h = min(int(860  * self.scale), int(sh * 0.92))
+self._wrap_px = int(_w - 90)
+minsize(min(int(920*scale), int(sw*0.7)), min(int(700*scale), int(sh*0.64)))
+```
+
+150% 时：`1390×1.5 = 2085`、`1920×0.94 = 1804` → **窗口被屏幕夹到 1804**，
+可页面里凡是乘了 `scale` 的东西还是按 2085 摆 —— 右边多出来的 ~280px 就在窗外。
+
+### 1.3 那排按钮是**按字符数**定宽的（`_build_filter_tab` 反汇编）
+
+| 按钮 | 字节码里的 width |
+|---|---|
+| 保 存 方 案（写进 config.json） | 24 |
+| 重新载入 | 10 |
+| 核对关键词（只读） | 17 |
+| 从 BOSS 读一遍 | 14 |
+| 删除这个岗位的方案 | 18 |
+
+ttk 的 `width` 单位是**字符**，一个字多宽又随 `tk-scaling` 走：
+2.00 时一排约 1280px，1.50 时约 960px。窗口只要比这个窄（比如先前被拖到
+1200/1500 那次），最后那颗「删除这个岗位的方案」必被切 —— 和截图一致。
+
+### 1.4 同一根因的其它位置
+
+字号是按 pt 的，`tk-scaling=2.00` 就整体放大 1.5 倍；而 Frame / LabelFrame /
+`_wrap_px` 的像素宽一个没变。所以下面这些是**同一类**，不是五个 bug：
+
+- 岗位设置页：底部按钮排、`lbl_fp_msg` 状态行
+- 打招呼页：① 岗位 / ② 筛选条件 两排小节标题 + 右侧说明字
+- 筛选条件页：小节标题、「名字要和 BOSS 抽屉里一字不差」这类长提示
+- 记录表 / 简历库 / 候选人 / AI 辅助：表头与长文本列
+- 各种对话框（`open_config`、`_res_dialog`、`_preview_dialog`、`_filters_dialog`）：
+  geometry 也是 `int(基准 * scale)`，同样会被屏幕夹
+
+---
+
+## 二、改法：两步，只降不升（`rpa_replica/uikit.py`）
+
+### 2.1 `install_scale_clamp()` —— 夹住主程序拿到的 scale
+
+主程序 `_main` 的顺序是死的：
+
+```
+scale = dpi_scale()                      # 150% → 1.5
+root = Tk(); root.tk.call("tk","scaling", scale*96/72)   # → 2.00
+BossGreetApp(root, scale)                # 页面全按 1.5 摆
+```
+
+pyc 不动、`boot.pyw` 也不动：在 `builtins.__build_class__` 上挂一层，
+**类建出来的那一瞬间**把 `BossGreetApp.__init__` 包一层，把 `scale` 参数夹到
+`ui_scale()`（默认 **1.2**，环境变量 `BOSS_UI_SCALE` 可调，范围 0.9~1.5）。
+
+效果：窗口 `1390×860 → 1668×1032`，本机实际落到 **1668×993**（高度仍是屏高 92%），
+铺得下；页面宽度和窗口宽度终于是一个 scale 算出来的。
+
+### 2.2 `normalize_scaling()` —— 把 tk-scaling 收到同一个系数
+
+`ui_theme.apply` 被包住，原主题跑之前先把 `tk-scaling` 夹到 `96/72 × 同一系数`
+（2.00 → 1.60），并把生效系数喂给 `ui_theme.apply` 和 `restyle` ——
+字号、表格行高、按钮 padding 一起收，不会出现「字收小了、行高还 39px」。
+
+低 DPI 机器两步都是空操作：`96 DPI` 时 `tk-scaling=1.333` 不动、`scale=1.0` 不动。
+（2026-11-26 之前 96 DPI 机器长什么样，改完还是什么样。）
+
+### 2.3 一个必须知道的细节
+
+`tk scaling` 只对**之后创建**的字体生效。同一进程里先按 2.00 建过
+`Microsoft YaHei UI 11`，再改 scaling、再建同规格字体，量出来还是老宽度
+（Tk 的字体缓存按「族+字号+字重」命中，不看 scaling）。
+
+离线实测（干净进程）：
+
+```
+scaling=2.0000  YaHei11「保存方案（写进 config.json）」= 299px  linespace 30
+scaling=1.4919  同一句话                                  = 216px  linespace 21
+```
+
+本程序恰好安全：`BossGreetApp.__init__` 在建界面之前只赋值属性 + `_load_cfg` +
+`_install_log`，`_build` 里先 geometry/minsize、**再** `ui_theme.apply`，
+apply 之前一个字体都没建。所以第 2 步放在 `apply2` 的最前面是有效的。
+
+---
+
+## 三、离线验证（`probe\_p52_uiscale_check.py`，只开一个 withdraw 的空 Tk）
+
+```
+ui_scale() = 1.2
+install_scale_clamp -> True      第二次调用 -> False（幂等）
+BossGreetApp(scale=1.5)  -> self.scale=1.200
+BossGreetApp(scale=1.25) -> self.scale=1.200
+BossGreetApp(scale=1.0)  -> self.scale=1.000     ← 96 DPI 不动
+BossGreetApp(scale=1.5)  -> self.scale=1.200     ← 关键字传参也认
+normalize: before=1.998  生效系数 k=1.200
+96 DPI 模拟：scaling=1.333 再归一 -> (1.3333, 1.0)   ← 空操作
+scale=1.50 -> 想要窗口 2085x1290（屏幕 1920x1080，被夹小 → 右侧切掉）
+scale=1.12 -> 想要窗口 1556x963（放得下）
+scale=1.20 -> 想要窗口 1668x1032（放得下）
+```
+
+`py_compile` 通过：`rpa_replica/uikit.py`。
+
+---
+
+## 四、生效时点与回滚
+
+- **要重启界面才生效**（补丁在启动时装配）。2026-11-26 17:07 那批
+  `170758-ed71` 还在跑，没动它；等这批发完/收工后再重启。
+- 回滚：`rpa_replica\uikit.py.bak_20261126_uiscale`（改前状态，直接拷回即可）。
+- 调字号：`set BOSS_UI_SCALE=1.0`（跟 100% 一样大）→ 1.1 → 1.2（默认）→ … 1.5（原样，会切）。
+- 装配日志会写两行，起没起作用一眼就能看出来：
+  - `[ui] 界面缩放上限 1.20 已挂到 BossGreetApp…`
+  - `[ui] 界面缩放收窄：tk-scaling 2.00 → 1.60…`
+
+---
+
+## 五、还没做 / 下次界面起来后要核对的
+
+1. 逐页截图核对：岗位设置（底部按钮排 + 状态行）、打招呼 ①②、筛选条件、
+   记录表、简历库、候选人、AI 辅助、配置对话框。
+2. 窄窗口：拖到 minsize（`min(920*1.2=1104, 1344)`）时按钮排是否还切。
+   如果切，说明需要给这一排加自适应（不在本补丁范围内，得另想办法）。
+3. 未实测：真·96 DPI 机器、1920×1200、2560×1600@150%（这台机器上一版日志里出现过，
+   窗口 2085×1290 是铺得下的，理论上不受影响）、4K@200%。
+4. 没改 pyc、没改 `boot.pyw`、没动批处理逻辑；`PATCHES` 仍是 28 条（钩子挂在 uikit 里）。

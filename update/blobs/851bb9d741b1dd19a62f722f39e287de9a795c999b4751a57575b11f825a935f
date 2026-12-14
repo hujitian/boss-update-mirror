@@ -1,0 +1,637 @@
+# -*- coding: utf-8 -*-
+"""城市筛选.pyw —— 城市白名单 + 开关 + 最近「期望城市不符」跳过的人。
+
+干什么
+------
+1. 左边：管理 `config.json` 里的两个键（对所有岗位生效）：
+     `greet.local_cities`     城市白名单（会打招呼的城市）
+     `greet.local_cities_on`  闸门开关；false 或缺键 = 停用但名单保留，true = 启用
+   白名单为空 = 不限；读不到城市的卡片一律放行。
+2. 右边：只读 `logs/greet_log.jsonl`，统计最近「城市不符」被跳过的人，
+   按城市聚合（人数 / 涉及岗位 / 最近一次）。双击一行就把该城市加进白名单。
+3. 保存时先备份 `config.json` 再写，只改这两个键，不动别的东西。
+
+边界
+----
+不连网、不碰客户端、不自动打招呼；只是在配置和日志上开一扇窗。
+软件正在跑的时候保存，要重启软件才生效（内存里那份是启动时读的）。
+软件「保存设置」时整份重写 config.json —— 城市白名单已由 citygate 补丁保护
+（以盘上为准），不会再被内存旧值抹掉。
+"""
+
+import csv
+import ctypes
+import io
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import tkinter as tk
+from datetime import date, timedelta
+from tkinter import messagebox, ttk
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import ui_modern as ui
+
+CONFIG = os.path.join(HERE, "config.json")
+LOGDIR = os.path.join(HERE, "logs")
+GREET_LOG = os.path.join(LOGDIR, "greet_log.jsonl")
+TOOL_LOG = os.path.join(LOGDIR, "城市筛选.log")
+
+CITY_RE = re.compile(r"期望城市是「([^」]+)」")
+
+# 全国城市：省 → 地级市 两级（含直辖市/自治州/省直辖县级/港澳）。
+# 2026-11-22 用户要求：先按省、再看省下面的地级市，别在几百个里翻。
+CITY_BY_PROVINCE = (
+    ("北京", ("北京",)),
+    ("上海", ("上海",)),
+    ("天津", ("天津",)),
+    ("重庆", ("重庆",)),
+    ("广东", (
+        "广州", "深圳", "珠海", "汕头", "佛山", "韶关", "湛江", "肇庆", "江门",
+        "茂名", "惠州", "梅州", "汕尾", "河源", "阳江", "清远", "东莞", "中山",
+        "潮州", "揭阳", "云浮",
+    )),
+    ("江苏", (
+        "南京", "无锡", "徐州", "常州", "苏州", "南通", "连云港", "淮安",
+        "盐城", "扬州", "镇江", "泰州", "宿迁",
+    )),
+    ("浙江", (
+        "杭州", "宁波", "温州", "嘉兴", "湖州", "绍兴", "金华", "衢州",
+        "舟山", "台州", "丽水",
+    )),
+    ("山东", (
+        "济南", "青岛", "淄博", "枣庄", "东营", "烟台", "潍坊", "济宁",
+        "泰安", "威海", "日照", "临沂", "德州", "聊城", "滨州", "菏泽",
+    )),
+    ("福建", (
+        "福州", "厦门", "莆田", "三明", "泉州", "漳州", "南平", "龙岩", "宁德",
+    )),
+    ("海南", ("海口", "三亚", "三沙", "儋州")),
+    ("广西", (
+        "南宁", "柳州", "桂林", "梧州", "北海", "防城港", "钦州", "贵港",
+        "玉林", "百色", "贺州", "河池", "来宾", "崇左",
+    )),
+    ("河北", (
+        "石家庄", "唐山", "秦皇岛", "邯郸", "邢台", "保定", "张家口", "承德",
+        "沧州", "廊坊", "衡水",
+    )),
+    ("山西", (
+        "太原", "大同", "阳泉", "长治", "晋城", "朔州", "晋中", "运城",
+        "忻州", "临汾", "吕梁",
+    )),
+    ("内蒙古", (
+        "呼和浩特", "包头", "乌海", "赤峰", "通辽", "鄂尔多斯", "呼伦贝尔",
+        "巴彦淖尔", "乌兰察布",
+    )),
+    ("辽宁", (
+        "沈阳", "大连", "鞍山", "抚顺", "本溪", "丹东", "锦州", "营口", "阜新",
+        "辽阳", "盘锦", "铁岭", "朝阳", "葫芦岛",
+    )),
+    ("吉林", (
+        "长春", "吉林", "四平", "辽源", "通化", "白山", "松原", "白城", "延边",
+    )),
+    ("黑龙江", (
+        "哈尔滨", "齐齐哈尔", "鸡西", "鹤岗", "双鸭山", "大庆", "伊春",
+        "佳木斯", "七台河", "牡丹江", "黑河", "绥化", "大兴安岭",
+    )),
+    ("安徽", (
+        "合肥", "芜湖", "蚌埠", "淮南", "马鞍山", "淮北", "铜陵", "安庆",
+        "黄山", "滁州", "阜阳", "宿州", "六安", "亳州", "池州", "宣城",
+    )),
+    ("江西", (
+        "南昌", "景德镇", "萍乡", "九江", "新余", "鹰潭", "赣州", "吉安",
+        "宜春", "抚州", "上饶",
+    )),
+    ("河南", (
+        "郑州", "开封", "洛阳", "平顶山", "安阳", "鹤壁", "新乡", "焦作",
+        "濮阳", "许昌", "漯河", "三门峡", "南阳", "商丘", "信阳", "周口",
+        "驻马店", "济源",
+    )),
+    ("湖北", (
+        "武汉", "黄石", "十堰", "宜昌", "襄阳", "鄂州", "荆门", "孝感", "荆州",
+        "黄冈", "咸宁", "随州", "恩施", "仙桃", "潜江", "天门",
+    )),
+    ("湖南", (
+        "长沙", "株洲", "湘潭", "衡阳", "邵阳", "岳阳", "常德", "张家界",
+        "益阳", "郴州", "永州", "怀化", "娄底", "湘西",
+    )),
+    ("四川", (
+        "成都", "自贡", "攀枝花", "泸州", "德阳", "绵阳", "广元", "遂宁",
+        "内江", "乐山", "南充", "眉山", "宜宾", "广安", "达州", "雅安", "巴中",
+        "资阳", "阿坝", "甘孜", "凉山",
+    )),
+    ("贵州", (
+        "贵阳", "六盘水", "遵义", "安顺", "毕节", "铜仁", "黔东南", "黔南",
+        "黔西南",
+    )),
+    ("云南", (
+        "昆明", "曲靖", "玉溪", "保山", "昭通", "丽江", "普洱", "临沧", "大理",
+        "红河", "文山", "西双版纳", "楚雄", "德宏", "怒江", "迪庆",
+    )),
+    ("西藏", ("拉萨", "日喀则", "昌都", "林芝", "山南", "那曲")),
+    ("陕西", (
+        "西安", "铜川", "宝鸡", "咸阳", "渭南", "延安", "汉中", "榆林",
+        "安康", "商洛", "杨凌",
+    )),
+    ("甘肃", (
+        "兰州", "嘉峪关", "金昌", "白银", "天水", "武威", "张掖", "平凉",
+        "酒泉", "庆阳", "定西", "陇南", "临夏", "甘南",
+    )),
+    ("青海", ("西宁", "海东", "海北", "黄南", "海南州", "果洛", "玉树", "海西")),
+    ("宁夏", ("银川", "石嘴山", "吴忠", "固原", "中卫")),
+    ("新疆", (
+        "乌鲁木齐", "克拉玛依", "吐鲁番", "哈密", "喀什", "伊犁", "阿克苏",
+        "昌吉", "博尔塔拉", "巴音郭楞", "克孜勒苏", "塔城", "阿勒泰", "石河子",
+    )),
+    ("香港", ("香港",)),
+    ("澳门", ("澳门",)),
+)
+# 旧引用兼容：全部市名拍平（白名单检查、测试都用它）
+CITY_LIST = tuple(c for _p, cs in CITY_BY_PROVINCE for c in cs)
+
+BG = ui.BG
+CARD = ui.CARD
+RED = ui.RED
+GREEN = ui.GREEN
+
+
+def _log(msg):
+    try:
+        os.makedirs(LOGDIR, exist_ok=True)
+        with io.open(TOOL_LOG, "a", encoding="utf-8") as fh:
+            fh.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
+
+
+def load_config():
+    with io.open(CONFIG, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+OFF_WORDS = ("0", "off", "false", "no", "关", "关闭", "停用")
+
+
+def as_on(v):
+    """闸门开关值 → bool。2026-12-02 起缺键 = 关（默认不启用）。"""
+    if v is None:
+        return False
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return bool(v)
+    return str(v).strip().lower() not in OFF_WORDS + ("",)
+
+
+def save_config(cities, on=False):
+    """只改 greet.local_cities / greet.local_cities_on；先备份，再原子替换。"""
+    cfg = load_config()
+    g = cfg.setdefault("greet", {})
+    g["local_cities"] = list(cities)
+    g["local_cities_on"] = bool(on)
+    out = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    bak = CONFIG + ".bak_city_" + stamp
+    n = 1
+    while os.path.exists(bak):     # 同一秒内连存两次也别把上一份备份盖掉
+        n += 1
+        bak = CONFIG + ".bak_city_%s_%d" % (stamp, n)
+    shutil.copy2(CONFIG, bak)
+    tmp = CONFIG + ".tmp_city"
+    with io.open(tmp, "w", encoding="utf-8", newline="") as fh:
+        fh.write(out)
+    os.replace(tmp, CONFIG)
+    _log("保存 local_cities=%s local_cities_on=%s（备份 %s）"
+         % (cities, bool(on), os.path.basename(bak)))
+    return bak
+
+
+def app_window_running():
+    """枚举顶层窗口，找软件自己的主窗（排除本工具）。"""
+    found = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def _cb(hwnd, _lp):
+        n = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
+        if n <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(n + 1)
+        ctypes.windll.user32.GetWindowTextW(hwnd, buf, n + 1)
+        t = buf.value or ""
+        if "BOSS自动打招呼" in t and "城市筛选" not in t:
+            found.append(t)
+        return True
+
+    try:
+        ctypes.windll.user32.EnumWindows(_cb, 0)
+    except Exception:
+        pass
+    return found
+
+
+def read_city_skips(days):
+    """返回 {city: [人数, 岗位集合, 最近ts]}；days<=0 = 全部。"""
+    lo = ""
+    if days > 0:
+        lo = (date.today() - timedelta(days=days - 1)).isoformat()
+    agg = {}
+    if not os.path.isfile(GREET_LOG):
+        return agg
+    with io.open(GREET_LOG, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if "城市" not in line:
+                continue
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            if lo and str(r.get("day") or "") < lo:
+                continue
+            m = CITY_RE.search(str(r.get("reason") or ""))
+            if not m:
+                continue
+            city = m.group(1).strip()
+            if not city:
+                continue
+            row = agg.setdefault(city, [0, set(), ""])
+            row[0] += 1
+            row[1].add(str(r.get("post") or ""))
+            ts = str(r.get("ts") or "")
+            if ts > row[2]:
+                row[2] = ts
+    return agg
+
+
+class CityWindow(object):
+    def __init__(self, root):
+        self.root = root
+        self.cities = []
+        self.agg = {}
+        self.dirty = False
+
+        root.title("BOSS自动打招呼 · 城市筛选")
+        self.scale = ui.prep(root, 1080, 700, 900, 540)
+        ui.apply(root, "City.Treeview", row_h=int(32 * self.scale))
+
+        self._build()
+        self.reload_config()
+        self.refresh_stats()
+        self.root.after(800, self.check_app)
+
+    # ---------------- UI ----------------
+    def _build(self):
+        head = tk.Frame(self.root, bg=BG)
+        head.pack(fill="x", padx=18, pady=(16, 8))
+        tk.Label(head, text="城市筛选", bg=BG, fg=ui.INK,
+                 font=(ui.FONT, 16, "bold")).pack(side="left")
+        tk.Label(head, text="白名单 + 因城市不符被跳过的人", bg=BG, fg=ui.MUTED,
+                 font=(ui.FONT, 9)).pack(side="left", padx=(10, 0), pady=(5, 0))
+        self.lbl_state = tk.Label(head, text="", bg=BG, fg=ui.MUTED,
+                                  font=(ui.FONT, 9, "bold"))
+        self.lbl_state.pack(side="left", padx=14, pady=(4, 0))
+        self.lbl_app = tk.Label(head, text="", bg=BG, fg=RED,
+                                font=(ui.FONT, 9))
+        self.lbl_app.pack(side="right")
+
+        body = tk.Frame(self.root, bg=BG)
+        body.pack(fill="both", expand=True, padx=18, pady=(0, 8))
+
+        # 左：白名单
+        left = tk.Frame(body, bg=CARD, highlightbackground=ui.BORDER,
+                        highlightthickness=1, width=int(370 * self.scale))
+        left.pack(side="left", fill="y", padx=(0, 12))
+        left.pack_propagate(False)
+        lin = tk.Frame(left, bg=CARD)
+        lin.pack(fill="both", expand=True, padx=14, pady=12)
+
+        tk.Label(lin, text="打招呼白名单", bg=CARD, fg=ui.INK,
+                 font=(ui.FONT, 11, "bold")).pack(anchor="w")
+        tk.Label(lin, text="对所有岗位生效 · 存在 greet.local_cities / local_cities_on",
+                 bg=CARD, fg=ui.FAINT, font=(ui.FONT, 8)).pack(anchor="w",
+                                                              pady=(2, 8))
+
+        # 开关（2026-11-30 用户要求）：以前只有「留空 = 关」，想关就得清空名单，
+        # 清完下次要开还得重新挑。现在名单和开关分开存。
+        # 2026-12-02：默认不勾选（缺键 = 关），要启用必须显式打开并保存。
+        self.var_on = tk.BooleanVar(value=False)
+        self.chk_on = tk.Checkbutton(
+            lin, text="启用城市闸门（对所有岗位生效）",
+            variable=self.var_on, command=self.on_toggle,
+            bg=CARD, fg=ui.INK, activebackground=CARD, activeforeground=ui.INK,
+            selectcolor=CARD, font=(ui.FONT, 10), anchor="w",
+            bd=0, highlightthickness=0, cursor="hand2")
+        self.chk_on.pack(fill="x", pady=(0, 8))
+        tk.Label(lin, text="关掉 = 名单保留、闸门停用；改了要点保存，重启软件生效",
+                 bg=CARD, fg=ui.FAINT, font=(ui.FONT, 8)).pack(anchor="w",
+                                                              pady=(0, 8))
+
+        list_wrap = tk.Frame(lin, bg=CARD, highlightbackground=ui.BORDER,
+                             highlightthickness=1)
+        list_wrap.pack(fill="both", expand=True)
+        self.lst = tk.Listbox(list_wrap, activestyle="none", bd=0,
+                              highlightthickness=0, bg=CARD, fg=ui.INK,
+                              font=(ui.FONT, 11), relief="flat",
+                              selectbackground=ui.ACCENT_SOFT,
+                              selectforeground="#1e3a8a",
+                              selectmode="extended")
+        self.lst.pack(side="left", fill="both", expand=True, padx=(6, 0),
+                      pady=6)
+        # 城市多了能滚，别撑着
+        ui.scrollbar(list_wrap, self.lst, self.scale).pack(
+            side="right", fill="y", pady=6, padx=(0, 4))
+        self.lst.bind("<Delete>", lambda _e: self.del_city())
+
+        addbar = tk.Frame(lin, bg=CARD)
+        addbar.pack(side="bottom", fill="x", pady=(12, 0))
+        # 全国城市两级联动：先选省（下拉只出该省的地级市），也能打字直接输。
+        # 2026-11-22 用户要求按省选，别在几百个城市里翻。
+        row1 = tk.Frame(addbar, bg=CARD)
+        row1.pack(fill="x")
+        self.var_prov = tk.StringVar()
+        self.cb_prov = ttk.Combobox(row1, textvariable=self.var_prov,
+                                    state="readonly", width=12,
+                                    font=(ui.FONT, 11))
+        self.cb_prov["values"] = tuple(p for p, _cs in CITY_BY_PROVINCE)
+        self.cb_prov.pack(side="left")
+        self.cb_prov.bind("<<ComboboxSelected>>", self._on_prov)
+        ui.Flat(row1, "删除选中", self.del_city, "soft").pack(side="right")
+        row2 = tk.Frame(addbar, bg=CARD)
+        row2.pack(fill="x", pady=(6, 0))
+        self.var_new = tk.StringVar()
+        self.cb_city = ttk.Combobox(row2, textvariable=self.var_new,
+                                    width=12, font=(ui.FONT, 11))
+        self.cb_city.pack(side="left")
+        self.cb_city["values"] = CITY_LIST  # 还没选省时给全部，选完省再收窄
+        self.cb_city.bind("<Return>", lambda _e: self.add_city())
+        self.cb_city.bind(
+            "<<ComboboxSelected>>",
+            lambda _e: (self.add_city(), self.var_new.set("")))
+        ui.Flat(row2, "添加", self.add_city, "primary", pad=(14, 5),
+                bold=True).pack(side="left", padx=(8, 0))
+
+        tk.Label(lin, text="开关关掉 = 不筛城市（名单留着）；开关开着但名单为空 =\n"
+                           "等于不限。卡片读不到「期望/最近关注」城市的人一律放行。\n"
+                           "Ctrl/Shift 多选，Delete 删除；先选省再选市，也能打字过滤。",
+                 justify="left", bg=CARD, fg=ui.MUTED,
+                 font=(ui.FONT, 8)).pack(side="bottom", anchor="w", pady=(10, 0))
+
+        # 右：日志统计
+        right = tk.Frame(body, bg=CARD, highlightbackground=ui.BORDER,
+                         highlightthickness=1)
+        right.pack(side="left", fill="both", expand=True)
+        rin = tk.Frame(right, bg=CARD)
+        rin.pack(fill="both", expand=True, padx=14, pady=12)
+
+        top = tk.Frame(rin, bg=CARD)
+        top.pack(fill="x")
+        tk.Label(top, text="因「期望城市不符」被跳过的人", bg=CARD, fg=ui.INK,
+                 font=(ui.FONT, 11, "bold")).pack(side="left")
+        self.lbl_total = tk.Label(top, text="", bg=CARD, fg=ui.MUTED,
+                                  font=(ui.FONT, 9))
+        self.lbl_total.pack(side="right")
+
+        bar = tk.Frame(rin, bg=CARD)
+        bar.pack(fill="x", pady=(10, 8))
+        self.var_range = tk.IntVar(value=7)
+        self.seg = ui.Segmented(
+            bar, (("近 7 天", 7), ("近 30 天", 30), ("全部", 0)), 7,
+            change=lambda v: (self.var_range.set(v), self.refresh_stats()),
+            leading="范围")
+        self.seg.pack(side="left")
+        ui.Flat(bar, "导出 CSV", self.export_csv, "soft").pack(side="right")
+        ui.Flat(bar, "刷新", self.refresh_stats, "soft").pack(side="right",
+                                                              padx=6)
+
+        wrap = tk.Frame(rin, bg=CARD)
+        wrap.pack(fill="both", expand=True)
+        self.tree = ui.make_tree(
+            wrap,
+            (("city", "城市", 110, "w"), ("n", "人数", 70, "center"),
+             ("posts", "涉及岗位", 90, "center"),
+             ("last", "最近一次", 190, "w")),
+            "City.Treeview", self.scale)
+        vs = ui.scrollbar(wrap, self.tree, self.scale)
+        self.tree.pack(side="left", fill="both", expand=True)
+        vs.pack(side="right", fill="y")
+        self.tree.bind("<Double-1>", self.on_double)
+        tk.Label(rin, text="双击一行 = 把该城市加进左边白名单（记得点保存）。",
+                 bg=CARD, fg=ui.FAINT, font=(ui.FONT, 9)).pack(
+                     anchor="w", pady=(8, 0))
+
+        # 底部
+        foot = tk.Frame(self.root, bg=BG)
+        foot.pack(fill="x", padx=18, pady=(0, 14))
+        self.lbl_status = tk.Label(foot, text="", bg=BG, fg=ui.MUTED,
+                                   font=(ui.FONT, 9))
+        self.lbl_status.pack(side="left")
+        ui.Flat(foot, "关闭", self.on_close, "soft").pack(side="right")
+        ui.Flat(foot, "保存", self.save, "primary", bold=True).pack(
+            side="right", padx=8)
+        ui.Flat(foot, "重新读取", self.reload_config, "ghost").pack(side="right")
+
+    # ---------------- 数据 ----------------
+    def reload_config(self):
+        try:
+            cfg = load_config()
+            g = cfg.get("greet") or {}
+            self.cities = [str(x).strip() for x in (g.get("local_cities") or [])
+                           if str(x).strip()]
+            self.var_on.set(as_on(g.get("local_cities_on")))
+            self.dirty = False
+            self.render_cities()
+            self.set_status("已读取 config.json：" + self._state_text(), GREEN)
+        except Exception as exc:
+            self.set_status("读 config.json 失败：%s" % exc, RED)
+            messagebox.showerror("读配置失败", str(exc), parent=self.root)
+
+    def _state_text(self):
+        on, n = self.var_on.get(), len(self.cities)
+        if not on:
+            return "闸门关（名单保留 %d 个城市）" % n
+        if not n:
+            return "闸门开，但白名单为空 = 实际不限"
+        return "闸门开（%d 个城市）" % n
+
+    def render_cities(self):
+        self.lst.delete(0, "end")
+        for c in self.cities:
+            self.lst.insert("end", c)
+        on, n = self.var_on.get(), len(self.cities)
+        if not on:
+            text, fg = "城市闸门：关 · 名单保留 %d 个" % n, "#8a6d00"
+        elif not n:
+            text, fg = "城市闸门：开 · 白名单空 = 实际不限", "#8a6d00"
+        else:
+            text, fg = "城市闸门：开 · %d 个白名单城市" % n, GREEN
+        self.lbl_state.config(text=text, fg=fg)
+
+    def on_toggle(self):
+        self.dirty = True
+        self.render_cities()
+        self.set_status("开关已改成「%s」（未保存）"
+                        % ("开" if self.var_on.get() else "关"), "#8a6d00")
+
+    def refresh_stats(self):
+        days = int(self.var_range.get())
+        try:
+            self.agg = read_city_skips(days)
+        except Exception as exc:
+            self.agg = {}
+            self.lbl_total.config(text="读日志失败：%s" % exc)
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        rows = sorted(self.agg.items(), key=lambda kv: (-kv[1][0], kv[0]))
+        for city, (n, posts, last) in rows:
+            self.tree.insert("", "end", iid=city,
+                             values=(city, n, len(posts), last[:16]))
+        total = sum(v[0] for v in self.agg.values())
+        span = "近 %d 天" % days if days else "全部"
+        self.lbl_total.config(
+            text="%s：%d 人 · %d 个城市" % (span, total, len(rows)))
+        if rows:
+            self.set_status("日志统计完：%s共 %d 人因城市不符被跳过"
+                            % (span, total), "#555")
+        else:
+            self.set_status("%s日志里没有「城市不符」记录" % span, "#888")
+
+    # ---------------- 动作 ----------------
+    def _on_prov(self, _e=None):
+        """选中省 → 市下拉只出该省的地级市；直辖市/港澳直接把市填好。"""
+        prov = self.var_prov.get().strip()
+        if not prov:
+            return
+        for p, cs in CITY_BY_PROVINCE:
+            if p == prov:
+                self.cb_city["values"] = cs
+                self.var_new.set(cs[0] if len(cs) == 1 else "")
+                self.cb_city.focus_set()
+                return "break"
+        return "break"
+
+    def add_city(self, name=None):
+        city = (name if name is not None else self.var_new.get()).strip()
+        if not city:
+            return
+        if any(ch.isspace() for ch in city):
+            self.set_status("城市名里不要带空格", RED)
+            return
+        if city in self.cities:
+            self.lst.selection_clear(0, "end")
+            idx = self.cities.index(city)
+            self.lst.selection_set(idx)
+            self.lst.see(idx)
+            self.set_status("「%s」已经在白名单里" % city, "#8a6d00")
+            return
+        self.cities.append(city)
+        self.dirty = True
+        self.render_cities()
+        self.var_new.set("")
+        self.lst.selection_clear(0, "end")
+        self.lst.selection_set("end")
+        self.lst.see("end")
+        self.set_status("已加「%s」（未保存）" % city, "#8a6d00")
+
+    def del_city(self):
+        sel = list(self.lst.curselection())
+        if not sel:
+            self.set_status("先在左边选中要删的城市", "#8a6d00")
+            return
+        for idx in reversed(sel):
+            city = self.cities.pop(idx)
+            _log("删除城市 %s（未保存）" % city)
+        self.dirty = True
+        self.render_cities()
+        self.set_status("已删除（未保存）", "#8a6d00")
+
+    def on_double(self, _evt):
+        sel = self.tree.selection()
+        if sel:
+            self.add_city(sel[0])
+
+    def save(self):
+        if not self.dirty:
+            self.set_status("没有改动，不用保存", "#555")
+            return
+        if self.lbl_app.cget("text"):
+            if not messagebox.askyesno(
+                    "软件正在运行",
+                    "软件正在运行。保存后请重启软件，否则本次改动要等它重启才生效。\n"
+                    "（城市白名单本身不会被软件保存设置覆盖 —— citygate 补丁以盘上为准。）\n\n"
+                    "仍然保存吗？",
+                    parent=self.root):
+                return
+        try:
+            bak = save_config(self.cities, self.var_on.get())
+        except Exception as exc:
+            self.set_status("保存失败：%s" % exc, RED)
+            messagebox.showerror("保存失败", str(exc), parent=self.root)
+            return
+        self.dirty = False
+        self.render_cities()
+        self.set_status("已保存（%s；备份 %s）。下次开批生效。"
+                        % (self._state_text(), os.path.basename(bak)), GREEN)
+
+    def export_csv(self):
+        if not self.agg:
+            self.set_status("没有可导出的记录", "#8a6d00")
+            return
+        out = os.path.join(LOGDIR, "城市不符-%s.csv" % time.strftime("%Y%m%d"))
+        try:
+            with io.open(out, "w", encoding="utf-8-sig", newline="") as fh:
+                w = csv.writer(fh)
+                w.writerow(["城市", "人数", "涉及岗位数", "最近一次"])
+                for city, (n, posts, last) in sorted(
+                        self.agg.items(), key=lambda kv: -kv[1][0]):
+                    w.writerow([city, n, len(posts), last])
+        except Exception as exc:
+            self.set_status("导出失败：%s" % exc, RED)
+            return
+        self.set_status("已导出 %s" % out, GREEN)
+        messagebox.showinfo("导出完成", out, parent=self.root)
+
+    def check_app(self):
+        names = app_window_running()
+        if names:
+            self.lbl_app.config(text="软件正在运行：保存前先停批")
+        else:
+            self.lbl_app.config(text="")
+        self.root.after(5000, self.check_app)
+
+    def on_close(self):
+        if self.dirty:
+            if not messagebox.askyesno("还没保存",
+                                       "白名单有改动还没保存，确定关闭？",
+                                       parent=self.root):
+                return
+        self.root.destroy()
+
+    def set_status(self, text, color="#555"):
+        self.lbl_status.config(text=text, fg=color)
+
+
+def main():
+    # 150%/200% 缩放下别糊成一片
+    ui.enable_dpi()
+    root = tk.Tk()
+    CityWindow(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        import traceback
+        _log("窗口崩了：\n" + traceback.format_exc())
+        try:
+            ctypes.windll.user32.MessageBoxW(
+                None, "城市筛选窗口起不来，详情见 logs\\城市筛选.log",
+                "BOSS自动打招呼", 0x10)
+        except Exception:
+            pass
+        raise

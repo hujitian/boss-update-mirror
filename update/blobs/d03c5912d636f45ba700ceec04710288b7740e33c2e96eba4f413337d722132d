@@ -1,0 +1,207 @@
+# -*- coding: utf-8 -*-
+"""桌面入口：用 Python 3.10 跑原版字节码 + 修好的 uia.py。
+
+为什么不直接用那个 exe：部署的 v2.12.0 exe 里那份 rpa_replica/uia.py 有 64 位
+指针截断（见 修复记录-20261118-01-BSTR指针被截断导致access-violation.md），
+第一次按名字精确找控件就 access violation，每次都在阶段 3 第 16 步死。
+这里放的是同一个版本的原始字节码，只有 uia.py 换成了修好的源码，
+行为与原版一致，但不再崩。
+
+目录约定：本文件必须跟 boss_greet_app.pyc、config.json 放在同一层，
+程序靠 __file__ 认自己的目录（config.json / logs / 简历库 都在那里）。
+"""
+import importlib.machinery
+import importlib.util
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PYC = os.path.join(HERE, "boss_greet_app.pyc")
+# 无人工干预的启动（安装器自检/沙箱回归）用 BOSS_NO_MSGBOX=1 跳过弹框，
+# 否则 MessageBox 会一直等人点，进程挂着不退。
+_NOBOX = os.environ.get("BOSS_NO_MSGBOX") == "1"
+
+
+def _msg(text, flags=0x10):
+    if _NOBOX:
+        return
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, text, "BOSS自动打招呼", flags)
+    except Exception:
+        pass
+
+if not os.path.isfile(PYC):
+    # 没有控制台，只能落盘 + 弹个框，别静默失败
+    try:
+        os.makedirs(os.path.join(HERE, "logs"), exist_ok=True)
+        with open(os.path.join(HERE, "logs", "launcher.log"), "a",
+                  encoding="utf-8") as fh:
+            fh.write("[boot] 找不到 %s\n" % PYC)
+    except Exception:
+        pass
+    _msg("找不到 boss_greet_app.pyc：\n%s" % PYC)
+    raise SystemExit(2)
+
+os.environ["BOSS_APPDIR"] = HERE
+os.chdir(HERE)
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+# pythonw 没有控制台：sys.stdout 是 None，直接 print 会炸。落盘留痕。
+try:
+    os.makedirs(os.path.join(HERE, "logs"), exist_ok=True)
+    _fh = open(os.path.join(HERE, "logs", "launcher.log"), "a",
+               encoding="utf-8", buffering=1)
+    sys.stdout = _fh
+    sys.stderr = _fh
+    print("\n[boot] %s 启动 | python %s" % (
+        __import__("time").strftime("%Y-%m-%d %H:%M:%S"),
+        sys.version.split()[0]))
+except Exception:
+    pass
+
+sys.argv[0] = PYC
+
+# 启动反馈（2026-12-01）：第一次启动要先查更新（最多 60 秒）再装 69 个补丁，
+# 这期间桌面一点反应都没有，用户以为没启动、再双击一次（撞单实例保护弹框，
+# 更像卡死）。先弹一个状态小窗，主界面出来自己关；BOSS_SPLASH=0 可关，
+# 任何异常都不影响启动。
+try:
+    from rpa_replica import splash
+    _sp = splash.show(HERE)
+except Exception:
+    import traceback
+    traceback.print_exc()
+    _sp = None
+
+
+def _step(text):
+    try:
+        if _sp:
+            _sp.step(text)
+    except Exception:
+        pass
+
+
+def _say_time(name, t0):
+    print("[boot] %s 用了 %.1f 秒" % (name, __import__("time").time() - t0))
+
+
+_step("第 1 步 / 3：检查更新（最多 60 秒，别重复双击）")
+
+
+# 装补丁（每加一处补丁只改 bootstrap.py，不用改这个文件）：
+#   winfix    —— 客户端最小化时 Chromium 不渲染 → 等岗位选择器之前先还原
+#                （2026-11-19 13:34 那次整批中止的根因）
+#   preflight —— 每次开跑前体检配置/岗位方案/机器/客户端，不过就不开跑
+#   batchguard—— 单批硬闸：同一时刻只许一个跑批/界面，旧的一律先清掉（2026-11-21）
+# 任何一处装不上都不影响程序启动（错误进 logs\launcher.log）。
+try:
+    from rpa_replica import batchguard
+    if not batchguard.ensure_single(log=print):
+        # 已经有一批在跑（2026-11-29）：绝不 taskkill 正在干活的那一批，
+        # 本次启动直接退出（ensure_single 已经弹框说明过了）。
+        print("[boot] 已有一批在跑，本次不启动")
+        try:
+            if _sp:
+                _sp.done()
+        except Exception:
+            pass
+        raise SystemExit(0)
+except SystemExit:
+    raise
+except Exception:
+    import traceback
+    traceback.print_exc()
+
+# 增量更新（2026-11-29）：必须在 bootstrap.install_all() 之前 —— 这时一个补丁
+# 都还没 import，替换 .py/.pyc 绝对安全；换完再装补丁，装上的就是新代码。
+# 默认 mode=notify 只下载不替换；配了 source 才动手。任何异常都不影响启动。
+# 2026-12-01 安装包式覆盖更新：清单带 installer 时优先下 setup.exe；下好后
+# 本次启动就退出，让安装器静默覆盖安装并 --relaunch 拉起新版本。
+try:
+    from rpa_replica import updater
+    _t = __import__("time").time()
+    print("[boot] 更新：%s" % updater.boot_apply(HERE, log=print))
+    _say_time("检查更新", _t)
+    if updater.run_staged_setup(HERE, log=print):
+        print("[boot] 安装包覆盖安装已启动，本次退出")
+        _step("正在换新版本，装完会自动打开…")
+        try:
+            if _sp:
+                _sp.done()
+        except Exception:
+            pass
+        raise SystemExit(0)
+except SystemExit:
+    raise
+except Exception:
+    import traceback
+    traceback.print_exc()
+
+_step("第 2 步 / 3：装补丁（几秒）")
+try:
+    from rpa_replica import bootstrap
+    _t = __import__("time").time()
+    bootstrap.install_all(log=print)
+    _say_time("装补丁", _t)
+except Exception:
+    import traceback
+    traceback.print_exc()
+
+_step("第 3 步 / 3：打开界面（主窗口马上出来）")
+
+
+_loader = importlib.machinery.SourcelessFileLoader("__main__", PYC)
+_spec = importlib.util.spec_from_file_location("__main__", PYC, loader=_loader)
+_mod = importlib.util.module_from_spec(_spec)
+sys.modules["__main__"] = _mod
+try:
+    _loader.exec_module(_mod)
+except SystemExit:
+    raise
+except BaseException:
+    import traceback
+    traceback.print_exc()
+    # 启动就挂的机器，人是看不到日志的 —— 先落 crash 文件，再后台传回去
+    try:
+        import time as _t2
+        _ld = os.path.join(HERE, "logs")
+        os.makedirs(_ld, exist_ok=True)
+        _cp = os.path.join(_ld, "crash-%s.log" % _t2.strftime("%Y%m%d-%H%M%S"))
+        with open(_cp, "w", encoding="utf-8") as _f:
+            _f.write("".join(traceback.format_exc()))
+    except Exception:
+        pass
+    try:
+        import subprocess as _sp2
+        _sh = os.path.join(HERE, "日志回传.py")
+        if os.path.isfile(_sh):
+            _flags = 0
+            for _n in ("CREATE_NO_WINDOW", "DETACHED_PROCESS",
+                       "CREATE_NEW_PROCESS_GROUP"):
+                _flags |= int(getattr(_sp2, _n, 0) or 0)
+            _sp2.Popen([sys.executable, "-X", "utf8", _sh, "--upload",
+                        "--days", "2", "--app", HERE],
+                       cwd=HERE, stdout=_sp2.DEVNULL, stderr=_sp2.DEVNULL,
+                       stdin=_sp2.DEVNULL, creationflags=_flags, close_fds=True)
+    except Exception:
+        # 回传自己起不来也别吞掉：写进 launcher.log，人好定位
+        import traceback
+        traceback.print_exc()
+    try:
+        if _sp:
+            _sp.done()
+    except Exception:
+        pass
+    _msg("启动失败，详情见 logs\\launcher.log")
+    raise
+finally:
+    # 程序正常退出（或被关掉）时把状态窗收掉，别留个孤儿窗
+    try:
+        if _sp:
+            _sp.done()
+    except Exception:
+        pass
+

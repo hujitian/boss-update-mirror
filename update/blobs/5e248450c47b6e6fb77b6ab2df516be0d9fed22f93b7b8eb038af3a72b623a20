@@ -1,0 +1,707 @@
+# -*- coding: utf-8 -*-
+"""relax.py —— 本次批次临时放宽（活跃度 / 薪资待遇），批次结束自动恢复默认。
+
+用户原话（11-27 23:2x）
+    「你这个范围还是太窄了。想办法可以放宽一部分的条件，比如说最近活跃度、
+      薪资。你不要去改变我默认的一个条件，就下次调的时候，我还是这个条件。
+      你可以在这次打招呼当中，放宽，比如说时间和薪资，这两个是我能放宽一到两档的，
+      薪资的话就是可以选不限。但是下次打招呼的时候，还要给我恢复成默认，
+      他只是临时的，这个逻辑一定要搞正确。」
+
+放宽的两维（只有这两维，别的一律不动）
+--------------------------------------
+· **活跃度**：抽屉里是单选，从窄到宽
+     刚刚活跃 → 今日活跃 → 3日内活跃 → 本周活跃 → 本月活跃 → 不限
+  放宽一档 = 往后挪一格；当前值不在表里（现场选项变了）→ 这一维不放。
+· **薪资待遇**：抽屉里是单选（2026-11-28 实测：一次勾三格只认一格）
+     3K以下 / 3-5K / 5-10K / 10-20K / 20-50K / 50K以上 / 不限
+  放宽一档 = 直接改「不限」（用户原话「薪资的话就是可以选不限」）。
+  不再「补左右相邻两格」—— 那次多勾的两格对不上账，把整批停在第 29 步了。
+  要退回老行为：`BOSS_RELAX_SALARY_MODE=adjacent`。
+
+档位怎么走（2026-12-10 起默认 staged）
+-------------------------------------
+    活跃度一档一档放：刚刚活跃 → 今日活跃 → 3日内活跃 → 本周活跃 → 本月活跃
+    （封顶 BOSS_RELAX_ACTIVE_MAX，默认本月活跃）；活跃度放到头之后才放薪资 = 不限。
+    想退回「一档同时动活跃度+薪资」的老两档：BOSS_RELAX_STAGED=0。
+
+**只活在内存里，不写 config**：默认条件（`greet.post_profiles[*].filter` /
+`filter_profiles`）一个字节不改。放宽只体现在
+`_resolve_filter_spec(post)` 这一次的返回值里（来源说明会多一句「+本次放宽N档」），
+字节码自己拿它去点抽屉 —— 也就是说点下去的是放宽后的条件，配置里还是你的原件。
+
+恢复
+----
+· 批次正常结束 / 用户点停止 / 出异常 → `_run_all` 的 finally 里把档位归 0，
+  并**按你的默认方案把筛选重设一遍**（点回抽屉），日志写
+  `[本次放宽] 批次结束，已按默认方案把筛选设回去`。
+· 程序崩了：放宽状态只存在内存里，下次开批档位天然是 0；另外落一份
+  `logs/放宽状态.json` 当线索，下次启动会提示「上次放宽可能没点回去，
+  下一批第一个岗位会按默认重设」。
+
+接在哪儿
+--------
+· `_resolve_filter_spec`：返回放宽后的副本（只在批次内、只在当前岗位）。
+· `_rl_step(post, why)`：给零增益止损调 —— 放宽一档 + 立刻重设筛选（列表会重拉）。
+· `_run_all`：批前档位归 0，批尾恢复默认。
+
+开关 / 回滚
+-----------
+`BOSS_RELAX=0` 关掉；`BOSS_RELAX_LEVELS` 改最多几档（默认 2）；
+`bootstrap.PATCHES` 里删掉 "relax" 即回滚。
+"""
+import copy
+import json
+import os
+import time
+
+APP_DIR = os.environ.get("BOSS_APPDIR") or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))
+LOGS = os.path.join(APP_DIR, "logs")
+MARK = os.path.join(LOGS, "放宽状态.json")
+
+# 抽屉里的真实顺序（filter_ui.BUILTIN_CATALOG 抄下来的，宽 → 窄）
+LIVE_ORDER = ["刚刚活跃", "今日活跃", "3日内活跃", "本周活跃", "本月活跃", "不限"]
+SALARY_ORDER = ["3K以下", "3-5K", "5-10K", "10-20K", "20-50K", "50K以上"]
+SEC_LIVE = "活跃度"
+SEC_SALARY = "薪资待遇"
+
+
+def _env_int(name, default):
+    try:
+        v = int(str(os.environ.get(name, "")).strip())
+        return v if v >= 0 else default
+    except Exception:
+        return default
+
+
+def _on():
+    return str(os.environ.get("BOSS_RELAX", "1")).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _levels():
+    return _env_int("BOSS_RELAX_LEVELS", 2)
+
+
+def _live_cap():
+    """活跃度最多放到哪一档。默认「本月活跃」——不碰「不限」（可显式改）。"""
+    v = str(os.environ.get("BOSS_RELAX_ACTIVE_MAX", "本月活跃")).strip()
+    return v if v in LIVE_ORDER else "本月活跃"
+
+
+def _post_name(post):
+    if post is None:
+        return ""
+    if isinstance(post, str):
+        return post.strip()
+    return str(getattr(post, "post_name", "") or "").strip()
+
+
+def _first(v):
+    if isinstance(v, (list, tuple)):
+        return str(v[0]).strip() if v else ""
+    return str(v or "").strip()
+
+
+def _live_wider(cur, step):
+    """活跃度往后挪 step 格（朝「不限」），但封顶在 _live_cap()。挪不动返回 ''。"""
+    try:
+        i = LIVE_ORDER.index(cur)
+    except ValueError:
+        return ""
+    try:
+        cap = LIVE_ORDER.index(_live_cap())
+    except ValueError:
+        cap = len(LIVE_ORDER) - 2          # 默认「本月活跃」
+    j = min(cap, len(LIVE_ORDER) - 1, i + step)
+    return "" if j <= i else LIVE_ORDER[j]
+
+
+def _salary_wider(vals, step):
+    """薪资放宽。
+
+    2026-11-28 改：BOSS 这个抽屉里「薪资待遇」实际是**单选**，点三个只认一个。
+    现场证据（14:22:04 激光岗）：放宽第 1 档按「补左右相邻两格」勾了
+    5-10K / 10-20K / 20-50K，字节码下一轮对账得到「勾中 14 条，BOSS 工具栏只认 12 条
+    （丢 2 条）」—— 差的就是多勾的那两格；筛选对不上又没人能确认，直接停整批
+    （「不拿没筛过的列表打人」），那一岗 0 个招呼收场。
+    所以薪资这一维改成一次单值替换：直接选「不限」（用户 11-27 原话
+    「薪资的话就是可以选不限」）。勾选条数不变，增量切档能对上账。
+    想退回老行为：BOSS_RELAX_SALARY_MODE=adjacent。
+    """
+    cur = [x for x in (vals or []) if x]
+    if not cur or "不限" in cur:
+        return []
+    mode = str(os.environ.get("BOSS_RELAX_SALARY_MODE", "unlimited")).strip().lower()
+    if mode != "adjacent":
+        return ["不限"]
+    idx = sorted(i for i in (SALARY_ORDER.index(x) if x in SALARY_ORDER else -1
+                             for x in cur) if i >= 0)
+    if not idx:
+        return []
+    if step >= 2:
+        return ["不限"]
+    lo = max(0, idx[0] - 1)
+    hi = min(len(SALARY_ORDER) - 1, idx[-1] + 1)
+    out = SALARY_ORDER[lo:hi + 1]
+    return out if out != cur else []
+
+
+def build_relaxed(spec, step):
+    """按 step 档放宽一份 spec 副本。返回 (新 spec, 改了哪些)，改不动返回 ({}, '')。"""
+    if not isinstance(spec, dict) or step <= 0:
+        return {}, ""
+    out = copy.deepcopy(spec)
+    notes = []
+    if SEC_LIVE in out:
+        cur = _first(out[SEC_LIVE])
+        new = _live_wider(cur, step)
+        if new:
+            out[SEC_LIVE] = [new]
+            notes.append("%s %s → %s" % (SEC_LIVE, cur or "（空）", new))
+    if SEC_SALARY in out:
+        new = _salary_wider(out[SEC_SALARY], step)
+        if len(new) > 1:
+            # 单选兜底：不管哪种模式，都不让薪资出现「多格同时勾」——
+            # 那会让勾选条数比工具栏多，触发对账不上 → 整批停。
+            new = ["不限"]
+        if new:
+            old = "、".join(out[SEC_SALARY]) or "（空）"
+            out[SEC_SALARY] = new
+            notes.append("%s %s → %s" % (SEC_SALARY, old, "、".join(new)))
+    if not notes:
+        return {}, ""
+    return out, "；".join(notes)
+
+
+def build_staged(spec, stage):
+    """按「先活跃度、后薪资」的顺序一档一档放。返回 (新 spec, 说明)。
+
+    用户原话（12-01，12-10 再次确认）
+        「就是放宽活跃时间，可以往下放宽一个，另外就是实在放宽没办法的话
+          就是最后可以放宽薪资」
+        「池子没有人可以放宽活跃度 刚刚活跃-今日活跃-3日内活跃-本周活跃-本月活跃，
+          这样以此类推」
+
+    每档只动一维，严格按抽屉里的真实顺序走：
+        stage >= 1：活跃度往后挪 **一格**（刚刚活跃 → 今日活跃 → 3日内活跃 →
+                    本周活跃 → 本月活跃；封顶 _live_cap()，默认本月活跃）
+        stage == 0：薪资待遇 → 不限（放在活跃度放到头之后）
+    活跃度已经到顶 → 返回 ({}, '')，调用方切到 stage=0。
+    每档都拿「上一档生效后的 spec」当基准。
+    """
+    if not isinstance(spec, dict):
+        return {}, ""
+    out = copy.deepcopy(spec)
+    notes = []
+    if stage >= 1:
+        if SEC_LIVE in out:
+            cur = _first(out[SEC_LIVE])
+            new = _live_wider(cur, 1)
+            if new:
+                out[SEC_LIVE] = [new]
+                notes.append("%s %s → %s" % (SEC_LIVE, cur or "（空）", new))
+    else:
+        if SEC_SALARY in out:
+            cur = [x for x in (out[SEC_SALARY] or []) if x]
+            if "不限" not in cur:
+                out[SEC_SALARY] = ["不限"]
+                notes.append("%s %s → 不限"
+                             % (SEC_SALARY, "、".join(cur) or "（空）"))
+    if not notes:
+        return {}, ""
+    return out, "；".join(notes)
+
+
+def live_steps_left(spec):
+    """从这份 spec 的活跃度到封顶还能放几格（不含薪资那一步）。"""
+    try:
+        cur = _first(spec.get(SEC_LIVE))
+    except Exception:
+        return 0
+    n = 0
+    for _i in range(len(LIVE_ORDER)):
+        nxt = _live_wider(cur, 1)
+        if not nxt:
+            break
+        n += 1
+        cur = nxt
+    return n
+
+
+# 2026-12-10（用户原话「池子见底了其实还是有办法的」）：
+# 活跃度整条梯子 + 薪资放到「不限」之后，仍然允许把**其余筛选行**逐行放到「不限」。
+# 顺序按抽屉里的实际行，从影响面小到影响面大；性别/专业/院校不动（那是操作者
+# 明确要卡的条件，程序不擅自放）。整条阶梯只在本次批次、本岗位生效，批次结束
+# 由 relax 按默认方案点回去；config.json 一个字节不改。
+EXTRA_DIMS = ["学历要求", "经验要求", "求职状态", "跳槽频率",
+              "是否与同事交换简历", "近期没有看过"]
+
+
+def _extra_dims():
+    try:
+        if str(os.environ.get("BOSS_POOLDRY_EXTRA", "1")).strip() == "0":
+            return []
+        raw = str(os.environ.get("BOSS_POOLDRY_EXTRA_DIMS", "")).strip()
+        if raw:
+            return [s.strip() for s in raw.split(",") if s.strip()]
+    except Exception:
+        pass
+    return list(EXTRA_DIMS)
+
+
+def ladder_ops(spec):
+    """这份 spec 的完整阶梯（一步一个 dict）：活跃度逐格 → 薪资不限 → 其余行不放。"""
+    ops = []
+    if not isinstance(spec, dict):
+        return ops
+    cur = _first(spec.get(SEC_LIVE))
+    for _i in range(len(LIVE_ORDER)):
+        nxt = _live_wider(cur, 1)
+        if not nxt:
+            break
+        ops.append({SEC_LIVE: [nxt]})
+        cur = nxt
+    if SEC_SALARY in spec:
+        sal = [x for x in (spec.get(SEC_SALARY) or []) if x]
+        if "不限" not in sal:
+            ops.append({SEC_SALARY: ["不限"]})
+    for sec in _extra_dims():
+        vals = [x for x in (spec.get(sec) or []) if x]
+        if sec in spec and vals and "不限" not in vals:
+            ops.append({sec: ["不限"]})
+    return ops
+
+
+def build_level(spec, level):
+    """把 spec 按阶梯放宽到第 level 档（见 ladder_ops 的顺序）。
+
+    `_rl_step` 与 `_resolve_filter_spec` 共用这一个「第 N 档长什么样」，
+    避免增量切档和全量重设各算一套、对不上账。
+    """
+    if not isinstance(spec, dict) or level <= 0:
+        return {}, ""
+    ops = ladder_ops(spec)
+    if level > len(ops):
+        return {}, ""
+    cur = copy.deepcopy(spec)
+    notes = []
+    for op in ops[:int(level)]:
+        for sec, vals in op.items():
+            old = "、".join(cur.get(sec) or []) or "（空）"
+            cur[sec] = list(vals)
+            notes.append("%s %s → %s" % (sec, old, "、".join(vals)))
+    return cur, "；".join(notes)
+
+
+def _apply_incremental(base, new, say):
+    """只把活跃度 / 薪资待遇那一行点到新档；别的条件（学历/经验/年龄/城市…）不碰。
+
+    外部清单要的就是这条：切档 3~5 秒，不重跑 112 秒的全量勾选。
+    返回 True = 抽屉已经按新档「确定」并收起；False = 没成，调用方退回整份重设。
+    """
+    try:
+        from . import filter_ui
+    except Exception as exc:
+        say("info", "[本次放宽] 增量切档不可用（%s）", exc)
+        return False
+    try:
+        main = filter_ui.find_main()
+        if not main:
+            say("info", "[本次放宽] 找不到 BOSS 主窗，增量切档跳过")
+            return False
+        if not filter_ui.open_drawer(main):
+            say("info", "[本次放宽] 筛选抽屉没打开，增量切档跳过")
+            return False
+        try:
+            filter_ui.dismiss_toast(main)
+        except Exception:
+            pass
+        did = False
+        # 2026-12-10：其余筛选行也要能增量点（池子见底放宽的后半段）。
+        # 白名单只含活跃度/薪资和我们自己会放的 EXTRA_DIMS；性别/专业/院校不碰。
+        secs = [SEC_LIVE, SEC_SALARY] + _extra_dims()
+        for sec in secs:
+            if sec not in (base or {}) and sec not in (new or {}):
+                continue
+            old_vals = [x for x in (base.get(sec) or []) if x]
+            new_vals = [x for x in (new.get(sec) or []) if x]
+            if old_vals == new_vals:
+                continue
+            if sec == SEC_LIVE:
+                v = _first(new_vals)
+                if v and not filter_ui.pick(main, sec, v):
+                    say("warning", "[本次放宽] 活跃度「%s」没点着（抽屉可能挡住了）", v)
+                    try:
+                        filter_ui.close_drawer(main)
+                    except Exception:
+                        pass
+                    return False
+                did = True
+                continue
+            for v in old_vals:
+                if v not in new_vals:
+                    filter_ui.pick(main, sec, v)      # 点掉原来勾着的
+            for v in new_vals:
+                if v not in old_vals:
+                    filter_ui.pick(main, sec, v)      # 勾上新档 / 点「不限」
+            did = True
+        if not did:
+            try:
+                filter_ui.close_drawer(main)
+            except Exception:
+                pass
+            return False
+        ok, why = filter_ui.confirm_ex(main)
+        if not ok:
+            say("warning", "[本次放宽] 增量切档点「确定」没成：%s", why)
+            return False
+        return True
+    except Exception as exc:
+        say("info", "[本次放宽] 增量切档出错（%s）", exc)
+        return False
+
+
+def _write_mark(info):
+    try:
+        os.makedirs(LOGS, exist_ok=True)
+        with open(MARK, "w", encoding="utf-8") as f:
+            json.dump(info, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
+def _drop_mark():
+    try:
+        os.remove(MARK)
+    except Exception:
+        pass
+
+
+def install(log=print):
+    """装上本次放宽。返回 True = 装上了。"""
+    try:
+        from . import boss_greet
+    except Exception as exc:
+        log("[本次放宽] 装不上（不影响跑批）：%s" % exc)
+        return False
+
+    cls = getattr(boss_greet, "GreetRunner", None)
+    if cls is None:
+        log("[本次放宽] 找不到 GreetRunner（版本对不上？）")
+        return False
+    if getattr(cls, "_rl_installed", False):
+        return True
+
+    glog = getattr(boss_greet, "log", None)
+
+    def _say(level, fmt, *args):
+        for fn in (getattr(glog, level, None), getattr(glog, "info", None),
+                   log if callable(log) else None):
+            try:
+                if fn is not None:
+                    fn(fmt % args if args else fmt)
+                    return
+            except Exception:
+                continue
+
+    def _detail(self, text):
+        try:
+            self.summary.details.append(text)
+        except Exception:
+            pass
+
+    def _after_relax(self):
+        """放宽成功 = 列表换了一批人：读缓存/指纹缓存必须当场作废。
+
+        `_apply_filters` 在冻结字节码里**不**清读缓存（只有 `_rebuild_list`、
+        `_reload_list_page`、`_scroll_top` 会清），而本补丁的增量切档走的是
+        `filter_ui.confirm_ex`，一个缓存都不碰 —— 不清就会拿上一批人的卡片
+        原文去判新列表，等于打错人。`_scroll_top()` 自己也会 `_drop_read_cache()`。
+        """
+        try:
+            fn = getattr(self, "_drop_read_cache", None)
+            if callable(fn):
+                fn()
+        except Exception:
+            pass
+        try:
+            loc = getattr(self, "loc", None)
+            if loc is not None:
+                loc._last_card_fp = None
+                loc._last_card_fp_at = 0.0
+                loc._screen_items = None
+        except Exception:
+            pass
+        try:
+            fn = getattr(self, "_scroll_top", None)
+            if callable(fn):
+                fn()
+        except Exception:
+            pass
+
+    # ---------- ① 解析筛选方案时套上「本次放宽」 ----------
+    if not getattr(cls, "_rl_resolve_installed", False):
+        _orig_resolve = cls._resolve_filter_spec
+
+        def _resolve_filter_spec_relax(self, post, *a, **k):
+            spec, src = _orig_resolve(self, post, *a, **k)
+            try:
+                if not _on():
+                    return spec, src
+                # pooldry 的指定档位：`_rl_apply_spec` 在点筛选那一刻把目标
+                # spec 挂在这里，`_apply_filters` 内部再解析时拿到的就是它。
+                ov = getattr(self, "_rl_spec_override", None)
+                if isinstance(ov, dict) and ov.get("spec") \
+                        and ov.get("post") == _post_name(post):
+                    return copy.deepcopy(ov["spec"]), "方案+本次放宽（换条件再搜）"
+                lvl = int(getattr(self, "_rl_level", 0) or 0)
+                if lvl <= 0:
+                    return spec, src
+                if _post_name(post) != (getattr(self, "_rl_post", "") or ""):
+                    return spec, src
+                if str(os.environ.get("BOSS_RELAX_STAGED", "1")).strip() != "0":
+                    new, notes = build_level(spec, lvl)
+                else:
+                    new, notes = build_relaxed(spec, lvl)
+                if not new:
+                    return spec, src
+                _say("info", "[本次放宽] 岗位「%s」这一轮用放宽 %d 档的筛选：%s"
+                             "（你的默认方案没改，批次结束自动恢复）",
+                     _post_name(post) or "（当前岗）", lvl, notes)
+                return new, "%s+本次放宽%d档（%s）" % (src or "方案", lvl, notes)
+            except Exception as exc:
+                _say("info", "[本次放宽] 套放宽失败（按默认方案跑）：%s", exc)
+                return spec, src
+
+        _resolve_filter_spec_relax.__name__ = "_resolve_filter_spec"
+        _resolve_filter_spec_relax.__doc__ = getattr(_orig_resolve, "__doc__", None)
+        cls._resolve_filter_spec = _resolve_filter_spec_relax
+        cls._rl_resolve_installed = True
+
+    # ---------- ② 给零增益止损用：放宽一档 + 立刻重设筛选 ----------
+    def _rl_step(self, post, why=""):
+        """放宽一档并重设筛选。返回 True = 换了一批人、可以接着挖。"""
+        if not _on():
+            return False
+        try:
+            if getattr(self, "dry_run", False):
+                return False
+            cap = _levels()
+            cur = int(getattr(self, "_rl_level", 0) or 0)
+            # 档位只属于当时那个岗位：换了岗就从 0 档重新算
+            if _post_name(post) != (getattr(self, "_rl_post", "") or ""):
+                cur = 0
+            spec, src = _orig_resolve(self, post)
+            if not spec:
+                _say("info", "[本次放宽] 岗位「%s」没有筛选方案，放不了"
+                             "（这一岗只能靠重建/F5）", _post_name(post) or "（当前岗）")
+                return False
+            # 2026-12-10：按用户要求改成「活跃度一格格放、薪资最后放」。
+            # 总档位 = 活跃度剩余格数 + 薪资 1 档；BOSS_RELAX_STAGED=0 退回老行为。
+            staged = str(os.environ.get("BOSS_RELAX_STAGED", "1")).strip() != "0"
+            total = len(ladder_ops(spec)) if staged else cap
+            if cur >= total:
+                if staged:
+                    _say("info", "[本次放宽] 岗位「%s」整条阶梯都放到头了（活跃度到「%s」、"
+                                 "薪资不限、其余筛选行也放了），没得放了：%s",
+                         _post_name(post) or "（当前岗）", _live_cap(), why or "零增益")
+                return False
+            if staged:
+                new, notes = build_level(spec, cur + 1)
+                base_spec = build_level(spec, cur)[0] or spec
+            else:
+                new, notes = build_relaxed(spec, cur + 1)
+            if not new:
+                _say("info", "[本次放宽] 岗位「%s」整条阶梯（活跃度/薪资/其余筛选行）都放完了：%s",
+                     _post_name(post) or "（当前岗）", why or "零增益")
+                return False
+            # 增量切档的基准必须是「界面上当前生效的那一档」，不是第 0 档原件。
+            if not staged:
+                base_spec = spec
+                if cur > 0:
+                    try:
+                        prev, _n0 = build_relaxed(spec, cur)
+                        if prev:
+                            base_spec = prev
+                    except Exception:
+                        base_spec = spec
+            # 下一档和当前生效那一档一模一样（活跃度撞到「本月活跃」上限、
+            # 薪资已经是「不限」）→ 再点一遍毫无意义，只剩一次 100 多秒的全量重设。
+            # 直接认「放到头了」，让 gainstop 走重建/F5。
+            if new == base_spec:
+                _say("info", "[本次放宽] 岗位「%s」第 %d 档和当前生效的一模一样"
+                             "（活跃度到顶 / 薪资已不限），不再重设：%s",
+                     _post_name(post) or "（当前岗）", cur + 1, why or "零增益")
+                return False
+            self._rl_level = cur + 1
+            self._rl_post = _post_name(post)
+            self._rl_batch = getattr(self, "batch_id", "") or ""
+            _say("warning", "[本次放宽] 岗位「%s」%s —— 临时放宽到第 %d/%d 档：%s"
+                            "（只这一次；批次结束按你的默认方案设回去）",
+                 self._rl_post or "（当前岗）", why or "零增益", cur + 1, total, notes)
+            _detail(self, "%s：本次临时放宽第 %d 档 —— %s" % (self._rl_post, cur + 1, notes))
+            _write_mark({"ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                         "batch": self._rl_batch, "post": self._rl_post,
+                         "level": cur + 1, "notes": notes,
+                         "base": spec, "relaxed": new})
+            apply_f = getattr(self, "_apply_filters", None)
+            # 先走增量：只把「活跃度 / 薪资待遇」那一行点到新档，别的条件一动不动
+            # （外部清单要的 3~5 秒切档；不重跑那 112 秒的全量勾选）。
+            if _apply_incremental(base_spec, new, _say):
+                _say("info", "[本次放宽] 岗位「%s」已增量切到第 %d 档（只点了活跃度/"
+                             "薪资那一行），列表会重拉一遍",
+                     self._rl_post or "（当前岗）", cur + 1)
+                _after_relax(self)
+                return True
+            if not callable(apply_f):
+                return False
+            _say("info", "[本次放宽] 增量切档没成，退回整份筛选重设（慢一些）")
+            out = apply_f(post)
+            if str(out) == "stop":
+                _say("warning", "[本次放宽] 重设筛选时被字节码判停（%s），"
+                                "档位作废，按原样继续", out)
+                self._rl_level = cur
+                return False
+            _say("info", "[本次放宽] 岗位「%s」已按第 %d 档重设筛选，列表会重拉一遍",
+                 self._rl_post or "（当前岗）", cur + 1)
+            _after_relax(self)
+            return True
+        except Exception as exc:
+            _say("info", "[本次放宽] 放宽失败（按原样继续）：%s", exc)
+            return False
+
+    _rl_step.__name__ = "_rl_step"
+    cls._rl_step = _rl_step
+
+    # ---------- ②b 给 pooldry 用：取默认 spec / 按指定 spec 点筛选 ----------
+    def _rl_get_spec(self, post):
+        """按配置解析出这一岗的默认筛选方案（不受本次放宽影响）。"""
+        try:
+            spec, src = _orig_resolve(self, post)
+            return spec, src
+        except Exception as exc:
+            _say("info", "[本次放宽] 读默认筛选方案失败：%s", exc)
+            return {}, ""
+
+    def _rl_apply_spec(self, post, base, new, say=None):
+        """把指定 spec 点到抽屉上：先增量，失败退回整份重设。
+
+        `base` 是界面上当前生效的那一档（增量切档的基准），`new` 是目标档。
+        返回 True = 抽屉已经按 `new` 确定并收起。
+        """
+        say = say or _say
+        if not isinstance(new, dict) or not new:
+            return False
+        # 整份重设的兜底路径：`_apply_filters` 会重新调 `_resolve_filter_spec`，
+        # 这时必须让它拿到 `new` 而不是默认方案（否则第 2/3 档会被打回原形）。
+        self._rl_spec_override = {"post": _post_name(post),
+                                  "spec": copy.deepcopy(new)}
+        try:
+            if _apply_incremental(base or {}, new, say):
+                _after_relax(self)
+                return True
+            apply_f = getattr(self, "_apply_filters", None)
+            if not callable(apply_f):
+                return False
+            out = apply_f(post)
+            if str(out) == "stop":
+                say("warning", "[本次放宽] 按新条件重设筛选时被判停：%s", out)
+                return False
+            _after_relax(self)
+            return True
+        except Exception as exc:
+            say("info", "[本次放宽] 按新条件点筛选失败：%s", exc)
+            return False
+        finally:
+            self._rl_spec_override = None
+
+    cls._rl_get_spec = _rl_get_spec
+    cls._rl_apply_spec = _rl_apply_spec
+
+    # ---------- ③ 每批：开批归零、收批恢复默认 ----------
+    if not getattr(cls, "_rl_batch_installed", False):
+        _orig_run_all = cls._run_all
+
+        def _run_all_relax(self, *a, **k):
+            self._rl_level = 0
+            self._rl_post = ""
+            self._rl_spec_override = None
+            try:
+                return _orig_run_all(self, *a, **k)
+            finally:
+                try:
+                    lvl = int(getattr(self, "_rl_level", 0) or 0)
+                    post = getattr(self, "_rl_post", "") or ""
+                    self._rl_level = 0
+                    self._rl_post = ""
+                    self._rl_spec_override = None
+                    if lvl > 0 and post:
+                        # 只在「客户端当前停着的就是这个岗」时才点回默认。
+                        # 放宽是岗 1 的事，如果后面已经换了岗 2，这时再拿岗 1 的
+                        # 默认方案去点一次抽屉，等于把岗 1 的筛选串改到岗 2 头上。
+                        # 换了岗就跳过：岗 2 开始时原流程会按自己的方案重设筛选。
+                        cur_post = _post_name(getattr(self, "current_post", None))
+                        if cur_post and cur_post != post:
+                            _say("info", "[本次放宽] 已经换到岗位「%s」—— 不再对"
+                                         "「%s」重设筛选（本岗开始时原流程已按默认方案"
+                                         "设过；放宽只活在内存里，没写配置）",
+                                 cur_post, post)
+                            try:
+                                self.summary.details.append(
+                                    "本次放宽 %d 档只作用于岗位「%s」，换岗后未再改动"
+                                    "当前岗位的筛选" % (lvl, post))
+                            except Exception:
+                                pass
+                        else:
+                            # 还停在这个岗：按默认方案把筛选点回去（配置一直没动）
+                            ok = False
+                            try:
+                                pobj = None
+                                for p in (getattr(self, "posts", None) or []):
+                                    if _post_name(p) == post:
+                                        pobj = p
+                                        break
+                                if pobj is not None:
+                                    out = self._apply_filters(pobj)
+                                    ok = str(out) != "stop"
+                            except Exception as exc:
+                                _say("warning", "[本次放宽] 恢复默认筛选失败：%s", exc)
+                            _say("warning" if not ok else "info",
+                                 "[本次放宽] 批次结束：岗位「%s」已按你的默认方案把筛选"
+                                 "设回去（这次放宽只是临时的）" if ok else
+                                 "[本次放宽] 批次结束：岗位「%s」的筛选没点回去 —— "
+                                 "下一批第一个岗位会按默认方案重设", post)
+                            try:
+                                self.summary.details.append(
+                                    "本次放宽 %d 档已恢复默认（%s）" % (lvl, post)
+                                    if ok else
+                                    "本次放宽 %d 档未恢复（%s），下一批开跑时会按默认重设"
+                                    % (lvl, post))
+                            except Exception:
+                                pass
+                    _drop_mark()
+                except Exception:
+                    pass
+
+        _run_all_relax.__name__ = "_run_all"
+        _run_all_relax.__doc__ = getattr(_orig_run_all, "__doc__", None)
+        cls._run_all = _run_all_relax
+        cls._rl_batch_installed = True
+
+    # 上次崩溃留下的线索
+    try:
+        if os.path.isfile(MARK):
+            info = json.load(open(MARK, encoding="utf-8"))
+            _say("warning", "[本次放宽] 上次跑批可能没把筛选点回默认（%s / 岗位「%s」/"
+                            "第 %s 档）—— 放宽只活在内存里，配置没改；下一批第一个"
+                            "岗位会按默认方案重设",
+                 info.get("ts", "?"), info.get("post", "?"), info.get("level", "?"))
+    except Exception:
+        pass
+
+    cls._rl_installed = True
+    log("[本次放宽] 已装：活跃度/薪资可临时放宽 %d 档（只在内存里，批次结束恢复默认；"
+        "BOSS_RELAX=0 可关）" % _levels())
+    return True

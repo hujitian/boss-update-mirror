@@ -1,0 +1,199 @@
+# -*- coding: utf-8 -*-
+"""recycleaware.py —— 换新感知 + 判定前去重（2026-11-23）。
+
+背景
+----
+字节码里换客户端只有一个入口：`GreetRunner._recycle_if_stale()`。三条路径都走它：
+
+    · 首岗换新    _greet_one_post → _recycle_if_stale(first_post=…)
+    · 岗尾换新    _run_all       → _recycle_if_stale(first_post=False)
+    · 岗中重启    _restart_if_degraded → _recycle_if_stale(force_why=…)
+
+换新之后 BOSS 的推荐列表是**重新拉一遍**的，里面混着以前打过招呼的人。
+
+字节码对「打过招呼的人」的防线只挂在**点击那一刻**：
+
+    GreetRunner._greet_btn()  →  glog.seen(post.post_name, who) → 返回 'dup'
+
+也就是说：这些人**照样要先判一遍**（关键词 + AI，白花时间），判完了才在点下去
+之前被丢掉。2026-11-23 07:55 那批就这样 —— 读到约 148 人，判定跑了 148 个人，
+最后 0 个放行。
+
+本补丁做什么
+------------
+把「已经知道答案的人」提前排除 —— **在判定之前**：
+
+    GreetRunner._judge_scan(post, seen)  →  只把没打过的交给判定
+
+· 键空间两边完全一致：
+  `_card_key(name, card)`（有名字用名字，没名字用卡片指纹 sha1[:12]）=
+  `_scan_cards` 放进 seen 的键 = `_greet_btn` 查重用的 who =
+  账本 `name` 列 = `greet_log.names(post)` 取回来的东西。直接对表，不用翻译。
+· 剔的是**这个岗位上**打过的人 —— 跟字节码 `glog.seen(post.post_name, who)`
+  的口径一模一样，不跨岗乱杀。
+· 用户把 `dedupe_cross_batch` 关了 → 本补丁一个字都不动（那是用户的设置）。
+
+不动的东西
+----------
+· 用户的关键词 / 必要条件 / 阈值 / 次数 / 城市 / 活跃度：一个都不动。
+· 判定逻辑本身不动（还是字节码那套三层）。
+· 换新策略本身不动（年龄阈值、频率闸都在 config 和字节码里）。
+· 账本不写、客户端不碰、只读界面数据 —— 纯粹少干无用功。
+"""
+import time
+
+from . import bootstrap  # noqa: F401  (跟其它补丁同目录，方便一起打包)
+
+
+def _pick_force_why(a, k):
+    """从 `_recycle_if_stale` 的实参里取 force_why（位置参、关键字参都认）。"""
+    w = k.get("force_why", "")
+    if not w and len(a) >= 2:
+        w = a[1]
+    return str(w or "")
+
+
+def install(log=print):
+    """装上换新感知。返回 True = 装上了。"""
+    try:
+        from . import boss_greet
+    except Exception as exc:
+        log("[换新感知] 装不上（不影响跑批）：%s" % exc)
+        return False
+
+    cls = getattr(boss_greet, "GreetRunner", None)
+    if cls is None:
+        log("[换新感知] 找不到 GreetRunner（版本对不上？）")
+        return False
+
+    # 跑批时的日志走模块自己的 logger（写进 logs 下的日志文件）
+    glog = getattr(boss_greet, "log", None)
+
+    def _log_info(fmt, *args):
+        if glog is not None:
+            try:
+                glog.info(fmt, *args)
+                return
+            except Exception:
+                pass
+        try:
+            log(fmt % args if args else fmt)
+        except Exception:
+            pass
+
+    # ---------- ① 换新感知：换新的那一刻记一笔 ----------
+    # 换新之后推荐列表重拉，里面混着打过的人 —— 记下时刻和原因，好对账。
+    if not getattr(cls, "_ra_stamp_installed", False):
+        _orig_recycle = cls._recycle_if_stale
+
+        def _recycle_if_stale_stamp(self, *a, **k):
+            before = float(getattr(self, "_last_recycle_at", 0) or 0)
+            out = _orig_recycle(self, *a, **k)   # 原方法在 try 外面：抛了就该抛
+            try:
+                after = float(getattr(self, "_last_recycle_at", 0) or 0)
+                if after and after != before:
+                    self._ra_recycled_at = time.time()
+                    self._ra_recycled_why = _pick_force_why(a, k)
+                    _log_info("[换新感知] 客户端刚换过（%s）—— 重新拉的推荐列表"
+                              "里混着打过招呼的人，判定前先剔掉，省掉白判",
+                              self._ra_recycled_why or "常规换新")
+                else:
+                    self._ra_recycled_at = 0.0
+            except Exception as exc:
+                _log_info("[换新感知] 记换新时刻失败（不影响跑批）：%s", exc)
+            return out
+
+        _recycle_if_stale_stamp.__name__ = "_recycle_if_stale"
+        _recycle_if_stale_stamp.__doc__ = getattr(_orig_recycle, "__doc__", None)
+        cls._recycle_if_stale = _recycle_if_stale_stamp
+        cls._ra_stamp_installed = True
+        log("[换新感知] 已装：换新的时刻/原因会记下来")
+
+    # ---------- ② 判定之前，剔掉这个岗上已经打过的人 ----------
+    # 挂在 _judge_scan 而不是 _scan_cards：
+    #   · _judge_scan(post, seen) 手里有 post → 知道「这个岗打过谁」；
+    #   · _scan_cards 拿不到 post，只能按所有岗位乱剔，会误伤。
+    # 剔在这里 = 省掉整段判定（关键词 + AI），不只是省掉一次点击。
+    if not getattr(cls, "_ra_judge_installed", False):
+        _orig_judge = cls._judge_scan
+
+        def _judge_scan_drop_greeted(self, post, seen, *a, **k):
+            keep = seen
+            try:
+                cfg = getattr(self, "cfg", None)
+                # 用户把「跨批次去重」关了 —— 字节码那边就会重复打招呼。
+                # 那是用户的设置，本补丁一个字都不动。
+                if not bool(getattr(cfg, "dedupe_cross_batch", True)):
+                    return _orig_judge(self, post, seen, *a, **k)
+                gl = getattr(self, "greet_log", None)
+                pname = str(getattr(post, "post_name", "") or "").strip()
+                if gl is None or not pname or not seen:
+                    return _orig_judge(self, post, seen, *a, **k)
+                greeted = gl.names(pname)
+                if not greeted:
+                    return _orig_judge(self, post, seen, *a, **k)
+                hit = [x for x in seen.keys() if x in greeted]
+                if not hit:
+                    return _orig_judge(self, post, seen, *a, **k)
+                # **不改动调用方的 seen** —— 原样还回去。
+                # 调用方靠它记账（按页判的 walked、老两遍的 len(seen)），
+                # 动了会串账；而且改了的话，下一页这个人会被当成新面孔重读重判。
+                keep = dict((x, v) for x, v in seen.items() if x not in greeted)
+                self._ra_dropped = (int(getattr(self, "_ra_dropped", 0) or 0)
+                                    + len(hit))
+                self._ra_dropped_post = pname
+                _log_info("[换新感知] 岗位「%s」这一批 %d 人里，%d 个是这个岗上"
+                          "已经打过招呼的 —— 判定前剔掉（剩 %d 人要判）",
+                          pname, len(seen), len(hit), len(keep))
+                try:
+                    self._step(35, "这一批 %d 人里有 %d 个以前打过，判定前先剔掉"
+                                     "（剩 %d 人）"
+                                % (len(seen), len(hit), len(keep)))
+                except Exception:
+                    pass
+            except Exception as exc:
+                keep = seen
+                _log_info("[换新感知] 剔除已打过的人失败（按原样判，"
+                          "不影响跑批）：%s", exc)
+            # **原判定必须在 try 外面**：放里面的话，原方法自己抛了异常会被
+            # 上面的 except 抓住，然后拿原 seen 再调一遍 —— 判定就跑两遍。
+            return _orig_judge(self, post, keep, *a, **k)
+
+        _judge_scan_drop_greeted.__name__ = "_judge_scan"
+        _judge_scan_drop_greeted.__doc__ = getattr(_orig_judge, "__doc__", None)
+        cls._judge_scan = _judge_scan_drop_greeted
+        cls._ra_judge_installed = True
+        log("[换新感知] 已装：判定之前剔除这个岗上已经打过的人")
+
+    # ---------- ③ 一岗跑完，报这一岗剔了多少 ----------
+    # greet_scanned 是每个岗位的总入口（按页判 / 老两遍都从这儿进）。
+    if not getattr(cls, "_ra_summary_installed", False):
+        _orig_greet_scanned = cls.greet_scanned
+
+        def greet_scanned_ra(self, post, target, *a, **k):
+            before = int(getattr(self, "_ra_dropped", 0) or 0)
+            out = _orig_greet_scanned(self, post, target, *a, **k)
+            try:
+                after = int(getattr(self, "_ra_dropped", 0) or 0)
+                n = after - before
+                if n > 0:
+                    pname = str(getattr(post, "post_name", "") or "")
+                    _log_info("[换新感知] 岗位「%s」这一轮：判定前剔掉 %d 个"
+                              "打过招呼的人（省了 %d 次判定）", pname, n, n)
+                    try:
+                        self.summary.details.append(
+                            "%s：判定前剔掉 %d 个以前打过招呼的人（省 %d 次判定）"
+                            % (pname, n, n))
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            return out
+
+        greet_scanned_ra.__name__ = "greet_scanned"
+        greet_scanned_ra.__doc__ = getattr(_orig_greet_scanned, "__doc__", None)
+        cls.greet_scanned = greet_scanned_ra
+        cls._ra_summary_installed = True
+        log("[换新感知] 已装：一岗跑完报剔除数量")
+
+    return True

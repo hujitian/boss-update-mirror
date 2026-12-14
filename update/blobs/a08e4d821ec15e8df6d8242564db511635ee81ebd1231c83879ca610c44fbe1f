@@ -1,0 +1,907 @@
+# -*- coding: utf-8 -*-
+r"""failproof（收尾兜底 · 第 131 个补丁，v2.16.38）—— 只加保险和记录，不改判定。
+
+为什么加它（现场 185051，2026-12-10）
+=====================================
+5 个岗位全部跑完（QE 最后一岗 100/100），23:51:01 岗尾保养按 90 分钟阈值
+把客户端换新 → 新客户端 120 秒没起来 → 23:53:04 之后主进程一行日志没有，
+00:10:54 被人工强杀。**整批没有批次记录、没有诊断包、没有卡死证据**。
+根因不是词表/阈值，而是收尾路径上的两个工程问题：
+
+① 最后一岗打完还去做「岗尾换新」——已经没有下一岗了，换新失败只会把一个
+   已经打完的批次拖死在收尾路上（换新后还有登录态判定/等选择器这类无界等待）。
+② 真卡住时没有任何「原地留证」：progress.json 只记到哪一步；stallwatch 看
+   日志有没有增长，而它自己的「还没推进」警告和 diagbeat 心跳会让日志继续长，
+   所以 185051 卡了 17 分钟一次都没触发；强杀之后什么现场都不剩。
+
+本补丁四件事（全部只读现场 / 只写 logs 下的证据，不碰判定、词表、阈值、点击）
+==============================================================================
+① 保养避让：`force_why` 为空 且 当前是最后一岗（post_index >= posts_total）
+   → 跳过 _recycle_if_stale，日志写 [保养避让]，直接收尾。
+   首岗开工前的那次保养检查（first_post=True）和岗中主动重启（force_why 非空）
+   一律照旧，不受影响。
+② 异常兜底：包 `_run_all`，异常时在日志里留完整 traceback，写
+   `logs/批次异常-<批次>-<时间>.json`（含进度、summary、线程栈、最后日志）。
+   异常照常往外抛，run() 原有的批次结果/记录流程不受影响。
+③ 卡死留证：daemon 线程每 20 秒采一次「进度签名」（步号 / 岗位下标 /
+   各岗 done+skipped+failed / status / 中止标记）。签名连续
+   BOSS_FAILPROOF_STALL_SEC（默认 900 秒 = 15 分钟）不变 → 写
+   `logs/卡死-批次-<批次>-<时间>.json`（diagbtn 会自动收进诊断包），
+   并把一条「卡死快照」记录追加进正式的 `logs/批次记录.jsonl`。
+   判定只看 progress，不看日志长度 —— 心跳和「还没推进」警告骗不了它。
+   不杀进程、不点客户端、不写 config；要不要强杀由操作者自己定。
+④ 周期快照：每 60 秒覆盖写 `logs/批次快照-<批次>.json`，强杀之后至少
+   还有一份「最后时刻」的进度/summary，不再只能靠 progress.json 猜。
+
+诊断补全：顺带包 `batch_diag.collect` —— 原来 `posts` 每行只有
+`{"post","target":None,"done":None}`，多岗批次的逐岗完成数全靠猜。这里用
+progress 里累计的 done/skipped/failed/status 补全，并带上该岗实际生效的
+最少命中词数（只读岗位方案，不改它），summary 里的 greetings 若小于逐岗
+累计值则按累计值修正并标注来源。
+
+开关
+----
+    BOSS_FAILPROOF=0                整条不装（回到 2.16.37 的行为）
+    BOSS_FAILPROOF_STALL_SEC=900    卡死判定阈值（秒，最小 120）
+    BOSS_FAILPROOF_SNAP_SEC=60      周期快照间隔（秒，最小 20）
+    BOSS_FAILPROOF_HARD_EXIT_SEC=0  卡死后再过多少秒强制退出（默认 0=不退出）
+回滚：从 bootstrap.PATCHES 删 "failproof"（文件留着）。
+"""
+
+import io
+import json
+import os
+import re
+import sys
+import threading
+import time
+import traceback
+
+try:
+    from . import runtime_state
+except Exception:
+    runtime_state = None
+
+MARK = "[失败兜底]"
+SAY_STALL = "[卡死快照]"
+SAY_AVOID = "[保养避让]"
+
+EVERY = 20.0                 # 采样间隔
+SNAP_EVERY_DEF = 60.0        # 周期快照间隔
+STALL_SEC_DEF = 900.0        # 卡死判定（15 分钟没有进度变化）
+STALL_SEC_MIN = 120.0
+
+# 这些行是心跳/看门狗自己的噪音，不能算「还在干活」（185051 的 stallwatch 就是
+# 被它们骗过去的：日志一直在长，其实主线程早就没动了）。卡死判定本身不看日志，
+# 这里只是给快照里的 last_log_line 排除噪音。
+_NOISE = ("[心跳]", "[卡死预警]", "[卡死快照]", "[失败兜底]", "[保养避让]",
+          "秒没推进（还在重试）", "周期快照")
+
+STATE = {"installed": False, "running": False, "token": 0,
+         "snapshots": 0, "stalls": 0, "skipped_recycle": 0, "exc_records": 0,
+         "batch": "", "last_snapshot": "", "last_stall": ""}
+
+
+# ---------------------------------------------------------------- 小工具
+def _on():
+    v = os.environ.get("BOSS_FAILPROOF", "1")
+    return str(v).strip().lower() not in ("0", "", "false", "no", "off")
+
+
+def _env_sec(name, default, minimum):
+    try:
+        v = float(os.environ.get(name) or default)
+    except Exception:
+        v = float(default)
+    return max(float(minimum), v)
+
+
+def _paused(self):
+    """人工暂停 / 风控暂停都是「人让它停」，不算卡死。
+
+    pausereal 的暂停是清零 _pause_evt（或 runner.pause_check 返回 True），
+    风控暂停看 summary.risk_paused；两种都必须在看门狗里先让路，否则一段
+    合法的 15 分钟人工暂停就会被写成「卡死快照」，误导事后排查。
+    """
+    if runtime_state is not None:
+        try:
+            if runtime_state.should_not_judge(self):
+                return True
+        except Exception:
+            # 运行态读失败时，不把未知误判为暂停；下面保留历史字段探测。
+            pass
+    try:
+        from . import pausereal
+        if pausereal._paused(self):
+            return True
+    except Exception:
+        pass
+    try:
+        s = getattr(self, "summary", None)
+        if s is not None:
+            if bool(getattr(s, "paused", False)):
+                return True
+            if bool(getattr(s, "risk_paused", False)):
+                return True
+    except Exception:
+        pass
+    try:
+        evt = getattr(self, "_pause_evt", None)
+        if evt is not None and hasattr(evt, "is_set") and not evt.is_set():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _stall_sec():
+    return _env_sec("BOSS_FAILPROOF_STALL_SEC", STALL_SEC_DEF, STALL_SEC_MIN)
+
+
+def _snap_sec():
+    return _env_sec("BOSS_FAILPROOF_SNAP_SEC", SNAP_EVERY_DEF, 20.0)
+
+
+def _hard_exit_sec():
+    return _env_sec("BOSS_FAILPROOF_HARD_EXIT_SEC", 0.0, 0.0)
+
+
+def _appdir():
+    d = os.environ.get("BOSS_APPDIR")
+    if d and os.path.isdir(d):
+        return d
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _logs():
+    d = os.path.join(_appdir(), "logs")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+
+def _say(log, level, msg):
+    """log 可能是 logging.Logger、可调用对象，也可能为 None。"""
+    for name in (level, "info"):
+        fn = getattr(log, name, None)
+        if callable(fn):
+            try:
+                fn(msg)
+                return
+            except Exception:
+                continue
+    if callable(log):
+        try:
+            log(msg)
+            return
+        except Exception:
+            pass
+    try:
+        print(msg)
+    except Exception:
+        pass
+
+
+def _safe(v, depth=0):
+    if depth > 3:
+        return str(v)[:300]
+    if v is None or isinstance(v, (bool, int, str)):
+        return v
+    if isinstance(v, float):
+        try:
+            if v != v or v in (float("inf"), float("-inf")):
+                return None
+        except Exception:
+            return None
+        return v
+    if isinstance(v, (list, tuple, set)):
+        try:
+            return [_safe(x, depth + 1) for x in list(v)[:200]]
+        except Exception:
+            return str(v)[:300]
+    if isinstance(v, dict):
+        out = {}
+        try:
+            for k, x in list(v.items())[:200]:
+                out[str(k)] = _safe(x, depth + 1)
+        except Exception:
+            return str(v)[:300]
+        return out
+    try:
+        return str(v)[:500]
+    except Exception:
+        return "?"
+
+
+def _write_json(path, obj):
+    try:
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        tmp = path + ".tmp"
+        with io.open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_safe(obj), f, ensure_ascii=False, indent=1,
+                      default=lambda o: str(o)[:500])
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        return False
+
+
+def _batch_id(self):
+    b = ""
+    try:
+        b = str(getattr(self, "batch_id", "") or "")
+    except Exception:
+        b = ""
+    if not b:
+        try:
+            data = getattr(getattr(self, "progress", None), "data", None) or {}
+            b = str(data.get("signature") or data.get("batch") or "")
+        except Exception:
+            b = ""
+    b = re.sub(r'[\\/:*?"<>|\s]+', "_", b).strip("_")
+    return (b[:48] or "nobatch")
+
+
+def _version():
+    try:
+        with io.open(os.path.join(_appdir(), "版本.json"), encoding="utf-8") as f:
+            d = json.load(f)
+        return {"version": str(d.get("version") or ""),
+                "build": int(d.get("build") or 0),
+                "stamp": str(d.get("patch_stamp") or ""),
+                "patches": int(d.get("patches") or 0)}
+    except Exception:
+        return {}
+
+
+def _rss_mb():
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        class PMC(ctypes.Structure):
+            _fields_ = [("cb", wt.DWORD), ("PageFaultCount", wt.DWORD),
+                        ("PeakWorkingSetSize", ctypes.c_size_t),
+                        ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t),
+                        ("PeakPagefileUsage", ctypes.c_size_t)]
+        pmc = PMC()
+        pmc.cb = ctypes.sizeof(PMC)
+        h = ctypes.windll.kernel32.GetCurrentProcess()
+        if ctypes.windll.psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
+            return float(pmc.WorkingSetSize) / 1048576.0
+    except Exception:
+        pass
+    return 0.0
+
+
+def _log_path():
+    d = _logs()
+    try:
+        fs = [os.path.join(d, f) for f in os.listdir(d)
+              if f.startswith("app-") and f.endswith(".log")]
+        if fs:
+            fs.sort(key=lambda p: os.path.getmtime(p))
+            return fs[-1]
+    except Exception:
+        pass
+    return os.path.join(d, "app-%s.log" % time.strftime("%Y%m%d"))
+
+
+def _tail(path, n=120):
+    try:
+        with io.open(path, "rb") as f:
+            try:
+                f.seek(-262144, os.SEEK_END)
+            except OSError:
+                f.seek(0)
+            raw = f.read()
+        txt = raw.decode("utf-8", "replace")
+        return [x.rstrip("\r") for x in txt.splitlines()[-n:]]
+    except Exception:
+        return []
+
+
+def _meaningful_line(lines):
+    for line in reversed(lines):
+        if not line.strip():
+            continue
+        if any(k in line for k in _NOISE):
+            continue
+        return line
+    return ""
+
+
+def _ts_of(line):
+    m = re.match(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", line or "")
+    return m.group(1) if m else ""
+
+
+def _thread_stacks():
+    out = []
+    try:
+        frames = sys._current_frames()
+        names = {}
+        try:
+            for t in threading.enumerate():
+                names[t.ident] = t.name
+        except Exception:
+            pass
+        items = list(frames.items())
+        items.sort(key=lambda kv: 0 if names.get(kv[0]) == "MainThread" else 1)
+        for ident, fr in items:
+            try:
+                st = traceback.format_stack(fr, limit=30)
+            except Exception:
+                st = []
+            out.append({"thread": names.get(ident, str(ident)),
+                        "ident": ident,
+                        "stack": [_safe(x.strip()) for x in st]})
+    except Exception:
+        pass
+    return out
+
+
+def _resumed_of(self, data):
+    """真实续跑标志。进度账本 `RunProgress.begin` 写的是 `data["resumed"]`。
+
+    它是 bool：本批从断点接着跑为 True，全新批次为 False。快照必须原样带
+    出去，否则 batchbook 补账会把续跑批次的累计 done 当成新批已打次数。
+    取不到就返回 None（旧快照/老路径），让下游按「未知」保守处理。
+    """
+    try:
+        if isinstance(data, dict) and "resumed" in data and data["resumed"] is not None:
+            return bool(data["resumed"])
+    except Exception:
+        pass
+    for attr in ("resumed", "resume", "_resumed"):
+        try:
+            v = getattr(self, attr)
+        except Exception:
+            continue
+        if isinstance(v, bool):
+            return v
+    try:
+        s = getattr(self, "summary", None)
+        if s is not None:
+            for key in ("resumed", "resume"):
+                if hasattr(s, key):
+                    return bool(getattr(s, key))
+    except Exception:
+        pass
+    return None
+
+
+def _summary_dict(self):
+    s = getattr(self, "summary", None)
+    if s is None:
+        return {}
+    try:
+        import dataclasses
+        if dataclasses.is_dataclass(s):
+            d = dataclasses.asdict(s)
+        else:
+            d = dict(getattr(s, "__dict__", {}) or {})
+    except Exception:
+        try:
+            d = dict(vars(s))
+        except Exception:
+            return {}
+    return {str(k): _safe(v) for k, v in d.items()
+            if not str(k).startswith("_")}
+
+
+# ---------------------------------------------------------------- 进度签名
+def _signature(self):
+    """只看 progress 里「真的推进了没有」的字段，不看 updated_at/日志长度。
+
+    diagbeat 心跳、看门狗「还没推进」警告都会让日志一直长，但不会改这些字段；
+    反过来，每打成一个人 progress.bump 就会改 done —— 185051 的 QE 岗在
+    23:29~23:47 只打了几个人，但 done 每次都在变，不会被误判成卡死。
+    """
+    data = getattr(getattr(self, "progress", None), "data", None)
+    if not isinstance(data, dict):
+        return None
+    step = data.get("step") or {}
+    rows = data.get("posts") or []
+    parts = []
+    done = skip = fail = 0
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        d = int(r.get("done") or 0)
+        s = int(r.get("skipped") or 0)
+        f = int(r.get("failed") or 0)
+        done += d
+        skip += s
+        fail += f
+        parts.append("%s:%s:%d:%d:%d" % (r.get("name"), r.get("status"), d, s, f))
+    return (data.get("current_post_index"), data.get("current_post"),
+            step.get("no"), step.get("text"),
+            str(data.get("status") or ""), str(data.get("stop_reason") or ""),
+            done, skip, fail, "|".join(parts))
+
+
+# ---------------------------------------------------------------- 快照
+def _snapshot(self, log, reason, stalled_s=0.0, tb=None, with_threads=False):
+    now = time.time()
+    bid = _batch_id(self)
+    path_log = _log_path()
+    tail = _tail(path_log, 120)
+    lastline = _meaningful_line(tail)
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    data = getattr(getattr(self, "progress", None), "data", None)
+    if not isinstance(data, dict):
+        data = {}
+    d = {
+        "ts": ts,
+        "at": ts,
+        "reason": reason,
+        "batch": bid,
+        "pid": os.getpid(),
+        "version": _version(),
+        "elapsed_s": round(now - float(getattr(self, "_fp_t0", now) or now), 1),
+        "stalled_s": round(float(stalled_s or 0), 1),
+        "stalled_min": round(float(stalled_s or 0) / 60.0, 1),
+        "limit_min": round(_stall_sec() / 60.0, 1),
+        "step": _safe(data.get("step")),
+        "current_post_index": data.get("current_post_index"),
+        "current_post": data.get("current_post"),
+        "status": data.get("status"),
+        "resumed": _resumed_of(self, data),
+        "stop_reason": data.get("stop_reason"),
+        "posts": _safe(data.get("posts")),
+        "summary": _summary_dict(self),
+        "last_log": path_log,
+        "last_log_ts": _ts_of(lastline),
+        "last_log_line": lastline,
+        "log_tail": [_safe(x) for x in tail[-80:]],
+        "app": [{"pid": os.getpid(), "rss_mb": round(_rss_mb(), 1),
+                 "threads": threading.active_count()}],
+        "client": [],
+        "note": "failproof 快照：只读现场，不改判定/词表/阈值/点击",
+    }
+    if tb:
+        d["traceback"] = _safe(str(tb)[:20000])
+    if with_threads:
+        d["threads"] = _thread_stacks()
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    if reason == "卡死":
+        name = "卡死-批次-%s-%s.json" % (bid, stamp)
+    elif reason == "异常中断":
+        name = "批次异常-%s-%s.json" % (bid, stamp)
+    else:
+        name = "批次快照-%s.json" % bid
+    path = os.path.join(_logs(), name)
+    if _write_json(path, d):
+        STATE["last_snapshot"] = path
+        STATE["snapshots"] += 1
+        return path
+    return ""
+
+
+# ---------------------------------------------------------------- 正式记录兜底
+def _emergency_record(self, log, snap_path, stalled_s):
+    """卡死时往正式的 批次记录.jsonl 追一条，强杀之后也有账。"""
+    bid = _batch_id(self)
+    t0 = float(getattr(self, "_fp_t0", time.time()) or time.time())
+    rec = {
+        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "batch": bid,
+        "outcome": "卡死快照（%.1f 分钟没有进度变化）" % (float(stalled_s) / 60.0),
+        "error_type": "Stall",
+        "reason": "主线程/跑批停在：%s" % (
+            (getattr(self, "summary", None) and
+             getattr(getattr(self, "summary"), "current_step_text", "")) or "-"),
+        "elapsed_s": round(time.time() - t0, 1),
+        "account": "", "identity": "", "quota": "",
+        "confirmed": 0, "confirmed_by": "卡死兜底",
+        "posts_total": 0, "posts": [],
+        "problems": [],
+        "version": _version().get("version", ""),
+        "build": _version().get("build", 0),
+        "patches": _version().get("patches", 0),
+        "stamp": _version().get("stamp", ""),
+        "machine": os.environ.get("COMPUTERNAME") or "",
+        "dry_run": bool(getattr(self, "dry_run", False)),
+        "upload": "未触发（卡死兜底记录）",
+        "team": "未触发（卡死兜底记录）",
+        "stall_emergency": True,
+        "stalled_s": round(float(stalled_s), 1),
+        "snapshot": snap_path,
+    }
+    bs = None
+    try:
+        from . import batchship as bs  # noqa: F401
+    except Exception:
+        bs = None
+    if bs is not None:
+        try:
+            acct = bs._acct_facts()
+            rec.update({"account": acct.get("acct", ""),
+                        "identity": acct.get("identity", ""),
+                        "quota": acct.get("quota", "")})
+        except Exception:
+            pass
+        try:
+            posts, stop = bs._post_facts(self)
+            rec["posts"] = posts
+            rec["posts_total"] = len(posts)
+            rec["reason"] = stop or rec["reason"]
+        except Exception:
+            pass
+        try:
+            n, how = bs._ledger_count(bid)
+            rec["confirmed"] = n
+            rec["confirmed_by"] = how
+        except Exception:
+            pass
+        try:
+            rec["problems"] = bs._lines_since(t0)
+        except Exception:
+            pass
+        try:
+            bs._append_jsonl(rec)
+            bs._write_latest(rec)
+            return True
+        except Exception:
+            pass
+    # batchship 不在（或写失败）也自己落一行，字段少一点但至少有账
+    try:
+        path = os.path.join(_logs(), "批次记录.jsonl")
+        with io.open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return True
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- 卡死看门狗
+def _watch(self, token, log):
+    last_sig = None
+    try:
+        last_sig = _signature(self)
+    except Exception:
+        pass
+    last_work = time.time()
+    last_snap = 0.0
+    stall_done = False
+    while STATE["running"] and STATE["token"] == token:
+        time.sleep(EVERY)
+        if not (STATE["running"] and STATE["token"] == token):
+            break
+        try:
+            now = time.time()
+            try:
+                sig = _signature(self)
+            except Exception:
+                sig = last_sig
+            if sig != last_sig:
+                last_sig = sig
+                last_work = now
+                stall_done = False
+            # 人工暂停 / 风控暂停：时间不算进卡死计时（恢复后重新起算）
+            if _paused(self):
+                last_work = now
+                stall_done = False
+            if now - last_snap >= _snap_sec():
+                _snapshot(self, log, "周期快照")
+                last_snap = now
+            stalled = now - last_work
+            if not stall_done and stalled >= _stall_sec():
+                stall_done = True
+                STATE["stalls"] += 1
+                p = _snapshot(self, log, "卡死", stalled_s=stalled,
+                              with_threads=True)
+                STATE["last_stall"] = p
+                sm = getattr(self, "summary", None)
+                _say(log, "warning",
+                     "%s 已 %.0f 秒没有进度变化（岗位 %s/%s「%s」，第 %s 步「%s」）"
+                     " —— 现场已写 %s（含全部线程栈/进度/最后日志），"
+                     "并往 批次记录.jsonl 追了一条「卡死快照」。进程还活着，"
+                     "要不要强杀你自己定；要强制退出设 "
+                     "BOSS_FAILPROOF_HARD_EXIT_SEC=秒数（默认不退出）。"
+                     % (SAY_STALL, stalled,
+                        getattr(sm, "post_index", "?"),
+                        getattr(sm, "posts_total", "?"),
+                        getattr(sm, "current_post", "?"),
+                        getattr(sm, "current_step", "?"),
+                        getattr(sm, "current_step_text", "?"),
+                        p or "（快照写失败，见日志）"))
+                _emergency_record(self, log, p, stalled)
+                hard = _hard_exit_sec()
+                if hard > 0:
+                    _say(log, "error",
+                         "%s 硬退出倒计时：再过 %.0f 秒进程将 os._exit(70)"
+                         "（BOSS_FAILPROOF_HARD_EXIT_SEC），记录已落盘。"
+                         % (SAY_STALL, hard))
+                    time.sleep(hard)
+                    if STATE["running"] and STATE["token"] == token:
+                        try:
+                            os._exit(70)
+                        except Exception:
+                            pass
+                else:
+                    # 不再反复写，等签名恢复后再允许下一次
+                    stall_done = True
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- 包方法
+def _is_last_post(self):
+    try:
+        s = getattr(self, "summary", None)
+        idx = int(getattr(s, "post_index", 0) or 0)
+        total = int(getattr(s, "posts_total", 0) or
+                    getattr(s, "post_count", 0) or 0)
+    except Exception:
+        return False
+    return total > 0 and idx >= total
+
+
+def _post_finished(self):
+    """当前岗位是不是已经 finish_post 了（done/stopped/failed）。
+
+    为什么要这个：`_recycle_if_stale(first_post=...)` 有两个调用点 ——
+      · `_greet_one_post` 开工前：progress.enter_post 刚把本岗置为 running；
+      · `_run_all` 岗尾：finish_post 已经写过 done/stopped/failed。
+    只看「是不是最后一岗」会把最后一岗**开工前**的保养检查也跳过；加上这个
+    判据就只拦岗尾那一次，开工前该换新照旧换新。
+    """
+    try:
+        data = getattr(getattr(self, "progress", None), "data", None) or {}
+        name = str(getattr(getattr(self, "summary", None),
+                           "current_post", "") or "")
+        if not name:
+            return False
+        for r in (data.get("posts") or []):
+            if isinstance(r, dict) and str(r.get("name") or "") == name:
+                return str(r.get("status") or "") in ("done", "stopped",
+                                                      "failed")
+    except Exception:
+        pass
+    return False
+
+
+def _wrap_recycle(cls, log):
+    orig = getattr(cls, "_recycle_if_stale", None)
+    if not callable(orig):
+        return False
+
+    def _fp_recycle(self, *a, **kw):
+        try:
+            first_post = kw.get("first_post")
+            if first_post is None and a:
+                first_post = a[0]
+            force_why = kw.get("force_why")
+            if force_why is None and len(a) >= 2:
+                force_why = a[1]
+            # 只拦「岗尾例保」：首岗开工前那次（first_post=True）、岗中主动
+            # 重启（force_why 非空）、以及最后一岗**开工前**的检查都不碰。
+            if (not force_why and not first_post and _is_last_post(self)
+                    and _post_finished(self)):
+                STATE["skipped_recycle"] += 1
+                try:
+                    s = getattr(self, "summary", None)
+                    idx = int(getattr(s, "post_index", 0) or 0)
+                    total = int(getattr(s, "posts_total", 0) or 0)
+                except Exception:
+                    idx, total = 0, 0
+                _say(log, "warning",
+                     "%s 本批最后一个岗位已收工（%s/%s）—— 跳过客户端换新，"
+                     "直接收尾落盘；不再为了「下一岗」重开客户端，避免换新/等登录"
+                     "失败把已经打完的批次拖死。岗中主动重启不受影响。"
+                     % (SAY_AVOID, idx or "?", total or "?"))
+                return False
+        except Exception:
+            pass
+        return orig(self, *a, **kw)
+
+    _fp_recycle.__name__ = "_recycle_if_stale"
+    _fp_recycle.__doc__ = getattr(orig, "__doc__", None)
+    _fp_recycle._fp_recycle = True
+    try:
+        for _k, _v in getattr(orig, "__dict__", {}).items():
+            if _k != "_fp_recycle":
+                setattr(_fp_recycle, _k, _v)
+    except Exception:
+        pass
+    cls._recycle_if_stale = _fp_recycle
+    return True
+
+
+def _wrap_run_all(cls, log):
+    orig = getattr(cls, "_run_all", None)
+    if not callable(orig):
+        return False
+
+    def _fp_run_all(self, *a, **kw):
+        t0 = time.time()
+        try:
+            self._fp_t0 = t0
+            self._fp_batch = _batch_id(self)
+        except Exception:
+            pass
+        STATE["running"] = True
+        STATE["token"] = int(STATE.get("token") or 0) + 1
+        STATE["batch"] = _batch_id(self)
+        token = STATE["token"]
+        try:
+            th = threading.Thread(target=_watch, args=(self, token, log),
+                                  name="failproof", daemon=True)
+            th.start()
+        except Exception as exc:
+            _say(log, "warning", "%s 卡死看门狗没起来（不影响跑批）：%r"
+                 % (MARK, exc))
+        try:
+            return orig(self, *a, **kw)
+        except Exception as exc:
+            try:
+                tb = traceback.format_exc()
+                p = _snapshot(self, log, "异常中断", tb=tb, with_threads=True)
+                STATE["exc_records"] += 1
+                _say(log, "error",
+                     "%s 本批在岗位 %s「%s」抛异常终止：%s: %s —— 完整调用栈已写 %s"
+                     % (MARK,
+                        getattr(getattr(self, "summary", None), "post_index", "?"),
+                        getattr(getattr(self, "summary", None), "current_post", "?"),
+                        type(exc).__name__, exc, p or "（快照写失败）"))
+                try:
+                    log.error(tb)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            raise
+        finally:
+            STATE["running"] = False
+            try:
+                _snapshot(self, log, "收尾")
+            except Exception:
+                pass
+
+    _fp_run_all.__name__ = "_run_all"
+    _fp_run_all.__doc__ = getattr(orig, "__doc__", None)
+    _fp_run_all._fp_run_all = True
+    # 把内层包装的记号带出来（_clientback_runall / _gatelog_runall /
+    # _pooldry_runall ...）：自检脚本和别的补丁按属性找链上的层，不能因为
+    # failproof 多包了一层就看不见。
+    try:
+        for _k, _v in getattr(orig, "__dict__", {}).items():
+            if _k != "_fp_run_all":
+                setattr(_fp_run_all, _k, _v)
+    except Exception:
+        pass
+    cls._run_all = _fp_run_all
+    return True
+
+
+# ---------------------------------------------------------------- 诊断补全
+def _enrich_diag(runner, d):
+    if not isinstance(d, dict):
+        return d
+    data = getattr(getattr(runner, "progress", None), "data", None)
+    if not isinstance(data, dict):
+        return d
+    rows = data.get("posts") or []
+    if not rows:
+        return d
+    profiles = {}
+    try:
+        cfg = getattr(runner, "_base_cfg", None) or getattr(runner, "cfg", None)
+        p = getattr(cfg, "post_profiles", None)
+        if isinstance(p, dict):
+            profiles = p
+    except Exception:
+        profiles = {}
+    out = []
+    tot = done_n = failed_n = 0
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        name = str(r.get("name") or "")
+        prof = profiles.get(name) or {}
+        done = int(r.get("done") or 0)
+        st = str(r.get("status") or "")
+        tot += done
+        if st == "done":
+            done_n += 1
+        elif st == "failed":
+            failed_n += 1
+        kw = prof.get("keywords")
+        must = prof.get("keywords_must")
+        out.append({
+            "post": name,
+            "target": r.get("target"),
+            "done": done,
+            "skipped": int(r.get("skipped") or 0),
+            "failed": int(r.get("failed") or 0),
+            "status": st,
+            "started_at": r.get("started_at"),
+            "finished_at": r.get("finished_at"),
+            "min_hits": prof.get("keyword_min_hits"),
+            "kw_count": len(kw) if isinstance(kw, (list, tuple, dict)) else None,
+            "must_count": len(must) if isinstance(must, (list, tuple, dict)) else None,
+        })
+    d["posts"] = out
+    d["posts_cumulative_done"] = tot
+    sm = d.get("summary")
+    if isinstance(sm, dict):
+        try:
+            old = int(sm.get("greetings") or 0)
+        except Exception:
+            old = 0
+        if tot > old:
+            sm["greetings"] = tot
+            sm["greetings_raw"] = old
+            sm["greetings_note"] = "按 progress 逐岗累计修正（旧值只记了汇总对象）"
+        sm["posts_status"] = {"done": done_n, "failed": failed_n}
+    return d
+
+
+def _wrap_batch_diag(log):
+    try:
+        from . import batch_diag
+    except Exception:
+        return False
+    orig = getattr(batch_diag, "collect", None)
+    if not callable(orig) or getattr(orig, "_fp_collect", False):
+        return False
+
+    def _collect_fp(runner, logs_dir, *a, **kw):
+        d = orig(runner, logs_dir, *a, **kw)
+        try:
+            _enrich_diag(runner, d)
+        except Exception:
+            pass
+        return d
+
+    _collect_fp.__name__ = "collect"
+    _collect_fp.__doc__ = getattr(orig, "__doc__", None)
+    _collect_fp._fp_collect = True
+    batch_diag.collect = _collect_fp
+    return True
+
+
+# ---------------------------------------------------------------- 装配
+def install(log=print):
+    if not _on():
+        log("%s BOSS_FAILPROOF=0，不装（末岗照旧换新，也不写卡死/异常快照）" % MARK)
+        return False
+    try:
+        from . import boss_greet
+    except Exception as exc:
+        log("%s 装不上（不影响跑批）：%s" % (MARK, exc))
+        return False
+    cls = getattr(boss_greet, "GreetRunner", None)
+    if cls is None:
+        log("%s 找不到 GreetRunner（版本对不上？）" % MARK)
+        return False
+    if getattr(cls, "_fp_installed", False):
+        return True
+    glog = getattr(boss_greet, "log", None) or log
+    ok1 = _wrap_recycle(cls, glog)
+    ok2 = _wrap_run_all(cls, glog)
+    ok3 = _wrap_batch_diag(glog)
+    cls._fp_installed = True
+    _say(glog, "info",
+         "%s 已装：① 最后一岗不再做岗尾换新（[保养避让]）② 异常写完整 traceback "
+         "③ 进度 %.0f 秒不变写 卡死-批次-*.json + 批次记录.jsonl ④ 每 %.0f 秒"
+         "覆盖写 批次快照-*.json；诊断包的逐岗 done 也用 progress 补全。"
+         "开关 BOSS_FAILPROOF=0；阈值 BOSS_FAILPROOF_STALL_SEC（最小 %d 秒）。"
+         % (MARK, _stall_sec(), _snap_sec(), int(STALL_SEC_MIN)))
+    return bool(ok1 or ok2 or ok3)
+
+
+def uninstall():
+    STATE.update({"running": False, "token": int(STATE.get("token") or 0) + 1})
+    return True

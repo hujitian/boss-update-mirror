@@ -1,0 +1,275 @@
+# -*- coding: utf-8 -*-
+"""jobback.py —— 页面停在「消息」时，等列表/开跑前先点回岗位（推荐）页（2026-12-05）。
+
+现场
+----
+操作者原话（2026-12-05，附截图）：
+
+    「重启之后这个程序还是不知道点击消息界面回到岗位界面，还需要我手动点，
+      每次客户端重启之后都应该手动去点击」
+
+截图里 BOSS 停在「消息」页，HUD 停在：
+
+    阶段 8/12 · 开工前试判 ｜ 第 31 步 ｜ 已打招呼 0/100 ｜ 岗位 1/2
+
+字节码实据（`rpa_replica/boss_greet.pyc` 常量池/名字表，只读确认）
+------------------------------------------------------------------
+第 31 步那句 `[31] 等筛选后的推荐列表刷新稳定` 在 `GreetRunner._greet_one_post`
+里，它调的就是 `GreetRunner._wait_list_ready(self, timeout)`。
+
+为什么现有补丁一个都没救回来
+----------------------------
+「认出消息页 → 点左侧「推荐」」这件事，补丁层已经写了五处，但**全都挂在动作钩子上**：
+
+  · navback   包 `_reload_list_page`（F5 之前）、`_goto_recommend`（假成功复查）
+  · navscan   包 `_scan_cards`（第 34 步读列表）、`screen_cards`、`_preview_gate`
+  · navwait   包 `_unstick_empty_list`、`_restart_if_degraded`
+  · msgnav    包 `_rehome_after_revive`（只在 postguard 认出 chat 时）
+  · step19back 包 `_switch_post`（读不到顶部岗位选择器时）
+
+而 `_wait_list_ready` 是**纯等待**：它自己只读列表指纹，不点任何东西，也不会调用上面
+任何一条。于是客户端重启后落在消息页时：
+
+    等列表 → 永远等不到 → 走不到 `_preview_gate`（navscan 的钩子在它后面）
+                       → 也不触发 F5/重启阶梯（那些钩子要「读不到人」才动）
+
+人只能自己点左侧「推荐」。这就是操作者看到的「每次重启都要手动点」。
+
+做法（只在「程序自己此刻需要列表页」的那一刻动手）
+--------------------------------------------------
+包三处，判定与点击**全部复用 navback**（同一套闸门、同一套点法，不另写一份）：
+
+  ① `GreetRunner._wait_list_ready`：等列表之前先看一眼，认得出是消息页就先点回
+     「推荐」；原版等完仍没列表、页面还在消息页 → 再点一次（最多这一次，不循环）。
+  ② `GreetRunner.prepare`：每一岗开跑前先看一眼（客户端重启后第一批也走这里）。
+  ③ `GreetRunner._rehome_after_revive`：换新/白屏自救回来后，原版扶完页面还在
+     消息页 → 点回「推荐」（msgnav 只认 postguard 的严格判定，这里用 navback 的宽判定）。
+
+闸门（跟 navscan / step19back 同口径）
+--------------------------------------
+  · 只在**认得出是消息页**（navback 的消息页特征 ≥1 个：未选中联系人/新招呼/沟通中/
+    已约面/全部职位/列表只展示近30天）且当前不在列表页时点；其它页面一律不盲点；
+  · 登录页/验证页/扫码页（navback 的停止标记）绝不点 —— 登录只由人处理；
+  · dry_run、停止按钮、`summary.aborted`、锁屏、`pausereal` 暂停：一律不点
+    （人在手动操作时绝不抢鼠标）；
+  · 额度走 navback 的 `wait` 槽（每岗 60 次、两次至少隔 8 秒），**不新增额度、
+    不改任何阈值/词表/次数/点击节奏**；
+  · 只点左侧「推荐」；不碰筛选、不碰关键词、不碰打招呼按钮、不点会话、不发消息；
+  · 认不出 / 点不回 / 出错：一律原样交给原流程，绝不硬来、绝不循环点。
+
+回滚：`bootstrap.PATCHES` 删掉 "jobback"；或 `BOSS_JOBBACK=0`；文件留着。
+"""
+import time
+
+from . import patchutil as pu
+
+_say = pu.say
+
+COOLDOWN = 5.0                 # 本补丁自己这道检查两次之间至少隔这么久
+BUSY = {"n": 0, "last": 0.0}   # 重入计数 + 上次检查时间
+STATE = {"ok": 0, "tried": 0}
+
+
+def _on():
+    return pu.env_on("BOSS_JOBBACK", True)
+
+
+def _stop_wanted(self):
+    try:
+        if getattr(getattr(self, "summary", None), "aborted", False):
+            return True
+    except Exception:
+        pass
+    try:
+        self._stop_gate()
+    except Exception:
+        return True
+    return False
+
+
+def _paused(self):
+    try:
+        from . import pausereal
+        return bool(pausereal._paused(self))
+    except Exception:
+        return False
+
+
+def _locked(bg):
+    try:
+        return bool(bg.desktop_locked())
+    except Exception:
+        return False
+
+
+def _no_recover(self, bg):
+    """这些状态下连「推荐」都不点（原流程照走，由各自闸门处理）。"""
+    if getattr(self, "dry_run", False):
+        return True
+    if _stop_wanted(self):
+        return True
+    if _paused(self):
+        return True
+    if _locked(bg):
+        return True
+    return False
+
+
+def _chatish(self, nb):
+    """认得出是消息页、且不在列表页、不是登录/验证页 → 值得点回「推荐」。"""
+    try:
+        if nb.on_feed(self):
+            return False
+    except Exception:
+        return False
+    try:
+        if nb.stop_now(self):
+            return False
+    except Exception:
+        return False
+    try:
+        return bool(nb.chat_now(self))
+    except Exception:
+        return False
+
+
+def _back(self, nb, why, log, bg, wait=None):
+    """点回「推荐」。成功 True。额度走 navback 的 wait 槽，不新增额度。"""
+    try:
+        if wait is None:
+            ok = bool(nb.recover_wait(self, why, log, bg))
+        else:
+            ok = bool(nb.recover_wait(self, why, log, bg, wait=wait))
+    except Exception as exc:
+        _say(log, "[回岗位] 点「推荐」出错（照原流程走）：%s", exc)
+        return False
+    STATE["tried"] += 1
+    if ok:
+        STATE["ok"] += 1
+    return ok
+
+
+def _ensure(self, why, log, bg, cooldown=True):
+    """程序此刻需要列表页，而页面是消息页 → 点一次「推荐」。返回是否点回来了。"""
+    if BUSY["n"] > 0:
+        return False                     # 自己点的时候不再递归（navback 会回头调等列表）
+    now = time.time()
+    if cooldown and (now - BUSY["last"]) < COOLDOWN:
+        return False
+    try:
+        from . import navback as nb
+    except Exception as exc:
+        _say(log, "[回岗位] 找不到 navback（照原流程走）：%s", exc)
+        return False
+    if _no_recover(self, bg):
+        return False
+    if not _chatish(self, nb):
+        return False
+    BUSY["last"] = now
+    BUSY["n"] += 1
+    try:
+        _say(log, "[回岗位] %s —— 页面停在「消息」，先点左侧「推荐」回岗位页", why)
+        return _back(self, nb, why, log, bg)
+    finally:
+        BUSY["n"] -= 1
+
+
+def _wrap_ready(cls, log, bg):
+    orig = getattr(cls, "_wait_list_ready", None)
+    if orig is None or getattr(orig, "_jobback_ready", False):
+        return False
+
+    def ready_jobback(self, *a, **k):
+        try:
+            _ensure(self, "等列表就绪之前", log, bg)
+        except Exception as exc:
+            _say(log, "[回岗位] 等列表前检查出错（照原流程等）：%s", exc)
+        out = orig(self, *a, **k)
+        try:
+            if not out and _ensure(self, "等完列表还是没列表", log, bg, cooldown=False):
+                out = orig(self, *a, **k)
+        except Exception as exc:
+            _say(log, "[回岗位] 等完补点出错（按原结果走）：%s", exc)
+        return out
+
+    ready_jobback.__name__ = "_wait_list_ready"
+    ready_jobback.__doc__ = getattr(orig, "__doc__", None)
+    ready_jobback._jobback_ready = True
+    cls._wait_list_ready = ready_jobback
+    return True
+
+
+def _wrap_prepare(cls, log, bg):
+    orig = getattr(cls, "prepare", None)
+    if orig is None or getattr(orig, "_jobback_prepare", False):
+        return False
+
+    def prepare_jobback(self, *a, **k):
+        try:
+            _ensure(self, "这一岗开跑前", log, bg)
+        except Exception as exc:
+            _say(log, "[回岗位] 开跑前检查出错（照原流程走）：%s", exc)
+        return orig(self, *a, **k)
+
+    prepare_jobback.__name__ = "prepare"
+    prepare_jobback.__doc__ = getattr(orig, "__doc__", None)
+    prepare_jobback._jobback_prepare = True
+    cls.prepare = prepare_jobback
+    return True
+
+
+def _wrap_rehome(cls, log, bg):
+    orig = getattr(cls, "_rehome_after_revive", None)
+    if orig is None or getattr(orig, "_jobback_rehome", False):
+        return False
+
+    def rehome_jobback(self, *a, **k):
+        out = orig(self, *a, **k)
+        try:
+            _ensure(self, "换新/自救回来之后", log, bg, cooldown=False)
+        except Exception as exc:
+            _say(log, "[回岗位] 回来后检查出错（按原结果走）：%s", exc)
+        return out
+
+    rehome_jobback.__name__ = "_rehome_after_revive"
+    rehome_jobback.__doc__ = getattr(orig, "__doc__", None)
+    rehome_jobback._jobback_rehome = True
+    cls._rehome_after_revive = rehome_jobback
+    return True
+
+
+def install(log=print):
+    if not _on():
+        _say(log, "[回岗位] BOSS_JOBBACK=0：本补丁不装")
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        _say(log, "[回岗位] 装不上（不影响跑批）：%s", exc)
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        _say(log, "[回岗位] 找不到 GreetRunner（版本对不上？）")
+        return False
+    if getattr(cls, "_jobback", 0) >= 1:
+        return False
+    if not getattr(cls, "_navback", 0):
+        _say(log, "[回岗位] 前置 navback 没装，跳过（不影响跑批）")
+        return False
+
+    done = []
+    for fn, label in ((_wrap_ready, "等列表前先回岗位页"),
+                      (_wrap_prepare, "每岗开跑前先回岗位页"),
+                      (_wrap_rehome, "换新回来后先回岗位页")):
+        try:
+            if fn(cls, log, bg):
+                done.append(label)
+        except Exception as exc:
+            _say(log, "[回岗位] 挂「%s」失败：%s", label, exc)
+
+    cls._jobback = 1
+    if done:
+        _say(log, "[回岗位] 已挂：%s（只在认得出是消息页时点左侧「推荐」；dry-run、"
+                  "停止、锁屏、暂停、登录/验证页一律不动；额度走 navback 的 wait 槽"
+                  "（每岗 60 次、隔 8 秒）；BOSS_JOBBACK=0 可关）" % "；".join(done))
+    return bool(done)

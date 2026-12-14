@@ -1,0 +1,134 @@
+# -*- coding: utf-8 -*-
+"""招呼回执证据判定。
+
+按钮状态变化只是 ACTION_SENT/UI_CHANGED，不是 RECEIPT_CONFIRMED。该模块提供
+纯函数，方便离线回放；真实客户端适配层必须把读回的前后证据显式写入账本。
+"""
+from __future__ import absolute_import
+
+import hashlib
+import json
+import os
+import time
+
+_MARK = "[receipt-proof-v1]"
+
+
+def _norm(value):
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        return "|".join(_norm(x) for x in value)
+    if isinstance(value, dict):
+        return "{" + ",".join("%s=%s" % (k, _norm(value[k]))
+                           for k in sorted(value)) + "}"
+    return str(value).strip()
+
+
+def fingerprint(value):
+    raw = _norm(value).encode("utf-8", "replace")
+    return hashlib.sha256(raw).hexdigest()[:20]
+
+
+def evidence_for(*, before=None, after=None, receipt=False, source=""):
+    """生成最小证据；receipt=False 永远不能变成 verified。"""
+    before = dict(before or {})
+    after = dict(after or {})
+    pre = fingerprint(before)
+    post = fingerprint(after)
+    changed = pre != post
+    confirmed = bool(receipt and after and (changed or before == after))
+    return {
+        "evidence_version": 1,
+        "pre_fp": pre,
+        "post_fp": post,
+        "changed": changed,
+        "receipt": confirmed,
+        "source": str(source or ""),
+        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def proof_reason(evidence):
+    if not isinstance(evidence, dict) or not evidence.get("receipt"):
+        return ""
+    return _MARK + json.dumps({
+        "pre_fp": evidence.get("pre_fp", ""),
+        "post_fp": evidence.get("post_fp", ""),
+        "source": evidence.get("source", ""),
+        "at": evidence.get("at", ""),
+    }, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+
+
+def evidence_from_reason(reason):
+    text = str(reason or "")
+    if _MARK not in text:
+        return None
+    try:
+        raw = text.split(_MARK, 1)[1]
+        data = json.loads(raw)
+        return {"evidence_version": 1, "receipt": True, **data}
+    except Exception:
+        return None
+
+
+def verified_row(row):
+    if not isinstance(row, dict) or str(row.get("result") or "") != "ok":
+        return False
+    evidence = row.get("evidence")
+    if not isinstance(evidence, dict):
+        evidence = evidence_from_reason(row.get("reason"))
+    if not isinstance(evidence, dict) or not evidence.get("receipt"):
+        return False
+    return bool(evidence.get("post_fp") or evidence.get("source"))
+
+
+def install(log=print):
+    """把没有 proof 的旧 append 调用降为 unverified；兼容冻结签名。"""
+    # 统计口径默认 fail-closed，但不改写冻结层的 result=ok；否则旧的
+    # dupkey/seen 链会把真实已点击记录当成未沟通，造成重复动作。只有
+    # 明确打开 strict 才把无证据 ok 改写成 unverified。
+    if str(os.environ.get("BOSS_VERIFYPROOF", "1")).strip().lower() in (
+            "0", "false", "off", "no"):
+        return False
+    strict = str(os.environ.get("BOSS_VERIFYPROOF_STRICT", "0")).strip().lower() \
+        not in ("0", "false", "off", "no")
+    try:
+        from .greet_log import GreetLog
+    except Exception as exc:
+        try:
+            log("[回执证据] 装不上：%s" % exc)
+        except Exception:
+            pass
+        return False
+    orig = getattr(GreetLog, "append", None)
+    if not callable(orig) or getattr(orig, "_verifyproof", False):
+        return False
+
+    def append(self, post, name, result="ok", batch="", elapsed=0.0, ts=None,
+               uid="", reason="", stage="", hits="", cross=None, **kw):
+        proof = kw.pop("evidence", None)
+        if (strict and str(result or "") == "ok"
+                and not verified_row({"result": result, "evidence": proof,
+                                      "reason": reason})):
+            result = "unverified"
+        if proof_reason(proof):
+            reason = (str(reason or "") + proof_reason(proof))[-2000:]
+        return orig(self, post, name, result, batch, elapsed, ts, uid,
+                    reason, stage, hits, cross)
+
+    append.__name__ = "append"
+    append.__doc__ = getattr(orig, "__doc__", None)
+    append._verifyproof = True
+    append._inner = orig
+    GreetLog.append = append
+    try:
+        log("[回执证据] 已装：统计仅认明确 receipt proof；写入降级=%s"
+            % ("开启" if strict else "关闭"))
+    except Exception:
+        pass
+    return True
+
+
+__all__ = ["evidence_for", "evidence_from_reason", "fingerprint",
+           "install", "proof_reason", "verified_row"]

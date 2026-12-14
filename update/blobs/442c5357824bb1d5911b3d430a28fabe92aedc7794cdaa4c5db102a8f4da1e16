@@ -1,0 +1,348 @@
+# -*- coding: utf-8 -*-
+"""longrun —— 长跑守护（只读，不点、不重启、不改阈值）。
+
+为什么加这个
+------------
+一次打几百个（3~5 个岗位 × 100 次 = 300~500）要跑好几个小时，中途出问题最怕两件事：
+  1. 变慢了看不出来 —— 越打越慢是老毛病（列表重建、内存涨），等到发现已经多花一小时；
+  2. 崩了不知道能不能续 —— 断点保鲜期只有 greet.resume_ttl_min（默认 10 分钟）。
+
+这个补丁只做三件事：
+  · 每 5 秒读一次 logs\\progress.json，每满 100 个往 logs\\长跑.jsonl 写一行体检
+    （已打/总数、已用、均速、最近 20 人速度、程序内存、客户端内存、客户端是否未响应、当前步骤）；
+  · 满 100 / 200 / 300… 右下角浮一条「已打 120/500 · 均 6.1 秒/人 · 约剩 38 分钟」；
+  · 最近 20 人比开头慢 1.6 倍以上，或程序内存超 1.6 GB —— 各提醒一次（只提醒，不动手）。
+
+边界：不接管点击、不重启客户端、不改任何阈值、不写 progress.json。
+关掉：环境变量 BOSS_LONGRUN=0。
+"""
+import io
+import json
+import os
+import threading
+import time
+
+try:
+    from . import runtime_state
+except Exception:
+    runtime_state = None
+
+APP_DIR = os.environ.get("BOSS_APPDIR") or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))
+LOGS = os.path.join(APP_DIR, "logs")
+
+POLL = 5.0            # 秒
+MILESTONE = 100       # 每满多少个写一行
+SLOW_MIN = 40         # 至少打了这么多人才判「变慢」
+SLOW_RATIO = 1.6      # 最近 20 人比全程均速慢这么多倍
+SLOW_WINDOW = 20
+MEM_MB = 1600.0       # 程序自身内存提醒线（只提醒）
+ROW_EVERY = 300.0     # 就算没到里程碑，也每 5 分钟写一行
+STALE = 180.0         # progress.json 超过这么久没更新 = 这批没在跑（崩溃残留），不体检
+
+STATE = {"batch": "", "greeted": 0, "t0": 0.0, "total": 0, "samples": [],
+         "warned_slow": False, "warned_mem": False, "last_row": 0.0,
+         "milestone": 0, "app": None, "rows": 0}
+
+
+def _on():
+    return str(os.environ.get("BOSS_LONGRUN", "1")).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _say(msg):
+    try:
+        from rpa_replica.boss_greet import log as _log
+        _log.info(msg)
+    except Exception:
+        try:
+            print(msg)
+        except Exception:
+            pass
+
+
+def _notice(app, title, body=""):
+    try:
+        fn = getattr(app, "_corner_notice", None)
+        if callable(fn):
+            fn(title, body or "")
+            return
+    except Exception:
+        pass
+    _say("[长跑] %s %s" % (title, body or ""))
+
+
+def _progress():
+    p = os.path.join(LOGS, "progress.json")
+    try:
+        with io.open(p, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _total(p):
+    plan = p.get("plan") or {}
+    rows = plan.get("rows") or []
+    s = 0
+    for r in rows:
+        try:
+            s += int(r.get("count") or 0)
+        except Exception:
+            pass
+    if s:
+        return s
+    try:
+        return int(p.get("target_per_post") or 0) * max(1, len(rows))
+    except Exception:
+        return 0
+
+
+def _mb(pid=None, name=""):
+    """程序/客户端内存（MB）。psutil 拿不到就返回 0，绝不抛。"""
+    try:
+        import psutil
+    except Exception:
+        return 0.0
+    try:
+        if pid:
+            return psutil.Process(pid).memory_info().rss / 1048576.0
+        if not name:
+            return 0.0
+        tot = 0.0
+        for pr in psutil.process_iter(["name"]):
+            try:
+                if (pr.info.get("name") or "").lower() == name.lower():
+                    tot += pr.memory_info().rss / 1048576.0
+            except Exception:
+                continue
+        return tot
+    except Exception:
+        return 0.0
+
+
+def _client_name():
+    try:
+        with io.open(os.path.join(APP_DIR, "config.json"), encoding="utf-8") as f:
+            return ((json.load(f).get("greet") or {}).get("boss_process")
+                    or "boss-zhipin.exe")
+    except Exception:
+        return "boss-zhipin.exe"
+
+
+def _hung(name):
+    """客户端窗口是不是「未响应」（只读）。"""
+    try:
+        from rpa_replica import w32u
+        u32 = w32u.u32()
+        hit = [False]
+
+        @w32u.WNDENUMPROC
+        def cb(hwnd, _lp):
+            try:
+                if not u32.IsWindowVisible(hwnd):
+                    return True
+                n = u32.GetWindowTextLengthW(hwnd)
+                if n <= 0:
+                    return True
+                b = __import__("ctypes").create_unicode_buffer(n + 1)
+                u32.GetWindowTextW(hwnd, b, n + 1)
+                t = (b.value or "").lower()
+                if "boss" in t and u32.IsHungAppWindow(hwnd):
+                    hit[0] = True
+            except Exception:
+                pass
+            return True
+
+        w32u.enum(cb)
+        return hit[0]
+    except Exception:
+        return False
+
+
+def _row(ev, **kw):
+    d = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "ev": ev}
+    d.update(kw)
+    try:
+        if not os.path.isdir(LOGS):
+            os.makedirs(LOGS, exist_ok=True)
+        with io.open(os.path.join(LOGS, "长跑.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(d, ensure_ascii=False) + "\n")
+        STATE["rows"] += 1
+    except Exception:
+        pass
+    return d
+
+
+def _speed_recent():
+    """最近 SLOW_WINDOW 人的秒/人（用采样点算，粗但够用）。"""
+    s = STATE["samples"]
+    if len(s) < 2:
+        return 0.0
+    g_now, t_now = s[-1]
+    for g, t in reversed(s):
+        if g_now - g >= SLOW_WINDOW:
+            if g_now == g:
+                return 0.0
+            return (t_now - t) / float(g_now - g)
+    g0, t0 = s[0]
+    if g_now > g0:
+        return (t_now - t0) / float(g_now - g0)
+    return 0.0
+
+
+def _fmt_min(sec):
+    if sec <= 0:
+        return "?"
+    m = int(round(sec / 60.0))
+    if m < 60:
+        return "%d 分钟" % m
+    return "%d 小时 %d 分" % (m // 60, m % 60)
+
+
+def _find_app():
+    """拿主窗口对象（只为了右下角浮条）。diagbtn 挂载时会把 app 存进它的 STATE。"""
+    try:
+        from rpa_replica import diagbtn
+        return diagbtn.STATE.get("app")
+    except Exception:
+        return None
+
+
+def tick(app=None):
+    """一次体检。返回这一轮的快照（测试用）。"""
+    if app is None:
+        app = STATE.get("app") or _find_app()
+        if app is not None:
+            STATE["app"] = app
+    p = _progress()
+    if not p or p.get("status") not in ("running", "paused"):
+        return None
+    if runtime_state is not None:
+        try:
+            snap = runtime_state.inspect(p)
+            if snap.suppress_watchdog:
+                return {"state": snap.state, "suppressed": True,
+                        "reason": snap.reason}
+        except Exception:
+            return None
+    # 崩溃残留：status 还写着 running，但文件好几分钟没动了 —— 别当成在跑
+    try:
+        age = time.time() - os.stat(os.path.join(LOGS, "progress.json")).st_mtime
+    except Exception:
+        age = 0.0
+    if age > STALE:
+        if STATE["batch"]:
+            _say("[长跑] 这批进度已经 %.0f 秒没更新，先不体检（崩了的话 10 分钟内点「接着上次继续」）"
+                 % age)
+            STATE["batch"] = ""
+        return None
+    key = "%s|%s" % (p.get("signature") or "", p.get("started_at") or "")
+    if key != STATE["batch"]:
+        STATE.update(batch=key, greeted=0, t0=time.time(), total=_total(p),
+                     samples=[], warned_slow=False, warned_mem=False,
+                     last_row=0.0, milestone=0)
+        _say("[长跑] 这批共 %d 个（每岗 %s 次 × %d 个岗位），每满 %d 个写一行体检"
+             % (STATE["total"], p.get("target_per_post"),
+                len((p.get("plan") or {}).get("rows") or []), MILESTONE))
+        _row("start", total=STATE["total"],
+             per_post=p.get("target_per_post"),
+             posts=len((p.get("plan") or {}).get("rows") or []),
+             ttl_min=_ttl())
+
+    counts = p.get("counts") or {}
+    try:
+        g = int(counts.get("greetings") or 0)
+    except Exception:
+        g = 0
+    if g < STATE["greeted"]:            # 续跑/重扫导致回退：以文件为准
+        STATE["greeted"] = g
+    if g > STATE["greeted"]:
+        STATE["greeted"] = g
+        STATE["samples"].append((g, time.time()))
+        if len(STATE["samples"]) > 200:
+            del STATE["samples"][:100]
+
+    now = time.time()
+    elapsed = max(0.0, now - STATE["t0"]) if STATE["t0"] else 0.0
+    avg = (elapsed / g) if g else 0.0
+    recent = _speed_recent()
+    app_mb = _mb(pid=os.getpid())
+    cli_mb = _mb(name=_client_name())
+    hung = _hung(_client_name())
+    total = STATE["total"] or 0
+    left = max(0, total - g)
+    eta = (recent or avg) * left if (recent or avg) else 0.0
+
+    # 里程碑
+    if g and g // MILESTONE > STATE["milestone"]:
+        STATE["milestone"] = g // MILESTONE
+        _row("milestone", greeted=g, total=total, elapsed_s=round(elapsed),
+             avg_s=round(avg, 2), recent_s=round(recent, 2),
+             eta_min=round(eta / 60.0, 1), app_mb=round(app_mb),
+             client_mb=round(cli_mb), hung=hung)
+        _notice(app, "长跑 %d/%d" % (g, total),
+                "均 %.1f 秒/人 · 已用 %s · 约剩 %s"
+                % (avg or recent, _fmt_min(elapsed), _fmt_min(eta)))
+
+    # 变慢
+    if (not STATE["warned_slow"] and g >= SLOW_MIN and avg and recent
+            and recent > avg * SLOW_RATIO):
+        STATE["warned_slow"] = True
+        _row("slow", greeted=g, avg_s=round(avg, 2), recent_s=round(recent, 2),
+             ratio=round(recent / avg, 2), app_mb=round(app_mb),
+             client_mb=round(cli_mb), hung=hung,
+             step=(p.get("step") or {}).get("no"),
+             post=p.get("current_post") or "")
+        _notice(app, "长跑变慢了",
+                "全程均 %.1f 秒/人，最近 20 人 %.1f 秒/人。这一岗跑完可以停一轮再继续。"
+                % (avg, recent))
+        _say("[长跑] 变慢：全程均 %.1f 秒/人 → 最近 %.1f 秒/人（第 %d 个）"
+             % (avg, recent, g))
+
+    # 内存
+    if not STATE["warned_mem"] and app_mb > MEM_MB:
+        STATE["warned_mem"] = True
+        _row("mem", greeted=g, app_mb=round(app_mb), client_mb=round(cli_mb))
+        _notice(app, "程序内存 %.0f MB" % app_mb,
+                "超过 %.0f MB 提醒线。这一岗跑完重启一次程序最稳。" % MEM_MB)
+
+    # 定时行
+    if now - STATE["last_row"] >= ROW_EVERY:
+        STATE["last_row"] = now
+        _row("beat", greeted=g, total=total, elapsed_s=round(elapsed),
+             avg_s=round(avg, 2), recent_s=round(recent, 2),
+             app_mb=round(app_mb), client_mb=round(cli_mb), hung=hung,
+             step=(p.get("step") or {}).get("no"),
+             post=p.get("current_post") or "")
+
+    return {"greeted": g, "total": total, "avg": avg, "recent": recent,
+            "app_mb": app_mb, "client_mb": cli_mb, "hung": hung,
+            "elapsed": elapsed, "eta": eta}
+
+
+def _ttl():
+    try:
+        with io.open(os.path.join(APP_DIR, "config.json"), encoding="utf-8") as f:
+            return (json.load(f).get("greet") or {}).get("resume_ttl_min", 10)
+    except Exception:
+        return 10
+
+
+def install(log=print):
+    if not _on():
+        log("[长跑] BOSS_LONGRUN=0，不装")
+        return False
+
+    def loop():
+        while True:
+            try:
+                tick()
+            except Exception as exc:
+                _say("[长跑] 体检出错（不影响跑批）：%s" % exc)
+            time.sleep(POLL)
+
+    threading.Thread(target=loop, name="longrun", daemon=True).start()
+    log("[长跑] 已挂：每 %.0f 秒看一次进度，每满 %d 个写 logs\\长跑.jsonl"
+        % (POLL, MILESTONE))
+    return True

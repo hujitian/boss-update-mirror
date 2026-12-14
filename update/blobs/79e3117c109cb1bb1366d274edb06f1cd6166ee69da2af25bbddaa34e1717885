@@ -1,0 +1,198 @@
+# -*- coding: utf-8 -*-
+"""uiaguard.py —— UIA 瞬时 COM 错误重试（2026-12-14）。
+
+现场
+----
+1. 校准器完整 44 例跑到 39-40 时抛 `UiaError('FindAll 失败 hr=0x8007000E')`；
+   同一进程下一例立刻恢复。这是 UIA/COM 的 E_OUTOFMEMORY（跨进程元素数组
+   分配失败），不是树没了、也不是选择器写错。
+2. 长跑日志里 UIA 读越跑越慢、偶发 `RPC_E_CALL_REJECTED` / 0x800706BE；
+   `riskwall.py` 也记过「FindAll 客户端侧没有超时」。
+
+做法（只读重试，不改选择器/判定/阈值/点击）
+--------------------------------------------
+- 只包读操作：`Element.find` / `find_all` / `find_all_cond`、
+  `_Automation.element_from_handle`、模块级 `find_window`。
+- 只对**瞬时** HRESULT 重试（E_OUTOFMEMORY、RPC 调用被拒/断开、服务不可用）；
+  选择器写错、元素不存在的 UiaError 不重试，避免掩盖真问题。
+- 重试前 `gc.collect()`，把上一轮 FindAll 取回的元素引用放掉，再睡 0.25/0.5 秒。
+- 默认 3 次；`BOSS_UIAGUARD=0` 关，`BOSS_UIAGUARD_TRIES` / `BOSS_UIAGUARD_MS` 可调。
+- 不改任何返回值；重试仍失败就抛原异常。
+"""
+import gc
+import os
+import time
+
+STATE = {
+    "calls": 0,
+    "retries": 0,
+    "recovered": 0,
+    "gave_up": 0,
+    "last": "",
+}
+
+# 只认明确的瞬时错误：
+#   0x8007000E E_OUTOFMEMORY（UIA 元素数组分配失败）
+#   0x8001010A RPC_E_CALL_REJECTED
+#   0x80010108 RPC_E_DISCONNECTED
+#   0x800706BA RPC_S_SERVER_UNAVAILABLE
+#   0x800706BE RPC_S_CALL_FAILED
+#   0x800706BF RPC_S_CALL_FAILED_DNE
+#   0x80010007 RPC_E_SERVER_DIED_DNE
+#   0x80040201 UIA_E_ELEMENTNOTAVAILABLE（树重建瞬间，父节点重查可恢复）
+_TRANSIENT = (
+    0x8007000E, 0x8001010A, 0x80010108, 0x800706BA, 0x800706BE,
+    0x800706BF, 0x80010007, 0x80040201,
+)
+_ORIG = {}
+_INSTALLED = {"v": False}
+_LOG = [None]
+
+
+def _on():
+    return str(os.environ.get("BOSS_UIAGUARD", "1")).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _tries():
+    try:
+        return max(1, min(6, int(os.environ.get("BOSS_UIAGUARD_TRIES", "3"))))
+    except Exception:
+        return 3
+
+
+def _delay():
+    try:
+        return max(0.05, min(3.0, int(os.environ.get("BOSS_UIAGUARD_MS", "250")) / 1000.0))
+    except Exception:
+        return 0.25
+
+
+def _say(level, msg, *args):
+    text = (msg % args) if args else msg
+    try:
+        import logging
+        logging.getLogger("rpa_replica.boss_greet").log(
+            logging.WARNING if level == "warning" else logging.INFO, text)
+        return
+    except Exception:
+        pass
+    sink = _LOG[0]
+    if sink is not None:
+        try:
+            sink(text)
+            return
+        except Exception:
+            pass
+    try:
+        print(text)
+    except Exception:
+        pass
+
+
+def _transient(exc):
+    text = str(exc).upper()
+    for hr in _TRANSIENT:
+        if ("0X%08X" % hr) in text:
+            return True
+    for word in ("RPC_E_CALL_REJECTED", "RPC_E_DISCONNECTED",
+                 "RPC_S_SERVER_UNAVAILABLE", "RPC_S_CALL_FAILED",
+                 "E_OUTOFMEMORY", "ELEMENTNOTAVAILABLE"):
+        if word in text:
+            return True
+    return False
+
+
+def _wrap(obj, name, tries, delay):
+    """把 obj.name 包成「瞬时错误重试」。返回 True=已包/本来已包。"""
+    orig = getattr(obj, name, None)
+    if not callable(orig):
+        return False
+    if getattr(orig, "_uiaguard", False):
+        return True
+
+    def guarded(*a, **k):
+        STATE["calls"] += 1
+        last = None
+        for i in range(tries):
+            try:
+                out = orig(*a, **k)
+                if i:
+                    STATE["recovered"] += 1
+                    _say("info", "[UIA卫兵] %s 第 %d 次重试成功（%s）",
+                         name, i, str(last)[:120])
+                return out
+            except Exception as exc:
+                if not _transient(exc):
+                    raise
+                last = exc
+                STATE["last"] = "%s: %s" % (name, str(exc)[:160])
+                if i >= tries - 1:
+                    STATE["gave_up"] += 1
+                    _say("warning", "[UIA卫兵] %s 连续 %d 次瞬时失败：%s",
+                         name, tries, str(exc)[:160])
+                    raise
+                STATE["retries"] += 1
+                _say("warning", "[UIA卫兵] %s 瞬时失败（%s），%.2fs 后重试 %d/%d",
+                     name, str(exc)[:120], delay * (i + 1), i + 1, tries - 1)
+                try:
+                    gc.collect()
+                except Exception:
+                    pass
+                time.sleep(delay * (i + 1))
+        raise last
+
+    guarded._uiaguard = True
+    try:
+        guarded.__name__ = name
+        guarded.__doc__ = getattr(orig, "__doc__", None)
+    except Exception:
+        pass
+    _ORIG[(id(obj), name)] = (obj, name, orig)
+    setattr(obj, name, guarded)
+    return True
+
+
+def install(log=None):
+    _LOG[0] = log
+    if _INSTALLED["v"]:
+        return True
+    if not _on():
+        _say("info", "[UIA卫兵] BOSS_UIAGUARD=0，不装")
+        return False
+    try:
+        from . import uia
+    except Exception as exc:
+        _say("warning", "[UIA卫兵] uia 导入失败，不装：%r", exc)
+        return False
+    tries, delay = _tries(), _delay()
+    ok = 0
+    for name in ("find", "find_all", "find_all_cond"):
+        if _wrap(uia.Element, name, tries, delay):
+            ok += 1
+    auto_cls = getattr(uia, "_Automation", None)
+    if auto_cls is not None and _wrap(auto_cls, "element_from_handle", tries, delay):
+        ok += 1
+    if _wrap(uia, "find_window", tries, delay):
+        ok += 1
+    _INSTALLED["v"] = True
+    _say("info", "[UIA卫兵] 已装：%d 个读入口，瞬时 COM 错误重试 %d 次（间隔 %.0fms）；"
+                 "只读重试，不改选择器/判定/阈值", ok, tries, delay * 1000)
+    return True
+
+
+def uninstall():
+    for (oid, name), (obj, _n, orig) in list(_ORIG.items()):
+        try:
+            setattr(obj, name, orig)
+        except Exception:
+            pass
+    _ORIG.clear()
+    _INSTALLED["v"] = False
+    return True
+
+
+def stats():
+    d = dict(STATE)
+    d["installed"] = _INSTALLED["v"]
+    return d

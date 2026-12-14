@@ -1,0 +1,518 @@
+# -*- coding: utf-8 -*-
+r"""总服务台（加法补丁 · v2.16.04）。
+
+为什么要它
+==========
+操作者要「一个成熟方案」：账号、岗位、额度、今日进度、最近批次、风控、客户端状态
+散在 5 个页签和 3 个 json 里，出事时得挨个翻。这个补丁在「更多」菜单里加一项
+**总服务台**，一个只读窗口把这些一次列全。
+
+为什么是加法、不动冻结 UI
+========================
+界面全在冻结的 `boss_greet_app.pyc` 里，改页签 = 反编译重打包 pyc，
+动一次就把「补丁层可回滚」这条根基毁掉。所以：
+  * 不新建/不删任何页签，不改任何既有控件；
+  * 只在「更多」菜单里 `insert_command` 一项（Tk 菜单是标准控件，插一项不动布局）；
+  * 窗口内容全部走**只读**接口（版本.json / progress.json / 批次记录.jsonl /
+    riskwall.STATE / whoami.identity / acctpost.current_key），**不写任何文件**。
+
+怎么挂上去
+==========
+`BossGreetApp.__init__` 里 `_more` 是局部变量，外面拿不到。但它是 Tk 控件，
+挂在 `ttk.Menubutton('更多')` 的 `menu` 选项上 —— 所以按控件树找到那个
+Menubutton、再 `nametowidget(mb.cget('menu'))` 就能拿到 Menu 对象。
+挂载时机复用 fpui 已经验证过的钩子：包 `ui_theme.apply` → 里面从 `__main__`
+取 `BossGreetApp` → 再包 `_sync_nav` 拿 `self`（第一次切页/启动后就会调用）。
+
+回滚
+====
+删 `bootstrap.PATCHES` 里的 `"deskboard"`，或设环境变量 `BOSS_DESKBOARD=0`。
+"""
+
+import json
+import os
+import sys
+import time
+
+STATE = {"armed": 0, "opened": 0, "menu_miss": 0, "last_err": ""}
+
+
+def _on():
+    return str(os.environ.get("BOSS_DESKBOARD", "1") or "1").strip().lower() \
+        not in ("0", "false", "no", "off")
+
+
+def _appdir():
+    d = os.environ.get("BOSS_APPDIR")
+    if d and os.path.isdir(d):
+        return d
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _read_json(rel):
+    try:
+        p = os.path.join(_appdir(), rel)
+        with open(p, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _last_jsonl(rel, n=1):
+    try:
+        p = os.path.join(_appdir(), rel)
+        if not os.path.isfile(p):
+            return []
+        with open(p, "r", encoding="utf-8", errors="replace") as f:
+            rows = [x for x in f if x.strip()]
+        out = []
+        for ln in rows[-n:]:
+            try:
+                out.append(json.loads(ln))
+            except Exception:
+                pass
+        return out
+    except Exception:
+        return []
+
+
+# ------------------------------------------------------------------ 数据收集
+def _row_ver():
+    d = _read_json("版本.json") or {}
+    if not d:
+        return "版本", "未找到 版本.json", ""
+    return ("版本",
+            "v%s · build %s" % (d.get("version") or "?", d.get("build") or "?"),
+            "戳 %s · 补丁 %s 个" % (d.get("patch_stamp") or "?",
+                                   d.get("patches") or "?"))
+
+
+def _row_account(app):
+    try:
+        from rpa_replica import whoami
+    except Exception:
+        whoami = None
+    runner = getattr(app, "runner", None)
+    if whoami is None:
+        return "登录人", "取不到 whoami 模块", ""
+    try:
+        nm, src, uid = whoami.identity(runner)
+    except Exception as exc:
+        return "登录人", "读失败：%s" % exc, ""
+    src = str(src or "")
+    # 来源必须显示：uidmap / uia / ocr 是**真读到过**；ui / cfg 是**界面或配置声明**，
+    # 换过账号就可能是上一个名字 —— 这两种必须一眼看出区别（S4 假识别的补法）。
+    weak = src in ("ui", "cfg")
+    name = str(nm or "")
+    if not name:
+        # 没名字就别硬说「未确认」—— 直说未识别，来源照样带上
+        return "登录人", "未识别", "来源 %s · uid %s" % (src or "-", uid or "-")
+    v = "%s%s" % (name, "（未确认·来自%s）" % src if weak else "")
+    return "登录人", v, "来源 %s · uid %s" % (src or "-", uid or "-")
+
+
+def _row_cabin():
+    try:
+        from rpa_replica import acctpost
+        k = acctpost.current_key()
+    except Exception as exc:
+        return "账号舱", "未开批", "%s" % exc
+    return "账号舱", str(k or "-"), "按 uid 分舱，不按名字"
+
+
+def _row_post():
+    d = _read_json(os.path.join("logs", "progress.json")) or {}
+    plan = d.get("plan") or {}
+    rows = plan.get("rows") or []
+    idx = d.get("current_post_index")
+    tgt = d.get("target_per_post")
+    if not rows:
+        return "岗位计划", "无计划（还没开批）", ""
+    cur = ""
+    try:
+        cur = str(rows[int(idx or 0)].get("post") or "")[:34]
+    except Exception:
+        pass
+    return ("岗位计划",
+            "%d 个岗位 · 每岗 %s 个" % (len(rows), tgt if tgt is not None else "?"),
+            ("当前：%s" % cur) if cur else "")
+
+
+def _row_progress():
+    d = _read_json(os.path.join("logs", "progress.json")) or {}
+    if not d:
+        return "今日进度", "无 progress.json", ""
+    st = str(d.get("status") or "?")
+    step = (d.get("step") or {})
+    no = step.get("no")
+    txt = str(step.get("text") or "")[:60]
+    upd = str(d.get("updated_at") or "")
+    return ("今日进度", "%s · 第 %s 步" % (st, no if no is not None else "?"),
+            ("%s ｜ %s" % (txt, upd)).strip(" ｜"))
+
+
+def _row_batch():
+    rows = _last_jsonl(os.path.join("logs", "批次记录.jsonl"), 1)
+    if not rows:
+        return "最近批次", "无记录", ""
+    d = rows[-1]
+    v = "%s · %s · %.0f 秒" % (d.get("at") or "?", d.get("outcome") or "?",
+                               float(d.get("elapsed_s") or 0))
+    hint = "批次 %s · 确认 %s/%s 岗" % (d.get("batch") or "-",
+                                      d.get("confirmed") if d.get("confirmed")
+                                      is not None else "-",
+                                      d.get("posts_total") or "-")
+    return "最近批次", v, hint
+
+
+def _row_quota():
+    rows = _last_jsonl(os.path.join("logs", "批次记录.jsonl"), 1)
+    if rows and rows[-1].get("quota"):
+        return "额度", str(rows[-1]["quota"]), "上一批记录的额度口径"
+    try:
+        from rpa_replica import quota
+        s = quota.STATE or {}
+        return ("额度", "已探 %s 次 · 命中 %s" % (s.get("scan", 0), s.get("uia_hit", 0)),
+                "只读计数，不是今日上限")
+    except Exception:
+        return "额度", "未配置", ""
+
+
+def _row_risk():
+    try:
+        from rpa_replica import riskwall
+        s = riskwall.STATE or {}
+    except Exception as exc:
+        return "风控", "读不到", "%s" % exc
+    last = s.get("last") or 0
+    ago = "—"
+    try:
+        if last:
+            ago = "%.0f 秒前" % max(0.0, time.time() - float(last))
+    except Exception:
+        pass
+    return ("风控", "真实 %s · 可疑 %s · 树死 %s"
+            % (s.get("real", 0), s.get("suspect", 0), s.get("tree_dead", 0)),
+            "上次判定 %s" % ago)
+
+
+def _row_client():
+    try:
+        from rpa_replica import whoami, win32 as w32
+        hwnd = whoami._client_hwnd()
+        if not hwnd:
+            return "客户端", "没找到 BOSS 客户端", ""
+        vis = bool(w32.is_window_visible(hwnd))
+        try:
+            cov = bool(w32.is_covered(hwnd))
+        except Exception:
+            cov = False
+        return ("客户端", "窗口 %s" % ("可见" if vis else "不可见"),
+                "被遮挡" if cov else "未遮挡")
+    except Exception as exc:
+        return "客户端", "读失败", "%s" % exc
+
+
+def collect(app):
+    """返回 [(项目, 值, 备注)]，任何一项失败都不影响别的。"""
+    out = []
+    for fn in (_row_ver, lambda: _row_account(app), _row_cabin, _row_post,
+               _row_progress, _row_batch, _row_quota, _row_risk, _row_client):
+        try:
+            r = fn()
+        except Exception as exc:
+            r = ("?", "读失败", "%s" % exc)
+        out.append(r)
+    return out
+
+
+# ------------------------------------------------------------------ 挂菜单
+def _find_more_menu(root):
+    """按控件树找「更多」Menubutton，返回它挂的 tk.Menu（找不到返回 None）。"""
+    try:
+        import tkinter as tk
+    except Exception:
+        return None
+    seen = set()
+
+    def walk(w, depth=0):
+        if depth > 6 or id(w) in seen:
+            return None
+        seen.add(id(w))
+        try:
+            kids = w.winfo_children()
+        except Exception:
+            return None
+        for k in kids:
+            try:
+                cls = str(k.winfo_class())
+                if cls in ("TMenubutton", "Menubutton"):
+                    try:
+                        txt = str(k.cget("text") or "")
+                    except Exception:
+                        txt = ""
+                    if txt.strip() == "更多":
+                        try:
+                            name = str(k.cget("menu") or "")
+                            m = k.nametowidget(name) if name else None
+                        except Exception:
+                            m = None
+                        if m is not None and isinstance(m, tk.Menu):
+                            return m
+            except Exception:
+                pass
+            r = walk(k, depth + 1)
+            if r is not None:
+                return r
+        return None
+
+    try:
+        return walk(root)
+    except Exception:
+        return None
+
+
+def _arm(app, log=print):
+    """在「更多」菜单顶部插一项「总服务台」。幂等。"""
+    if getattr(app, "_desk_armed", False):
+        return True
+    root = getattr(app, "root", None)
+    if root is None:
+        return False
+    m = _find_more_menu(root)
+    if m is None:
+        STATE["menu_miss"] += 1
+        return False
+    try:
+        m.insert_command(0, label="总服务台（只读）",
+                         command=lambda: open_desk(app, log))
+        try:
+            m.insert_separator(1)
+        except Exception:
+            pass
+        app._desk_armed = True
+        STATE["armed"] += 1
+        log("[deskboard] 「更多」菜单已加「总服务台」")
+        return True
+    except Exception as exc:
+        STATE["last_err"] = repr(exc)
+        log("[deskboard] 插菜单失败（不影响别的）：%r" % (exc,))
+        return False
+
+
+# ------------------------------------------------------------------ 窗口
+def _style():
+    """尽量复用主程序已有的 ttk 样式；没有就用默认。"""
+    try:
+        from rpa_replica import ui_theme
+        if getattr(ui_theme, "apply", None):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def open_desk(app, log=print):
+    """打开（或顶起）总服务台。只读，不写任何文件。"""
+    try:
+        import tkinter as tk
+        from tkinter import ttk
+    except Exception as exc:
+        log("[deskboard] 没有 tkinter：%r" % (exc,))
+        return None
+    root = getattr(app, "root", None)
+    if root is None:
+        return None
+    old = getattr(app, "_desk_win", None)
+    if old is not None:
+        try:
+            if old.winfo_exists():
+                old.lift()
+                old.focus_force()
+                return old
+        except Exception:
+            pass
+
+    win = tk.Toplevel(root)
+    app._desk_win = win
+    STATE["opened"] += 1
+    win.title("总服务台 · 只读")
+    win.geometry("760x430")
+    win.minsize(620, 360)
+    try:
+        win.transient(root)
+    except Exception:
+        pass
+
+    wrap = ttk.Frame(win, padding=10)
+    wrap.pack(fill="both", expand=True)
+
+    head = ttk.Frame(wrap)
+    head.pack(fill="x")
+    ttk.Label(head, text="总服务台",
+              font=("Microsoft YaHei UI", 14, "bold")).pack(side="left")
+    ttk.Label(head, text="只读快照 · 不写任何文件",
+              foreground="#777").pack(side="left", padx=8)
+    ttk.Button(head, text="刷新", command=lambda: _fill()).pack(side="right")
+
+    cols = ("k", "v", "h")
+    tv = ttk.Treeview(wrap, columns=cols, show="headings", height=9)
+    tv.heading("k", text="项目")
+    tv.heading("v", text="当前值")
+    tv.heading("h", text="说明")
+    tv.column("k", width=90, anchor="w", stretch=False)
+    tv.column("v", width=300, anchor="w")
+    tv.column("h", width=330, anchor="w")
+    tv.pack(fill="both", expand=True, pady=(8, 6))
+    sb = ttk.Scrollbar(wrap, orient="vertical", command=tv.yview)
+    tv.configure(yscrollcommand=sb.set)
+    sb.place(relx=1.0, rely=0.5, anchor="e", height=200)
+
+    foot = ttk.Frame(wrap)
+    foot.pack(fill="x")
+    ts = ttk.Label(foot, text="", foreground="#777")
+    ts.pack(side="left")
+    ttk.Button(foot, text="打开日志目录",
+               command=lambda: _call(app, "open_logs")).pack(side="right", padx=4)
+    ttk.Button(foot, text="打开配置",
+               command=lambda: _call(app, "open_config")).pack(side="right")
+
+    def _fill():
+        try:
+            rows = collect(app)
+        except Exception as exc:
+            rows = [("?", "读失败", "%s" % exc)]
+        try:
+            for iid in tv.get_children():
+                tv.delete(iid)
+            for k, v, h in rows:
+                tv.insert("", "end", values=(k, v, h))
+            ts.configure(text="刷新于 %s" % time.strftime("%H:%M:%S"))
+        except Exception:
+            pass
+
+    _fill()
+
+    def _tick():
+        try:
+            if not win.winfo_exists():
+                return
+            _fill()
+            win.after(5000, _tick)
+        except Exception:
+            pass
+
+    try:
+        win.after(5000, _tick)
+    except Exception:
+        pass
+    return win
+
+
+def _call(app, name):
+    try:
+        fn = getattr(app, name, None)
+        if callable(fn):
+            fn()
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------------ install
+def install(log=print):
+    if not _on():
+        return False
+    try:
+        from rpa_replica import ui_theme
+    except Exception as exc:
+        log("[deskboard] 没有 ui_theme，装不上：%r" % (exc,))
+        return False
+    orig = getattr(ui_theme, "apply", None)
+    if not callable(orig) or getattr(orig, "_deskboard", False):
+        return False
+
+    def apply2(root, scale=1.0, *a, **k):
+        out = orig(root, scale, *a, **k)
+        try:
+            mod = sys.modules.get("__main__")
+            cls = getattr(mod, "BossGreetApp", None) if mod is not None else None
+            if cls is None or getattr(cls, "_deskboard", False):
+                return out
+            state = {"app": None}
+            base = getattr(cls, "_sync_nav", None)
+            if base is not None:
+                def sync_nav(self, *a2, **k2):
+                    state["app"] = self
+                    res = base(self, *a2, **k2)
+                    try:
+                        _arm(self, log)
+                    except Exception:
+                        pass
+                    return res
+                sync_nav.__name__ = "_sync_nav"
+                sync_nav._deskboard = True
+                cls._sync_nav = sync_nav
+            # 兜底：即使 _sync_nav 一次不调，1.5 秒后也试着挂一次。
+            # 最多试 20 次（30 秒）就收手 —— 别留一个永远在跑的 after 定时器。
+            tries = [0]
+
+            def _late():
+                try:
+                    tries[0] += 1
+                    app = state["app"]
+                    if app is not None:
+                        _arm(app, log)
+                        return
+                    if tries[0] >= 20:
+                        return
+                    if root.winfo_exists():
+                        root.after(1500, _late)
+                except Exception:
+                    pass
+            try:
+                root.after(1500, _late)
+            except Exception:
+                pass
+            cls._deskboard = True
+        except Exception as exc:
+            log("[deskboard] 挂载失败（不影响别的）：%r" % (exc,))
+        return out
+
+    apply2._deskboard = True
+    apply2._orig = orig
+    ui_theme.apply = apply2
+    return True
+
+
+def uninstall():
+    """把包装退回原函数（真要回滚就删 PATCHES 里的 "deskboard"）。
+
+    注意：这里**不能** `del ui_theme.apply` —— 那会把 ui_theme 自己的 apply
+    一起删掉，之后所有补丁的 `ui_theme.apply` 都会 AttributeError。
+    """
+    try:
+        from rpa_replica import ui_theme
+        a = getattr(ui_theme, "apply", None)
+        if getattr(a, "_deskboard", False):
+            orig = getattr(a, "_orig", None)
+            if callable(orig):
+                ui_theme.apply = orig
+            else:
+                try:
+                    delattr(a, "_deskboard")
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    try:
+        mod = sys.modules.get("__main__")
+        cls = getattr(mod, "BossGreetApp", None) if mod is not None else None
+        if cls is not None and getattr(cls, "_deskboard", False):
+            try:
+                del cls._deskboard
+            except Exception:
+                pass
+    except Exception:
+        pass
+    STATE.update({"armed": 0, "opened": 0, "menu_miss": 0, "last_err": ""})
+    return True

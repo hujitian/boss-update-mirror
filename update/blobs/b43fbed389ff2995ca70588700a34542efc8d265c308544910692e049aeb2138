@@ -1,0 +1,1586 @@
+# -*- coding: utf-8 -*-
+"""whoami.py —— 真正认出「当前 BOSS 登录人」（2026-11-30，第 63 个补丁）。
+
+为什么原来的「认人」认不出来
+----------------------------
+acctscope 的顺序是 `BossLocator.read_text("login_name")` → 界面「登录人」框 → cfg。
+但 `login_name` 元素是 `kind=cvScreenshot`：`read_text` 里**根本没有 OCR 分支**，
+UIA 取不到值就直接 `return ""`，只打一行「本机无 OCR」的旧警告。
+所以「实读」这条路一直是死的，实际只能落到 cfg / 界面框 —— 两个都是人填的声明，
+换人以后就是上一个人的名字。2026-11-30 现场：cfg 为空 → 胶囊一直「未识别」。
+
+真正能认人的东西：客户端自己的 userId
+--------------------------------------
+BOSS 客户端（Electron）登录成功后会在本机写：
+
+    %APPDATA%\\BOSS直聘\\Data\\.temp\\userId      纯数字账号 ID
+    %APPDATA%\\BOSS直聘\\Data\\<uid>\\            这个账号的数据目录
+
+实测（2026-11-30 13:39）：客户端进程 13:39:42 启动，userId 文件 13:39:46 写入 ——
+**每次启动/登录都会重写**。所以拿它的 mtime 跟客户端主进程创建时间比：
+比进程还老的 userId 是上一次会话留下的，不能算数（此时按「认不出」处理，
+绝不用上一个账号的名字记账）。
+
+但 2026-12-02 又踩到一层：**退出登录不会删 userId**，文件 mtime 仍然晚于
+客户端进程启动（本次登录发生在进程启动之后）。所以还要看界面：客户端停在
+扫码/登录页时，`client_uid` 直接返回空（原因 `login-page`），胶囊显示
+「未登录」，绝不把上一次的 uid/名字当成当前登录人。UIA 读不到页面时返回
+`unknown`，才退回原来的 mtime 判定。
+
+名字怎么办
+----------
+uid 是账号本身，但人看的是名字。四档：
+
+1. `uid_names.json`（`logs/accounts/` 下）记着 uid → 名字，一次绑定永久有效；
+2. 客户端 UIA：正式程序带 `--force-renderer-accessibility` 启动时顶层树完整；
+   手动启动、顶层树只有空 Pane 时，下钻到 Chromium 的
+   `Chrome_RenderWidgetHostHWND` 子窗口照样能读到页面文字（2026-12-02 实测：
+   登录页「APP扫码 安全登录」、已登录页顶栏名字都在子窗口里）。
+   顶栏/头像按钮/下拉卡里的 `X先生` / `X女士` 或右上角 2~4 字名字。
+   按「带称谓 + 顶部 20% 区域 + 不在界面词表」打分，强候选才收 ——
+   2026-12-02 现场客户端顶栏就是「胡先生」，这条最稳；
+   **2026-12-04 修**：只收带「先生/女士」的；裸 2~4 字不再自动绑（实机把顶栏
+   城市「深圳」当成名字写进表，里面还留着上次的「杭州」）。裸名字等人工确认一次，
+   确认后 uid → 名字永久记住（`uid_names.json`）。
+3. 客户端界面 OCR（Windows.Media.Ocr，本机可用）：整窗**只认**「登录人：X」
+   这种明确行；再退一步才 OCR 窗口右上角（只收 `X先生/X女士`，两遍一致才用）。
+   注意本机 OCR 引擎对孤立的两三个字很不稳，所以 OCR 只是兜底，认不出就
+   老老实实显示「账号<uid>」，绝不猜；
+4. 操作者亲手在「登录人」框改名字 / 交接卡确认 —— 走 acctscope.confirm，
+   这里钩住它顺手把 uid → 名字记下来。**这是最可靠的一档**：确认一次，
+   以后同一个 uid 永远显示这个人名。
+
+绑定之前，胶囊显示「账号：账号<uid>（uid <uid> · 未绑定名字）」——不是「未识别」，
+而是**这个账号**，分账、额度、断点全都按它隔离；从客户端界面认出名字（UIA 优先、
+OCR 兜底）或人工确认一次之后就一直显示人名。
+
+开关
+----
+    BOSS_WHOAMI=0        整个补丁不装（回到 acctscope 原来的三档）
+    BOSS_WHOAMI_UIA=0    不用 UIA 认名字（uid 照认，名字等 OCR/人工）
+    BOSS_WHOAMI_OCR=0    不用 OCR 认名字（uid 照认，名字等人工绑定）
+    BOSS_WHOAMI_UID=0    不读客户端 uid（只在排查兼容问题时用）
+
+落盘
+----
+    logs/accounts/uid_names.json   {"773218792": {"name": "张三", "src": "ocr", ...}}
+
+只读，不碰登录态：不读令牌、不写客户端任何文件、不切号、不代扫码。
+回滚：从 bootstrap.PATCHES 删掉 "whoami"（文件留着），或 BOSS_WHOAMI=0。
+"""
+
+from __future__ import annotations
+
+import ctypes
+import io
+import json
+import os
+import re
+import shutil
+import threading
+import time
+
+APP_DIR = os.environ.get("BOSS_APPDIR") or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))
+LOGS = os.path.join(APP_DIR, "logs")
+ACCT_ROOT = os.path.join(LOGS, "accounts")
+MAP_NAME = "uid_names.json"
+
+# 客户端数据目录候选（不同版本/安装方式落点不一样，按顺序试）
+# 2026-12-07 实机（HUJUNTAO 2.16.08）：整批「没读到登录人」，日志里连 uid 都
+# 没有 —— 原来只写死 4 个目录名，装到别的名字/便携版就一个都命中不了。
+# 现在除了这几个，还会扫 APPDATA/LOCALAPPDATA 下带 boss/直聘 的目录（只读）。
+_ROOTS_BASE = [
+    (os.environ.get("APPDATA", ""), ("BOSS直聘", "boss-zhipin")),
+    (os.environ.get("LOCALAPPDATA", ""), ("BOSS直聘", "boss-zhipin")),
+]
+ROOTS = [os.path.join(b, n) for b, names in _ROOTS_BASE if b for n in names]
+
+_UID_RE = re.compile(r"^\d{5,12}$")
+
+# 最近一次认人为什么没成（2026-12-07）：HUJUNTAO 那台整批「没读到登录人」，
+# 日志里只有 acctscope 的一句结论，看不出是「客户端目录没找到」「uid 文件过期」
+# 还是「停在登录页」—— 下一次只能靠猜。这里把原因留下来，给日志用。
+LAST = {"uid_why": "", "uid_src": "", "uid": "", "name_why": "", "at": 0.0}
+
+
+def _mark(uid_why=None, uid=None, uid_src=None, name_why=None):
+    try:
+        if uid_why is not None:
+            LAST["uid_why"] = str(uid_why or "")
+        if uid is not None:
+            LAST["uid"] = str(uid or "")
+        if uid_src is not None:
+            LAST["uid_src"] = str(uid_src or "")
+        if name_why is not None:
+            LAST["name_why"] = str(name_why or "")
+        LAST["at"] = time.time()
+    except Exception:
+        pass
+
+
+def last_reason():
+    """一句话说明上次认人卡在哪（给日志用，不带口令、不带长路径）。"""
+    u = LAST.get("uid") or ""
+    if u:
+        return "uid=%s（%s）%s" % (u, LAST.get("uid_src") or "-",
+                                  ("；名字：" + LAST["name_why"])
+                                  if LAST.get("name_why") else "")
+    return "uid 读不到（%s）%s" % (LAST.get("uid_why") or "未知",
+                                  ("；名字：" + LAST["name_why"])
+                                  if LAST.get("name_why") else "")
+_CJK = re.compile(r"[\u4e00-\u9fff]")
+_NAME_BAD = re.compile(r"[\d\\/:*?\"<>|\r\n\t]")
+# 名字里不该有的标点（「登录人：招聘者」这种整行不能被当成名字）
+_PUNCT = re.compile(r"[：:，,。.、；;！!？?（）()【】\[\]{}<>《》\"“”'‘’/|]")
+# OCR 常把界面边缘的偏旁当字认出来（「丿口」这种），名字里不该有
+_RADICAL = re.compile(
+    r"[丿丨丶亅乀乁乚乛亠冂冖冫凵刂勹匚匸卩厶廴彐彡攵旡爻爿疋癶矛罒耂聿舛褢襾覀"
+    # 2026-12-07 实测补：OCR 把窗口标题「认人验收」读成「亻守疋」，
+    # 3 个纯汉字、不带标点，直接过了名字判据并被绑到 uid 上。
+    # 下面这些是**永远不会单独出现在人名里**的偏旁，见到就判不是名字。
+    r"亻讠氵扌忄犭纟阝衤礻疒辶]")
+# 界面上常见的非人名文本（OCR 兜底时必须排除）
+_NOT_NAME = set("""
+招聘者 求职者 消息 推荐 我的 首页 设置 帮助 退出 登录 扫码 切换 账号 安全 隐私
+在线 离线 搜索 筛选 全部 更多 取消 确定 关闭 打开 保存 删除 编辑 复制 粘贴
+聊天 沟通 简历 职位 公司 面试 邀请 收藏 举报 屏蔽 置顶 未读 已读 今天 昨天
+""".split())
+# 2026-11-30 现场踩到的界面词：消息页左上「全部职位」下拉被当成了人名。
+# 这类词只能靠枚举挡（OCR 不给坐标，位置猜名字不可靠），所以宁可多列。
+_NOT_NAME |= set("""
+全部职位 全部新招呼 新招呼 沟通中 已约面 账号权益 批量 立即查看 主动沟通
+未选中联系人 展开全部 全部未读 沟通 道具 数据 互动 搜索 更多 推荐 面试
+个人中心 企业版 招聘者中心 最佳招聘官 在线客服 账号安全 退出登录 切换账号
+职位管理 公司主页 招聘数据 我的钱包 我的简历 工作台 通知 消息中心
+最近关注 全部关注 我的关注 最新动态 推荐牛人 智能推荐
+""".split())
+# 2026-12-07：窗口标题栏按钮的 OCR 误读（最大化→「杲大化」、最小化→「杲小化」）。
+# 名字元素里绝不会有这些词，见到就当噪声 —— 不认比认错强。
+_CAPTION = re.compile(r"(大化|小化|还原|关闭|最小|最大)")
+# 2026-12-07 13:09 实机：右上角页签「最近关注」被 OCR 当成了登录人，
+# 账号舱直接建了 logs\accounts\最近关注（4 个纯汉字、不带标点，原来的判据全过）。
+# 这类**界面词**永远不可能出现在人名里，只要整串带这些词就判不是名字。
+_CHROME = re.compile(r"(关注|推荐|最新|搜索|筛选|消息|首页|登录|注册|退出|设置|"
+                     r"帮助|客服|账号|密码|刷新|加载|暂无|没有|查看|更多|全部)")
+# UIA 元素名里只要出现这些词，就绝不可能是登录人名字（公司名、按钮、导航）
+_UI_WORD = re.compile(
+    r"(招聘|求职|直聘|BOSS|boss|企业|公司|职位|消息|推荐|搜索|筛选|登录|注册|"
+    r"设置|帮助|客服|反馈|退出|首页|我的|简历|沟通|面试|钱包|权益|会员|认证|"
+    r"关注|在线|离线|全部|更多|查看|管理|中心|工作台|数据|道具|互动|通知|账号)")
+# 2026-12-04：自动认名只收带称谓的（X先生/X女士）。裸 2~4 字在顶栏里全是城市/菜单
+# （实机 773218792 被认成「深圳」，绑定表里还留着上次的「杭州」），只能人工确认一次。
+_SUFFIX = re.compile(r"(先生|女士)$")
+
+
+def _flag(name, default="1"):
+    v = os.environ.get(name)
+    if v is None:
+        return default != "0"
+    return str(v).strip() not in ("0", "", "false", "False", "no")
+
+
+def _say_log():
+    """拿到 acctscope 的 _say（没有就 print）。"""
+    try:
+        from . import acctscope
+        return acctscope._say
+    except Exception:
+        return print
+
+
+# ---------------------------------------------------------------- 客户端 uid
+def _client_roots():
+    out = []
+    for r in ROOTS:
+        if r and os.path.isdir(r) and r not in out:
+            out.append(r)
+    # 版本改名 / 便携版 / 绿包：APPDATA、LOCALAPPDATA 下带 boss 或「直聘」的目录也认。
+    # 只列目录、只读文件，不碰登录态、不写客户端任何东西。
+    for base in (os.environ.get("APPDATA", ""), os.environ.get("LOCALAPPDATA", "")):
+        if not base or not os.path.isdir(base):
+            continue
+        try:
+            for nm in os.listdir(base):
+                low = nm.lower()
+                if "boss" not in low and "直聘" not in nm:
+                    continue
+                p = os.path.join(base, nm)
+                if os.path.isdir(p) and p not in out:
+                    out.append(p)
+        except Exception:
+            continue
+    return out
+
+
+def _read_small(path):
+    try:
+        if os.path.getsize(path) > 4096:
+            return ""
+        return io.open(path, "rb").read().decode("utf-8", "replace").strip()
+    except Exception:
+        return ""
+
+
+_TEMP_UID_PATHS = (
+    os.path.join("Data", ".temp", "userId"),
+    os.path.join("Data", "Temp", "userId"),
+    os.path.join(".temp", "userId"),
+    os.path.join("User Data", ".temp", "userId"),
+)
+
+
+def _uid_from_temp(root):
+    """客户端「当前登录 uid」文件。不同版本落点不同，四个位置都试。"""
+    for rel in _TEMP_UID_PATHS:
+        p = os.path.join(root, rel)
+        s = _read_small(p)
+        if _UID_RE.match(s):
+            return s, p, "temp"
+    return "", "", ""
+
+
+def _uid_from_dirs(root):
+    d = os.path.join(root, "Data")
+    try:
+        names = [x for x in os.listdir(d) if x.isdigit() and _UID_RE.match(x)]
+    except Exception:
+        return "", "", ""
+    if len(names) == 1:
+        p = os.path.join(d, names[0])
+        return names[0], p, "dir"
+    return "", "", ""
+
+
+_UID_HINTS = (
+    re.compile(rb"guide_shown_(\d{5,12})"),
+    re.compile(rb"(?i)user[_-]?id[\"']?\s*[:=]\s*[\"']?(\d{5,12})"),
+    re.compile(rb"(?i)[\"']uid[\"']?\s*[:=]\s*[\"']?(\d{5,12})"),
+)
+
+_LS_SUBDIRS = (
+    os.path.join("Local Storage", "leveldb"),
+    os.path.join("User Data", "Default", "Local Storage", "leveldb"),
+    os.path.join("User Data", "Local Storage", "leveldb"),
+)
+_LS_READ_MAX = 8 << 20     # 单个 leveldb 文件最多读 8MB（全是追加日志，够用）
+
+
+def _uid_from_localstorage(root):
+    """兜底：localStorage 的键里带 uid（如 ai_hiring_entry_guide_shown_773218792）。
+
+    2026-12-07：原来只认 `<root>\\Local Storage\\leveldb` 一种落点、一个正则，
+    Chromium 把数据放 `User Data\\Default\\...` 的版本就直接漏了。现在三种落点
+    都试，文件按**修改时间新→旧**排（当前登录的 uid 在最新的那份 log 里）。
+    """
+    files = []
+    for rel in _LS_SUBDIRS:
+        ld = os.path.join(root, rel)
+        if not os.path.isdir(ld):
+            continue
+        try:
+            names = [f for f in os.listdir(ld) if f.endswith((".ldb", ".log"))]
+        except Exception:
+            continue
+        for fn in names:
+            p = os.path.join(ld, fn)
+            try:
+                files.append((os.path.getmtime(p), p))
+            except Exception:
+                continue
+    files.sort(reverse=True)
+    for _mt, p in files:
+        try:
+            # leveldb 日志是追加写入；优先读尾部，避免当前 UID 在 8 MiB
+            # 之后时仍拿不到。小文件保持全量读取，行为不变。
+            size = os.path.getsize(p)
+            with io.open(p, "rb") as fh:
+                if size > _LS_READ_MAX:
+                    fh.seek(size - _LS_READ_MAX)
+                b = fh.read(_LS_READ_MAX)
+        except Exception:
+            continue
+        # 同一文件可能留着多次换号记录；下面取最后一个命中。
+        # 取每个 pattern 的最后一个命中，不能拿文件开头的旧 uid。
+        hits = []
+        for pat in _UID_HINTS:
+            for m in pat.finditer(b):
+                hits.append((m.start(), m.group(1).decode("ascii")))
+        if hits:
+            _pos, last = max(hits, key=lambda x: x[0])
+            return last, p, "leveldb"
+    return "", "", ""
+
+
+def _proc_start(pid):
+    """进程创建时间（Unix 秒）；拿不到返回 0。"""
+    if not pid:
+        return 0.0
+    try:
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, int(pid))   # QUERY_LIMITED_INFORMATION
+        if not h:
+            return 0.0
+        try:
+            class FT(ctypes.Structure):
+                _fields_ = [("lo", ctypes.c_ulong), ("hi", ctypes.c_ulong)]
+
+            class PT(ctypes.Structure):
+                _fields_ = [("c", FT), ("e", FT), ("k", FT), ("u", FT),
+                            ("i", FT)]
+            pt = PT()
+            if not k32.GetProcessTimes(h, ctypes.byref(pt.c), ctypes.byref(pt.e),
+                                       ctypes.byref(pt.k), ctypes.byref(pt.u)):
+                return 0.0
+            ticks = (pt.c.hi << 32) | pt.c.lo
+            return ticks / 1e7 - 11644473600.0
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return 0.0
+
+
+def _client_pid(hwnd=None):
+    """传入窗口时按该窗口取 pid；没有窗口才回退到枚举结果。
+
+    多开时不能无视 hwnd 永远拿 find_boss_window()[0]，否则 uid 新鲜度
+    检查可能拿错进程，随后把另一个登录人的目录判成当前账号。
+    """
+    if hwnd:
+        try:
+            pid = ctypes.c_ulong(0)
+            ctypes.windll.user32.GetWindowThreadProcessId(
+                ctypes.c_void_p(int(hwnd)), ctypes.byref(pid))
+            if pid.value:
+                return int(pid.value)
+        except Exception:
+            pass
+    try:
+        from . import boss_greet as bg
+        found = bg.find_boss_window()
+        if found:
+            return int(found[0][1])
+    except Exception:
+        pass
+    try:
+        from . import win32 as w32
+        pids = [p for p in w32.list_pids("boss-zhipin.exe") if p]
+        if pids:
+            return int(pids[0])
+    except Exception:
+        pass
+    return 0
+
+
+def client_uid(hwnd=None):
+    """当前登录账号 uid → (uid, 来源)。认不出/过期/登录页 → ("", 原因)。
+
+    每一处失败都会记进 `LAST["uid_why"]`（off / no-client / none / stale /
+    login-page / multi-dir），acctscope 在「未识别」那行里带上它 —— 下次看日志
+    就能直接知道是客户端目录没找到、uid 文件过期，还是停在登录页。
+    """
+    if not _flag("BOSS_WHOAMI_UID", "1"):
+        _mark(uid_why="off", uid="")
+        return "", "off"
+    roots = _client_roots()
+    if not roots:
+        _mark(uid_why="no-client", uid="")
+        return "", "no-client"
+    # 按可靠性分层：temp 是当前会话，不能拿 localStorage 里的旧历史
+    # UID 与它冲突；同一层跨多个 root 出现不同 UID 才 fail-closed。
+    candidates = []
+    for reader in (_uid_from_temp, _uid_from_dirs, _uid_from_localstorage):
+        layer = []
+        for r in roots:
+            u, p, s = reader(r)
+            if u:
+                layer.append((u, p, s))
+        if layer:
+            uniq = {u for u, _p, _s in layer}
+            if len(uniq) > 1:
+                _mark(uid_why="multi-uid", uid="")
+                return "", "multi-uid"
+            candidates = layer
+            break
+    if candidates:
+        uid, path, src = candidates[0]
+    else:
+        why = "multi-dir" if _has_multi_uid_dirs(roots) else "none"
+        _mark(uid_why=why, uid="")
+        return "", why
+
+    # 新鲜度：userId 必须不早于客户端主进程创建（启动后才写）
+    pid = _client_pid(hwnd)
+    start = _proc_start(pid)
+    if start and path:
+        try:
+            if os.path.getmtime(path) + 8 < start:
+                _mark(uid_why="stale", uid="")
+                return "", "stale"
+        except Exception:
+            pass
+    # 退出登录后 userId 文件还在（2026-12-02 实测），必须再看界面：
+    # 停在扫码/登录页就绝不把上一次的 uid 当成当前登录人。
+    if login_state(hwnd) == "login_page":
+        _mark(uid_why="login-page", uid="")
+        return "", "login-page"
+    _mark(uid_why="", uid=uid, uid_src=src)
+    return uid, src
+
+
+def _has_multi_uid_dirs(roots):
+    """客户端 Data 下有多份 uid 目录（这台机器上换过账号）→ 不猜是哪一个。"""
+    for r in roots:
+        d = os.path.join(r, "Data")
+        try:
+            names = [x for x in os.listdir(d) if x.isdigit() and _UID_RE.match(x)]
+        except Exception:
+            continue
+        if len(names) > 1:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------- uid ↔ 名字
+def _map_path():
+    return os.path.join(ACCT_ROOT, MAP_NAME)
+
+
+def _name_trusted(entry):
+    """映射表里这条名字能不能直接用于分账/显示。
+
+    2026-12-04 实机：uia 自动认名把顶栏城市当名字写进表（773218792 → 杭州/深圳）。
+    自动来路（uia/ocr/live）的裸名字一律不认；带「先生/女士」的、人工确认的照用。
+    2026-12-07：**任何来路**都得再过 `_name_ok` —— 实机表里留着
+    `773218792 → 最近关注`（OCR 把页签当名字），分账直接建了
+    `logs\\accounts\\最近关注`。界面词/偏旁/标点/数字一律不认。
+    """
+    if not isinstance(entry, dict):
+        return False
+    nm = clean_name(entry.get("name") or "")
+    if not nm or not _name_ok(nm):
+        return False
+    src = str(entry.get("src") or "").strip().lower()
+    if src == "uia" and not _SUFFIX.search(nm) \
+            and not _flag("BOSS_WHOAMI_UIA_SHORT", "0"):
+        return False
+    return True
+
+
+def _load_map():
+    p = _map_path()
+    try:
+        d = json.load(io.open(p, encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(d, dict):
+        return {}
+    return {k: v for k, v in d.items() if _name_trusted(v)}
+
+
+def purge_bad_names(log=print):
+    """清掉历史遗留的不可信名字绑定（城市/界面词），改前留 .bak。"""
+    p = _map_path()
+    if not os.path.isfile(p):
+        return 0
+    try:
+        raw = json.load(io.open(p, encoding="utf-8"))
+    except Exception:
+        return 0
+    if not isinstance(raw, dict):
+        return 0
+    bad = {k: v for k, v in raw.items() if not _name_trusted(v)}
+    if not bad:
+        return 0
+    try:
+        shutil.copy2(p, p + ".bak_" + time.strftime("%Y%m%d_%H%M%S"))
+    except Exception:
+        pass
+    keep = {k: v for k, v in raw.items() if _name_trusted(v)}
+    _save_map(keep)
+    try:
+        log("[认人] 清掉 %d 条不可信名字绑定（城市/界面词被当成名字）：%s"
+            % (len(bad), "、".join("%s→%s" % (k, (v or {}).get("name"))
+                                   for k, v in list(bad.items())[:6])))
+    except Exception:
+        pass
+    return len(bad)
+
+
+def _save_map(d):
+    p = _map_path()
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = p + ".tmp"
+        with io.open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(d, ensure_ascii=False, indent=1, sort_keys=True))
+        os.replace(tmp, p)
+        return True
+    except Exception:
+        return False
+
+
+def clean_name(raw):
+    """名字 → 目录安全（和 acctscope.safe_name 同一口径）。"""
+    s = re.sub(r"\s+", "", str(raw or "").strip())
+    s = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", s).strip(" .")
+    return s[:24]
+
+
+def name_for(uid):
+    if not uid:
+        return ""
+    e = _load_map().get(str(uid)) or {}
+    return clean_name(e.get("name") or "") if isinstance(e, dict) else ""
+
+
+def remember(uid, name, src=""):
+    """把 uid → 名字记下来（只记非空、像名字的）。返回是否写入。
+
+    自动来路（uia/ocr/live）不收裸名字：顶栏里的城市/菜单全是 2~4 个汉字，
+    识别位置一抖就会绑错（实机 773218792 → 「杭州」/「深圳」）。自动认名只收
+    「X先生/X女士」，其余等人工确认一次。调试可用 BOSS_WHOAMI_UIA_SHORT=1 放开。
+    """
+    uid = str(uid or "").strip()
+    nm = clean_name(name)
+    if not _UID_RE.match(uid) or not nm:
+        return False
+    # 2026-12-07：任何来路都先过 _name_ok —— OCR 把「最近关注」当登录人写进表，
+    # 分账就建了 logs\accounts\最近关注。界面词/偏旁/标点/数字一律不绑。
+    if not _name_ok(nm):
+        return False
+    # 只有 UIA 顶栏那种「位置猜名字」不可信；OCR 的裸名字只来自明确的
+    # 「登录人：X」，人工确认更不用说，都照收。
+    if str(src or "").strip().lower() == "uia" \
+            and not _SUFFIX.search(nm) \
+            and not _flag("BOSS_WHOAMI_UIA_SHORT", "0"):
+        return False
+    d = _load_map()
+    old = d.get(uid) or {}
+    if isinstance(old, dict) and clean_name(old.get("name") or "") == nm:
+        return False
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    d[uid] = {
+        "name": nm,
+        "src": str(src or ""),
+        "last": now,
+        "first": (old.get("first") if isinstance(old, dict) else "") or now,
+    }
+    return _save_map(d)
+
+
+def uid_of(acct):
+    """反查：账号名 → uid（`账号<uid>` 或映射表里登记过的名字）。"""
+    a = clean_name(acct)
+    if not a:
+        return ""
+    m = re.match(r"^账号(\d{5,12})$", a)
+    if m:
+        return m.group(1)
+    for uid, e in _load_map().items():
+        if isinstance(e, dict) and clean_name(e.get("name") or "") == a:
+            return uid
+    return ""
+
+
+def label(uid, name=""):
+    """显示/分账用的账号标识：有名字用名字，没有用 `账号<uid>`。"""
+    nm = clean_name(name)
+    if nm:
+        return nm
+    return ("账号" + str(uid)) if uid else ""
+
+
+# ---------------------------------------------------------------- UIA 认名字
+_MULTI = {"at": 0.0, "n": 0}
+
+
+def _multi_client_note():
+    """多开客户端时留一条日志（600 秒内只打一次）。
+
+    2026-12-08（VM 10 个 boss-zhipin.exe）：窗口绑定会挑到空壳/旧实例，
+    接着就是「读不到岗位」「找不到筛选按钮」这类看起来像代码 bug 的现象。
+    这里不杀进程、不改绑定，只把原因写进日志。
+    """
+    now = time.time()
+    if now - _MULTI["at"] < 600:
+        return _MULTI["n"]
+    n = 0
+    try:
+        import psutil
+        for p in psutil.process_iter(["name"]):
+            try:
+                if (p.info.get("name") or "").lower() != "boss-zhipin.exe":
+                    continue
+                # 2026-12-08：必须在 cmdline 上排除 renderer/gpu 子进程，
+                # 否则一只正常客户端（1 主 + 8 子）就被当成 9 个实例天天误报。
+                cl = " ".join(p.cmdline() or []).lower()
+                if "--type=" in cl or "boss-zhipin-daemon" in cl:
+                    continue
+                n += 1
+            except Exception:
+                continue
+    except Exception:
+        return 0
+    _MULTI["at"] = now
+    _MULTI["n"] = n
+    if n >= 2:
+        try:
+            from . import boss_greet as bg
+            bg.log.warning("检测到 %d 个 BOSS 客户端进程 —— 只留一个再跑；"
+                           "多开时窗口会绑错，表现为读不到岗位/找不到『筛选』按钮", n)
+        except Exception:
+            pass
+    return n
+
+
+def _client_hwnd(hwnd=None):
+    """客户端主窗口句柄；没有窗口返回 0。"""
+    if hwnd:
+        return int(hwnd)
+    _multi_client_note()
+    try:
+        from . import boss_greet as bg
+        found = bg.find_boss_window()
+        if found:
+            return int(found[0][0])
+    except Exception:
+        pass
+    return 0
+
+
+def _win_class(hwnd):
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(256)
+        ctypes.windll.user32.GetClassNameW(int(hwnd), buf, 256)
+        return buf.value
+    except Exception:
+        return ""
+
+
+def _win_rect(hwnd):
+    try:
+        import ctypes
+        from ctypes import wintypes as wt
+        rc = wt.RECT()
+        ctypes.windll.user32.GetWindowRect(int(hwnd), ctypes.byref(rc))
+        return (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+    except Exception:
+        return (0, 0, 0, 0)
+
+
+def _same_pid_windows(hwnd):
+    """同一客户端进程的所有顶层窗口（登录页/主窗口是分开的顶层窗）。"""
+    try:
+        import ctypes
+        from ctypes import wintypes as wt
+        user32 = ctypes.windll.user32
+        pid = wt.DWORD()
+        user32.GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid))
+        if not pid.value:
+            return []
+        out = []
+        CB = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+        def _cb(h, _lp):
+            p = wt.DWORD()
+            user32.GetWindowThreadProcessId(h, ctypes.byref(p))
+            if p.value == pid.value:
+                out.append(int(h))
+            return True
+
+        user32.EnumWindows(CB(_cb), 0)
+        return out
+    except Exception:
+        return []
+
+
+def _child_windows(hwnd):
+    try:
+        import ctypes
+        from ctypes import wintypes as wt
+        user32 = ctypes.windll.user32
+        out = []
+        CB = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+        def _cb(h, _lp):
+            out.append(int(h))
+            return True
+
+        user32.EnumChildWindows(int(hwnd), CB(_cb), 0)
+        return out
+    except Exception:
+        return []
+
+
+def _render_targets(hwnd):
+    """→ [(uia_hwnd, win_rect)]：Chromium 的 RenderWidget 子窗口才是 UIA 树入口。
+
+    2026-12-02 现场：客户端没带 `--force-renderer-accessibility` 时，顶层窗口的
+    UIA 树只有空 Pane；真正有文字的树挂在 `Chrome_RenderWidgetHostHWND` 子窗口上
+    （登录页的「APP扫码 安全登录」、已登录页的顶栏名字都在这里）。
+    登录页和主窗口是同一进程的两个顶层窗，所以按 PID 全扫，不能只看传进来的那个。
+    """
+    hwnd = int(hwnd or 0)
+    if not hwnd:
+        return []
+    tops = _same_pid_windows(hwnd)
+    if hwnd not in tops:
+        tops.insert(0, hwnd)
+    cand = []
+    for top in tops:
+        cls = _win_class(top)
+        if not cls.startswith("Chrome_WidgetWin"):
+            continue
+        kids = []
+        for kid in _child_windows(top):
+            if _win_class(kid) != "Chrome_RenderWidgetHostHWND":
+                continue
+            r = _win_rect(kid)
+            w = max(0, r[2] - r[0])
+            h = max(0, r[3] - r[1])
+            if w >= 200 and h >= 200:
+                kids.append((kid, r, w * h))
+        if kids:
+            cand.extend(kids)
+            continue
+        r = _win_rect(top)
+        w = max(0, r[2] - r[0])
+        h = max(0, r[3] - r[1])
+        if w >= 200 and h >= 200:
+            cand.append((top, r, w * h))
+    seen = set()
+    out = []
+    for h, r, _area in sorted(cand, key=lambda x: -x[2]):
+        if h in seen:
+            continue
+        seen.add(h)
+        out.append((h, r))
+    return out[:8]
+
+
+def _norm_ui_name(name):
+    return re.sub(r"\s+", "", str(name or ""))
+
+
+def _ui_score(nm, rect, control_type, win_rect):
+    """UIA 元素 → 像登录人名字的分（0 = 不是）。
+
+    规则（2026-12-02 现场：右上角头像/下拉卡显示「胡先生」）：
+      · 必须整体像名字（`_name_ok`），且不含 `_UI_WORD` 里的界面/公司词；
+      · 必须在窗口**右上角**：x 中心 ≥70% 宽，y 中心在顶部。
+        候选人列表在左半边、详情面板在中间，都不在这个范围；
+      · `X先生` / `X女士` 强信号，允许到顶部 16%（下拉卡）；
+        其余 2~4 字纯汉字只认顶部 10%（顶栏本身）；
+      · 同分取更靠上的元素（真正挂账号的是顶栏，列表/详情都在下面）。
+    """
+    nm = _norm_ui_name(nm)
+    if not _name_ok(nm) or _UI_WORD.search(nm):
+        return 0
+    try:
+        l, t, r, b = [int(v) for v in win_rect]
+        x1, y1, x2, y2 = [int(v) for v in rect]
+    except Exception:
+        return 0
+    w = max(1, r - l)
+    h = max(1, b - t)
+    if x2 <= x1 or y2 <= y1:
+        return 0
+    cx = (x1 + x2) / 2.0
+    cy = (y1 + y2) / 2.0
+    if cx < l + w * 0.70:
+        return 0
+    suffix = bool(_SUFFIX.search(nm))
+    if suffix:
+        if cy < t or cy > t + h * 0.16:
+            return 0
+        score = 7
+    else:
+        # 裸名字：默认不自动认。顶栏里的城市（深圳/杭州）、菜单项都是 2~4 个汉字，
+        # 2026-12-04 实机就是这里把「深圳」当成登录人绑到 uid 上的。
+        if not _flag("BOSS_WHOAMI_UIA_SHORT", "0"):
+            return 0
+        if not re.fullmatch(r"[\u4e00-\u9fff·]{2,4}", nm):
+            return 0
+        if cy < t or cy > t + h * 0.10:
+            return 0
+        score = 4
+    if cy < t + h * 0.10:
+        score += 2
+    if str(control_type or "").lower() in ("text", "button", "image", "hyperlink"):
+        score += 1
+    return score
+
+
+def pick_ui_name(rows, win_rect):
+    """从 `uia.dump_tree` 的行里挑登录人名字；挑不出返回 ""。"""
+    best = (0, 1e9, "")
+    for row in rows or ():
+        try:
+            depth, path, ct, name, aid, cls, rect = row
+        except Exception:
+            continue
+        sc = _ui_score(name, rect, ct, win_rect)
+        if not sc:
+            continue
+        try:
+            cy = (int(rect[1]) + int(rect[3])) / 2.0
+        except Exception:
+            cy = 1e9
+        if sc > best[0] or (sc == best[0] and cy < best[1]):
+            best = (sc, cy, _norm_ui_name(name))
+    return best[2] if best[0] >= 7 else ""
+
+
+def _walk_ui_name(root, win_rect, max_depth=7, max_nodes=1500):
+    """边遍历边打分，同分取更靠上的（顶栏优先），不做“先到先得”。"""
+    try:
+        _l, _t, _r, _b = [int(v) for v in win_rect]
+        cut = _t + max(1, _b - _t) * 0.18      # 名字只可能在顶部这一条
+    except Exception:
+        cut = None
+    best = (0, 1e9, "")
+    stack = [(root, 0)]
+    seen = 0
+    while stack and seen < max_nodes:
+        el, depth = stack.pop()
+        if depth >= max_depth:
+            continue
+        try:
+            kids = el.children
+        except Exception:
+            continue
+        for kid in kids[:120]:
+            try:
+                nm = kid.name
+                ct = kid.control_type
+                rc = kid.rect
+            except Exception:
+                continue
+            # 2026-12-07：rect 退化的节点直接不碰 —— 不打分、不往下走、也不占预算。
+            #
+            # 实测（probe\_whoami_diag2.py，2560x1600@150%）：主渲染窗口 599 个
+            # UIA 节点里有 **392 个 rect 全是 (0,0,0,0)** —— Chromium 虚拟列表里
+            # 还没渲染出来的项，位置信息是假的，可它们的 name 里是**第三方候选人的
+            # 简历正文**。
+            #
+            # 原来这里只有下面那道「rc[1] >= cut 就不再往下走」的闸，而全 0 的
+            # rc[1]=0 恒小于 cut，等于这道闸对它们**完全不生效**：392 个节点全被
+            # 展开打分，而且每个都先 seen += 1，白吃掉 max_nodes=1500 预算的 26%，
+            # 真正的顶栏节点可能因此在被走到之前就把预算烧完了。
+            #
+            # 现在没误认纯属运气：_ui_score 里 x2<=x1 会返回 0。万一哪天 BOSS 改了
+            # 排版让某个简历片段过得了打分，登录人就会被认成某个候选人 —— 账号舱
+            # 建错、岗位账串舱（logs\accounts\杭州 就是这么来的）。所以按「位置是
+            # 假的就当它不存在」处理，不再靠打分兜底。
+            #
+            # 顶栏/左栏的真实节点 rect 都是有效的（实测顶栏 9 个、左栏全部有效），
+            # 不会因为这一条读不到登录人。要回退：BOSS_WHOAMI_SKIP_ZERO_RECT=0。
+            if _flag("BOSS_WHOAMI_SKIP_ZERO_RECT", "1"):
+                try:
+                    if int(rc[2]) <= int(rc[0]) or int(rc[3]) <= int(rc[1]):
+                        continue
+                except Exception:
+                    continue
+            seen += 1
+            if seen > max_nodes:
+                break
+            # 子树整体在顶栏以下（候选人卡/消息正文）→ 不再往下走
+            try:
+                if cut is not None and rc[1] >= cut:
+                    continue
+            except Exception:
+                pass
+            stack.append((kid, depth + 1))
+            sc = _ui_score(nm, rc, ct, win_rect)
+            if not sc:
+                continue
+            try:
+                cy = (int(rc[1]) + int(rc[3])) / 2.0
+            except Exception:
+                cy = 1e9
+            if sc > best[0] or (sc == best[0] and cy < best[1]):
+                best = (sc, cy, _norm_ui_name(nm))
+    return best[2] if best[0] >= 7 else ""
+
+
+def ui_name(hwnd=None):
+    """从客户端 UIA 树读登录人名字。读不到 → ""。
+
+    2026-12-02：顶层窗口的树可能是空的，必须下钻到 Chromium 的
+    `Chrome_RenderWidgetHostHWND` 子窗口；登录页/主窗口按 PID 全扫。
+    客户端藏在托盘里也照样读，不再要求窗口可见。
+    """
+    if not _flag("BOSS_WHOAMI_UIA", "1"):
+        return ""
+    hwnd = _client_hwnd(hwnd)
+    if not hwnd:
+        return ""
+    try:
+        from . import uia
+        auto = uia.automation()
+        for h, rect in _render_targets(hwnd):
+            try:
+                elem = auto.element_from_handle(h)
+                nm = _walk_ui_name(elem, rect)
+            except Exception:
+                continue
+            if nm:
+                return nm
+    except Exception:
+        return ""
+    return ""
+
+
+_DISC = {"uid": "", "at": 0.0, "tries": 0, "misses": 0, "busy": False}
+
+# 登录页/已登录的界面标记（2026-12-02：BOSS 退出登录后 userId 文件不会删，
+# 只看文件新鲜度会把上一次的 uid 当成当前登录人 —— 必须先认页面）
+_LOGIN_MARKERS = ("APP扫码", "扫码登录", "手机号登录", "验证码登录", "密码登录",
+                  "微信登录", "使用招聘者身份登录", "自动登录该设备", "登录/注册")
+_LOGGED_MARKERS = ("推荐", "消息", "搜索", "沟通")
+_LOGIN_STATE = {"hwnd": 0, "at": 0.0, "state": "unknown"}
+
+
+def _names_login_state(names):
+    """界面文本 → login_page / logged_in / unknown。"""
+    s = "\n".join(str(x or "") for x in (names or ()))
+    if any(m in s for m in _LOGIN_MARKERS):
+        return "login_page"
+    if any(m in s for m in _LOGGED_MARKERS):
+        return "logged_in"
+    return "unknown"
+
+
+def _ui_names(hwnd):
+    """扫客户端所有 RenderWidget 子窗口的 UIA 文本，供认页面用。"""
+    names = []
+    try:
+        from . import uia
+        auto = uia.automation()
+        for h, _rect in _render_targets(hwnd):
+            try:
+                elem = auto.element_from_handle(h)
+                rows = uia.dump_tree(elem, max_depth=5, max_children=120)
+                names.extend([r[3] for r in rows])
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return names
+
+
+def _ui_state_targets(hwnd):
+    """→ [(面积, 状态, hwnd)]，每个 RenderWidget 子窗口单独判。"""
+    out = []
+    try:
+        from . import uia
+        auto = uia.automation()
+        for h, rect in _render_targets(hwnd):
+            try:
+                elem = auto.element_from_handle(h)
+                rows = uia.dump_tree(elem, max_depth=5, max_children=120)
+                st = _names_login_state([r[3] for r in rows])
+            except Exception:
+                continue
+            w = max(0, int(rect[2]) - int(rect[0]))
+            hh = max(0, int(rect[3]) - int(rect[1]))
+            out.append((w * hh, st, h))
+    except Exception:
+        pass
+    return out
+
+
+def login_state(hwnd=None):
+    """客户端现在停在登录页还是已登录。UIA 读不到 → unknown（不猜）。
+
+    登录页和主窗口可能是同一进程的两个 RenderWidget：
+      · 未登录：登录窗有「APP扫码…」，主窗通常空白 → login_page；
+      · 已登录：主窗有「推荐/消息」，登录窗若还留着旧页面也不能算数。
+    所以按窗口面积优先：大窗口（主窗）的状态优先；大窗口读不到才看小窗口。
+    """
+    hwnd = _client_hwnd(hwnd)
+    if not hwnd:
+        return "unknown"
+    now = time.time()
+    if _LOGIN_STATE["hwnd"] == hwnd and now - _LOGIN_STATE["at"] < 5:
+        return _LOGIN_STATE["state"]
+    states = [x for x in _ui_state_targets(hwnd) if x[1] != "unknown"]
+    if states:
+        states.sort(key=lambda x: (-x[0], 0 if x[1] == "login_page" else 1))
+        state = states[0][1]
+    else:
+        state = "unknown"
+    _LOGIN_STATE.update(hwnd=hwnd, at=now, state=state)
+    return state
+
+
+def discover(uid, hwnd=None, wait=False):
+    """uid 没绑名字时，去 UIA 找一次（20 秒节流，找到了永久绑定）。
+
+    默认在后台线程扫：胶囊每 2 秒重画一次，UIA 遍历不能堵 Tk 主线程。
+    找到后写进 uid_names.json，下一次重画自然显示人名。`wait=True` 仅测试用。
+    """
+    uid = str(uid or "").strip()
+    if not uid:
+        return ""
+    nm = name_for(uid)
+    if nm:
+        return nm
+    if wait:
+        nm = ui_name(hwnd)
+        if nm:
+            remember(uid, nm, "uia")
+        return nm
+    now = time.time()
+    if _DISC["uid"] == uid and now - _DISC["at"] < 20:
+        return ""
+    if _DISC.get("busy"):
+        return ""
+    _DISC.update(uid=uid, at=now, busy=True)
+    _DISC["tries"] += 1
+
+    def _bg():
+        nm2 = ""
+        try:
+            nm2 = ui_name(hwnd)
+        except Exception:
+            pass
+        if nm2:
+            try:
+                remember(uid, nm2, "uia")
+                _say_log()("[认人] 从客户端界面上认出「%s」（uid %s），已绑定"
+                          % (nm2, uid))
+            except Exception:
+                pass
+        else:
+            _DISC["misses"] += 1
+        _DISC["busy"] = False
+
+    try:
+        threading.Thread(target=_bg, daemon=True, name="whoami-uia").start()
+    except Exception:
+        _DISC["busy"] = False
+        return discover(uid, hwnd, wait=True)
+    return ""
+
+
+# ---------------------------------------------------------------- OCR 认名字
+def _name_ok(s):
+    s = re.sub(r"\s+", "", str(s or ""))
+    if not (2 <= len(s) <= 12):
+        return False
+    if _NAME_BAD.search(s) or _PUNCT.search(s) or _RADICAL.search(s) \
+            or _CAPTION.search(s) or _CHROME.search(s):
+        return False
+    # 必须整串都是汉字（允许少数民族名字的间隔点）：
+    # OCR 在名字旁边常带出「×」「囗」这种噪声，宁可认不出也不能认错人
+    if not re.fullmatch(r"[\u4e00-\u9fff·]+", s):
+        return False
+    if s in _NOT_NAME:
+        return False
+    return True
+
+
+def parse_name(text, exclude=(), guess=False):
+    """从 OCR 文本里挑登录人名字。
+
+    guess=False（整窗用）：**只认**「登录人：X」这种明确行。整窗文本里混着
+    导航、列表、消息正文，位置猜名字会把「全部职位」这种界面词当人名
+    —— 2026-11-30 现场就是这么错的，所以整窗一律不猜。
+
+    guess=True（只给右上角裁图用）：允许 2~4 个纯汉字独占一行，且必须不在
+    界面词表里。exclude 传窗口标题（标题栏也会被 OCR 读进来）。
+    """
+    ex = set(re.sub(r"\s+", "", str(x)) for x in (exclude or ()) if x)
+    raw = [x for x in str(text or "").splitlines() if x.strip()]
+    # ① 明确的「登录人：X」（OCR 可能在字之间加空格，先压掉）
+    for i, ln in enumerate(raw):
+        c = re.sub(r"\s+", "", ln)
+        m = re.search(r"(?:当前)?登录人[:：]?(.*)$", c)
+        if not m:
+            continue
+        cand = m.group(1)
+        if not cand and i + 1 < len(raw):
+            # 「登录人：」换行接名字（标签和值被 OCR 拆成两行）
+            cand = re.sub(r"\s+", "", raw[i + 1])
+        if _name_ok(cand) and cand not in ex:
+            return cand
+    if not guess:
+        return ""
+    # ② 右上角只有名字：整行压掉空格后必须是 2~4 个纯汉字（界面词全部排除）
+    for ln in raw:
+        c = re.sub(r"\s+", "", ln)
+        if "登录人" in c or c in ex:
+            continue
+        toks = [t for t in ln.split() if t.strip()]
+        if any(t in _NOT_NAME for t in toks):
+            continue
+        # 2026-12-07：这条**以前没过 `_name_ok`**，只查「2~4 个纯汉字 + 不在界面词表」，
+        # 于是 OCR 噪声（偏旁、误读出来的怪字）照样被当成人名绑到 uid 上。
+        # 现在跟 ① 走同一套判据：偏旁/标点/数字一律不认。
+        if re.fullmatch(r"[\u4e00-\u9fff·]{2,4}", c) and _name_ok(c) \
+                and c not in _NOT_NAME:
+            return c
+    return ""
+
+
+def _ocr_text(arr, scale=2):
+    """numpy 图 → OCR 文本。失败返回 ""。"""
+    import shutil
+    import tempfile
+    from . import ocr, win32 as w32
+    if not ocr.available():
+        return ""
+    tmp = tempfile.mkdtemp(prefix="whoami_ocr_")
+    try:
+        png = os.path.join(tmp, "page_1.png")
+        w32.save_png(png, arr)
+        res = ocr.ocr_dir(tmp, pattern="page_*.png", scale=scale)
+        pages = res[0] if isinstance(res, tuple) else res
+        return "\n".join(t for _n, t in (pages or []))
+    except Exception:
+        return ""
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _ocr_rect_name(rect, pad=12, exclude=()):
+    """按元素矩形裁一小块 OCR 认名字（login_name 模板匹配给的坐标最准）。
+
+    Windows OCR 对孤立短词很挑：四周补白 + 多档白边/缩放各读两遍，
+    同一档下两遍一致才认。读不出来就返回 ""，绝不猜。
+
+    2026-12-07 实机（`probe\\_diag_ocr_size.py`）：元素矩形只有 94x63 时，
+    原来固定的「24px 白边 + 2x/3x」**全部读成空字符串** —— OCR 引擎对小画布
+    直接不出字。而这条路是「读岗位/认人」的实读来源，空转了很久没人发现。
+    现在按 (白边, 缩放) 四档依次试，先小画布后大画布；白边只是填白，
+    **不扩大抓屏范围**（pad 一大就会把窗口外的文字抓进来，那是假名字的来源）。
+    """
+    try:
+        from . import win32 as w32
+        import numpy as np
+        l, t, r, b = [int(v) for v in rect]
+        if r <= l or b <= t:
+            return ""
+        arr = w32.grab_screen_array((l - pad, t - pad, r + pad, b + pad))
+        if arr is None:
+            return ""
+        a = np.asarray(arr)
+        if float(a.mean()) < 3.0:
+            return ""
+    except Exception:
+        return ""
+    for border, sc in ((24, 2), (24, 3), (80, 2), (80, 3)):
+        try:
+            img = np.full((a.shape[0] + 2 * border, a.shape[1] + 2 * border, 3),
+                          255, dtype=a.dtype)
+            img[border:border + a.shape[0], border:border + a.shape[1]] = a
+        except Exception:
+            continue
+        x = parse_name(_ocr_text(img, scale=sc), exclude, guess=True)
+        if not x:
+            continue
+        y = parse_name(_ocr_text(img, scale=sc), exclude, guess=True)
+        if x == y:
+            return x
+    return ""
+
+
+def parse_suffix_name(text, exclude=()):
+    """只认 `X先生` / `X女士`（OCR 右上角兜底用，宁可漏也不能认错）。"""
+    ex = set(_norm_ui_name(x) for x in (exclude or ()) if x)
+    for ln in str(text or "").splitlines():
+        c = _norm_ui_name(ln)
+        if not c or c in ex or "登录人" in c:
+            continue
+        if re.fullmatch(r"[\u4e00-\u9fff·]{1,4}(?:先生|女士)", c) and \
+                _name_ok(c) and c not in _NOT_NAME:
+            return c
+    return ""
+
+
+def ocr_name(hwnd=None, locator=None):
+    """从客户端界面 OCR 登录人名字。窗口没渲染（全黑）就放弃。"""
+    if not _flag("BOSS_WHOAMI_OCR", "1"):
+        return ""
+    try:
+        from . import win32 as w32
+    except Exception:
+        return ""
+    hwnd = hwnd or getattr(locator, "hwnd", None) or _client_hwnd()
+    if not hwnd or not w32.is_window_visible(hwnd):
+        return ""
+    # 被别的窗口挡着就别抓 —— 抓回来是别人的画面，OCR 会把人家标题当人名
+    try:
+        if w32.is_covered(hwnd):
+            return ""
+    except Exception:
+        pass
+    # ① 先按 login_name 元素的坐标裁一小块（模板匹配给的 rect 最准）
+    try:
+        title = w32.window_title(hwnd)
+    except Exception:
+        title = ""
+    if locator is not None and callable(getattr(locator, "find", None)):
+        try:
+            res = locator.find("login_name", 0)      # timeout=0：不匹配就立刻回
+            rc = getattr(res, "rect", None)
+            if rc:
+                nm = _ocr_rect_name(rc, exclude=[title])
+                if nm:
+                    return nm
+        except Exception:
+            pass
+    try:
+        rect = w32.window_rect(hwnd)
+        arr = w32.grab_screen_array(rect)
+    except Exception:
+        return ""
+    if arr is None:
+        return ""
+    try:
+        import numpy as np
+        if float(np.asarray(arr).mean()) < 3.0:   # 全黑 = Electron 没渲染
+            return ""
+    except Exception:
+        pass
+    # ② 整窗只找「登录人：X」——整窗不做位置猜测
+    nm = parse_name(_ocr_text(arr), [title], guess=False)
+    if nm:
+        return nm
+    # ③ 最后兜底：右上角（招聘者名字常驻）裁出来再认；只收「X先生/X女士」。
+    #    2026-12-04：这里原来还有一层 parse_name(guess=True) 的 2~4 字兜底，
+    #    右上角恰好是城市下拉（深圳），OCR 把城市当成了名字。
+    try:
+        h, w = arr.shape[:2]
+        crop = arr[:max(120, h // 4), int(w * 0.5):]
+    except Exception:
+        return ""
+    txt = _ocr_text(crop)
+    a = parse_suffix_name(txt, [title])
+    if not a:
+        return ""
+    txt2 = _ocr_text(crop)
+    b = parse_suffix_name(txt2, [title])
+    return a if a == b else ""
+
+
+# ---------------------------------------------------------------- 身份合成
+_DECL_SAID = set()
+
+
+def _note_declared(name, src, uid):
+    """界面/配置「声明」的名字**未确认** —— 记一条现场日志（同一 uid+名字只记一次）。
+
+    操作者 2026-12-07：「这部分在日志里面做好详细记载，我们跑完再修复」。
+    这条日志就是以后定位「假识别」的现场证据：来源、uid、名字三者对上。
+    """
+    try:
+        key = (str(uid or ""), str(src or ""), str(name or ""))
+        if not name or key in _DECL_SAID:
+            return
+        _DECL_SAID.add(key)
+        _say_log()("[认人] 用的是%s声明的名字「%s」（uid %s）—— **未确认**："
+                   "不是从界面读出来的，换过账号可能就是上一个人的名字；"
+                   "点胶囊里的交接卡可以确认"
+                   % ("界面" if src == "ui" else "配置", name, uid or "-"))
+    except Exception:
+        pass
+
+
+def identity(runner):
+    """→ (名字, 来源, uid)。来源：live / uidmap / uia / ocr / ui / cfg / uid / login-page。"""
+    try:
+        from . import acctscope as ac
+    except Exception:
+        _mark(name_why="acctscope 不可用")
+        return "", "cfg", ""
+    hwnd = getattr(runner, "hwnd", None)
+    # 客户端停在登录页：cfg/界面里的旧名字一律不算，避免拿上一个人的账号记账
+    if login_state(hwnd) == "login_page":
+        _mark(name_why="客户端停在登录页")
+        return "", "login-page", ""
+    uid, _usrc = client_uid(hwnd)
+    live = str(getattr(ac, "_LIVE", {}).get("name") or "").strip()
+    if live:
+        _mark(name_why="实读")
+        return live, "live", uid
+    if uid:
+        nm = name_for(uid)
+        if nm:
+            _mark(name_why="uid 绑定表")
+            return nm, "uidmap", uid
+    # uid 没绑名字：先看客户端自己的界面（正式启动带无障碍，UIA 最稳）
+    nm = ui_name(hwnd)
+    if nm:
+        if uid:
+            remember(uid, nm, "uia")
+        _mark(name_why="UIA")
+        return nm, "uia", uid
+    # UIA 读不到（客户端没渲染/没带无障碍开关）再退 OCR
+    nm = ocr_name(hwnd)
+    if nm:
+        if uid:
+            remember(uid, nm, "ocr")
+        _mark(name_why="OCR")
+        return nm, "ocr", uid
+    # uid 已经读到、但当前界面没有可信姓名时，优先按 uid 分舱。
+    # 不能拿残留的 UI/config 声明名把新登录人记进上一个人的名字舱。
+    # 旧行为可临时恢复：BOSS_WHOAMI_DECLARED_KEY=1。
+    if uid and not _flag("BOSS_WHOAMI_DECLARED_KEY", "0"):
+        _mark(name_why="名字未绑定（优先用 uid 记账）")
+        return "账号" + uid, "uid", uid
+    # 兼容旧模式：仅显式打开时才允许 UI/config 声明名兜底；声明不等于确认。
+    if getattr(ac, "_UI_TRACED", False):
+        ui = str(getattr(ac, "_UI_LOGIN", "") or "").strip()
+        if ui:
+            _note_declared(ui, "ui", uid)
+            _mark(name_why="UIA/OCR 读不到，用界面「登录人」框")
+            return ui, "ui", uid
+    cfg = getattr(runner, "cfg", None)
+    cn = str(getattr(cfg, "login_name", "") or "").strip()
+    if cn:
+        _note_declared(cn, "cfg", uid)
+        _mark(name_why="UIA/OCR 读不到，用 config.login_name")
+        return cn, "cfg", uid
+    if uid:
+        _mark(name_why="名字未绑定（用 uid 记账）")
+        return "账号" + uid, "uid", uid
+    _mark(name_why="UIA / OCR / 界面框 / config 全空")
+    return "", "cfg", ""
+
+
+def _logged_out_capsule(text):
+    """登录页时把胶囊里的账号标识整段换成「未登录」。
+
+    不只处理「未识别」：批内/确认过以后胶囊可能是上一个人的名字或
+    「账号<uid>」，退出登录后都不能再顶着旧身份。
+    """
+    s = str(text or "")
+    exact = "● 账号：未识别（点这里看交接卡）"
+    if exact in s:
+        return s.replace(exact, "● 账号：未登录（点这里看交接卡）", 1)
+    # 任意「● 账号：…（…点这里看交接卡…）」段，只换第一段，后面配额/进度保留
+    return re.sub(r"● 账号：[^（\n]*（[^）]*点这里看交接卡[^）]*）",
+                  "● 账号：未登录（点这里看交接卡）", s, count=1)
+
+
+# ---------------------------------------------------------------- 认人自检
+_WHY_CN = {
+    "off": "uid 读取被关掉（BOSS_WHOAMI_UID=0）",
+    "no-client": "没找到客户端数据目录（APPDATA/LOCALAPPDATA 下没有 BOSS直聘/boss-zhipin，"
+                 "也没扫到带 boss/直聘 的目录）",
+    "multi-dir": "客户端 Data 下有多份 uid 目录（这台机换过账号），不猜当前是哪一个",
+    "none": "客户端目录找到了，但 userId 文件和 localStorage 里都没有 uid",
+    "stale": "userId 文件比客户端进程还旧（客户端重启后没重写）",
+    "login-page": "客户端停在登录页（扫码/登录界面），上一次的 uid 不算数",
+}
+
+
+def probe(hwnd=None, light=True):
+    """认人自检：目录、uid、原因、登录页状态，可选再探 UIA/OCR。只读，不写任何东西。"""
+    out = {"roots": [], "uid": "", "uid_src": "", "uid_why": "",
+           "login_state": "", "ui_name": "", "ocr": False}
+    try:
+        out["roots"] = _client_roots()
+    except Exception:
+        pass
+    try:
+        uid, src = client_uid(hwnd)
+        out.update(uid=uid, uid_src=src, uid_why="" if uid else src)
+    except Exception as exc:
+        out["uid_why"] = "异常 %r" % (exc,)
+    try:
+        out["login_state"] = login_state(hwnd)
+    except Exception:
+        pass
+    if not light:
+        try:
+            out["ui_name"] = ui_name(hwnd)
+        except Exception:
+            pass
+        try:
+            from . import ocr
+            out["ocr"] = bool(ocr.available())
+        except Exception:
+            out["ocr"] = False
+    return out
+
+
+def summary(hwnd=None):
+    """一句话结论（给日志用）：uid 有没有、没有的话卡在哪。不含任何口令。"""
+    out = probe(hwnd, light=True)
+    n = len(out.get("roots") or [])
+    if out.get("uid"):
+        return "uid %s（%s）· 客户端目录 %d 个" % (out["uid"], out.get("uid_src") or "-", n)
+    why = out.get("uid_why") or "未知"
+    return "uid 读不到：%s · 客户端目录 %d 个" % (
+        _WHY_CN.get(why, why), n)
+
+
+# ---------------------------------------------------------------- 装钩子
+def install(log=print):
+    if not _flag("BOSS_WHOAMI", "1"):
+        log("[认人] BOSS_WHOAMI=0，不装（回到 acctscope 三档）")
+        return False
+    try:
+        from . import acctscope as ac
+        from . import boss_greet as bg
+    except Exception as exc:
+        log("[认人] 装不上（不影响跑批）：%s" % exc)
+        return False
+    if getattr(ac, "_whoami_installed", False):
+        return True
+
+    # 0) 先把历史绑错的名字清掉（uia 自动认名把城市当名字写进去过）
+    try:
+        purge_bad_names(log)
+    except Exception:
+        pass
+
+    # ① 身份来源：acctscope 的 _identity_src 换成 uid 优先
+    def _identity_src(runner):
+        name, src, uid = identity(runner)
+        if uid and name and src in ("live", "uia", "ocr"):
+            remember(uid, name, src)
+        return name, src
+
+    _identity_src._whoami = True
+    ac._identity_src = _identity_src
+
+    # ② 操作者确认账号时，顺手把 uid → 名字记下来
+    orig_confirm = getattr(ac, "confirm", None)
+    if callable(orig_confirm) and not getattr(orig_confirm, "_whoami", False):
+        def confirm_hooked(acct=None, why=""):
+            out = orig_confirm(acct, why)
+            try:
+                uid, _s = client_uid()
+                if uid and out:
+                    remember(uid, out, why or "confirm")
+            except Exception:
+                pass
+            return out
+
+        confirm_hooked._whoami = True
+        confirm_hooked.__name__ = getattr(orig_confirm, "__name__", "confirm")
+        confirm_hooked.__doc__ = getattr(orig_confirm, "__doc__", None)
+        ac.confirm = confirm_hooked
+
+    # ③ 截图元素补 OCR：read_text("login_name") 读空时真的去认一次
+    rt = getattr(bg.BossLocator, "read_text", None)
+    if callable(rt) and not getattr(rt, "_whoami_ocr", False):
+        def read_text_ocr(self, key, *a, **k):
+            val = rt(self, key, *a, **k)
+            if key != "login_name" or str(val or "").strip():
+                return val
+            # 先读 UIA（客户端正式启动时树是完整的），再退 OCR
+            nm = ui_name(getattr(self, "hwnd", None))
+            src = "uia"
+            if not nm:
+                nm = ocr_name(locator=self)
+                src = "ocr"
+            if nm:
+                try:
+                    ac._LIVE["name"] = nm      # 让 acctscope 记成实读
+                except Exception:
+                    pass
+                uid, _s = client_uid()
+                if uid:
+                    remember(uid, nm, src)
+                return nm
+            return val
+
+        read_text_ocr._whoami_ocr = True
+        read_text_ocr.__name__ = getattr(rt, "__name__", "read_text")
+        read_text_ocr.__doc__ = getattr(rt, "__doc__", None)
+        bg.BossLocator.read_text = read_text_ocr
+
+    # ④ 胶囊带上 uid（看得出是哪只账号，不只一个人名）
+    orig_cap = getattr(ac, "_capsule_text", None)
+    if callable(orig_cap) and not getattr(orig_cap, "_whoami", False):
+        def capsule_hooked():
+            text, color = orig_cap()
+            try:
+                uid, _s = client_uid()
+                if not uid:
+                    # 已确认停在登录页：说「未登录」，不拿旧 uid/旧名字冒充。
+                    # 胶囊可能还顶着上一个账号的人名（批内/已确认过），
+                    # 所以不只替换「未识别」，整段账号标识都换掉。
+                    if login_state() == "login_page":
+                        text = _logged_out_capsule(text)
+                        color = getattr(ac, "C_WARN", color)
+                if uid:
+                    nm = name_for(uid)
+                    # 开批前 acctscope 还没有 set_account，胶囊是「未识别」：
+                    # 这时直接从客户端界面认一次，认到就显示人名，认不到就显示
+                    # 「账号<uid>」——绝不再让已经读到 uid 的账号顶着「未识别」。
+                    if not nm and "未识别" in text:
+                        nm = discover(uid)
+                    if "未识别" in text:
+                        # 有可信名字才显示名字；没有就老实说「未绑定名字」，
+                        # 不把「账号773218792」和 uid 重复摆两遍。
+                        if nm:
+                            text = text.replace(
+                                "● 账号：未识别（点这里看交接卡）",
+                                "● 账号：%s（uid %s · 点这里看交接卡）" % (nm, uid))
+                            color = getattr(ac, "C_WARN", color)
+                        else:
+                            text = text.replace(
+                                "● 账号：未识别（点这里看交接卡）",
+                                "● 账号：未绑定名字（uid %s · 点这里看交接卡）" % uid)
+                    elif nm:
+                        # 批内身份是「账号<uid>」时，换成刚认出来的人名
+                        dup = "账号：账号" + uid
+                        if dup in text:
+                            text = text.replace(dup, "账号：" + nm)
+                    # 没绑定名字时身份就是「账号<uid>」，胶囊原样显示
+                    # 「账号：账号773218792」太绕，去重成「账号：773218792」
+                    dup = "账号：账号" + uid
+                    if dup in text:
+                        text = text.replace(dup, "账号：" + uid)
+                    tag = "（uid %s）" % uid
+                    if uid not in text and tag not in text:
+                        if "账号：" in text:
+                            head, rest = text.split("账号：", 1)
+                            text = head + "账号：" + rest.split(" ｜")[0] + tag + (
+                                (" ｜" + rest.split(" ｜", 1)[1]) if " ｜" in rest else "")
+                        else:
+                            text += tag
+            except Exception:
+                pass
+            return text, color
+
+        capsule_hooked._whoami = True
+        capsule_hooked.__name__ = getattr(orig_cap, "__name__", "_capsule_text")
+        capsule_hooked.__doc__ = getattr(orig_cap, "__doc__", None)
+        ac._capsule_text = capsule_hooked
+
+    ac._whoami_installed = True
+    # 2026-12-09 补丁自检实测：summary() 里的目录扫描/uid 读取在冷缓存机器上一口气
+    # 吃掉 1.5~6.4 秒，而它只是给日志写一行「开机自检」。放后台线程，日志晚几秒落；
+    # 身份钩子本身是懒执行的，不依赖这行。BOSS_WHOAMI_DEFER=0 回到同步。
+    def _selfcheck():
+        try:
+            line = summary()
+        except Exception:
+            line = "自检失败"
+        log("[认人] 已装：以客户端 uid 为准；名字 UIA 优先/OCR 兜底，"
+            "一次绑定永久生效（logs/accounts/%s）。开机自检：%s" % (MAP_NAME, line))
+
+    try:
+        import os as _os
+        import threading as _th
+        if str(_os.environ.get("BOSS_WHOAMI_DEFER", "1")).strip() == "0":
+            _selfcheck()
+        else:
+            _th.Thread(target=_selfcheck, name="whoami-selfcheck",
+                       daemon=True).start()
+    except Exception:
+        try:
+            line = summary()
+        except Exception:
+            line = "自检失败"
+        log("[认人] 已装（uid 优先）。开机自检：%s" % line)
+    return True

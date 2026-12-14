@@ -1,0 +1,393 @@
+# -*- coding: utf-8 -*-
+"""uiaheal.py —— UIA「读不出字」硬闸门 + 自动带参数重开（2026-12-07）。
+
+现场（2026-12-07 22:00，操作者本机 2560x1600@150%，实测不是猜）
+--------------------------------------------------------------
+  · `boss-zhipin.exe` 主进程 9 只，**没有一只带** `--force-renderer-accessibility`；
+  · 主窗 UIA 树连续 25 秒稳定在 **7 个节点**（正常 190~200+），`scene._short_texts`
+    返回 **0 条** —— 整棵树是个空壳；
+  · 同一次启动的日志：`启动自检：在跑的客户端缺启动参数 … 点「一键准备」会带参数重开`
+    （只打 warning，不修），随后 `读岗位：0 个（滚动 0 次，11.6 秒）`。
+  · 带参数重开后立刻正常：`desc=192 / texts=60 / 单次读树 0.12s`。
+
+也就是说：**读岗位慢、筛选项读错、年龄/专业设不上，可能全是一件事** —— 客户端是被
+daemon 或用户双击拉起来的裸进程，UIA 只给一个壳。原来的 `readygate` 只在
+「每个岗位开工前」才查一次，**读岗位/自动读岗位发生在它之前**，所以第一次永远是
+0 个、白等十几秒，操作者看到的就是「读岗位很慢 / 读不到」。
+
+本补丁做什么
+------------
+  1. `probe(hwnd)`：读一次健康度 —— 后代节点数 + 前 12 条 Text。
+     判据：`desc >= 40` 或 `texts >= 8` 算活（正常 190+/60+，空壳 6~7/0）。
+  2. `ensure(...)`：先等（默认 12 秒，树刚起来时短暂偏小不算死），还是死才动手：
+       `_kill_flagless_dupes` → `launch_client(force_restart=True)`
+       → `ensure_client_ready(budget=120)` → 再等 15 秒
+     全部用的是冻结字节码现成的正规函数，跟「一键准备」同一条路。
+  3. 挂点（只挂「读之前」这一下，不改读法、不改判定）：
+       · `boss_greet.scrape_post_names`  —— 读岗位 / 切岗兜底都走它；
+       · `GreetRunner.greet_scanned`     —— 每岗开工前（dry_run 也查，但不重开）。
+  4. 重开有额度：同一进程 10 分钟内最多 2 次，避免「重开→仍死→再重开」死循环。
+  5. 修不好就**明确报错**（error 级 + summary），绝不静默返回 0 个岗位。
+
+不碰的东西
+----------
+判定、关键词、阈值、词表、筛选方案、点击节奏、次数、城市、登录态、验证码 —— 全不动。
+只在「UIA 确实是空壳」这一种情形下重开客户端。
+
+开关 / 回滚
+-----------
+  · `BOSS_UIAHEAL=0` 整个不装；从 `bootstrap.PATCHES` 删掉 "uiaheal" 同效。
+  · `BOSS_UIAHEAL_MIN_DESC` / `BOSS_UIAHEAL_MIN_TEXTS` 改判据（默认 40 / 8）。
+  · `BOSS_UIAHEAL_WAIT` 改首次等待秒数（默认 12）。
+  · `BOSS_UIAHEAL_RESTART=0` 只报警不重开（排查用）。
+"""
+import os
+import time
+
+STATE = {
+    "checks": 0,
+    "dead": 0,
+    "heals": 0,
+    "heal_fail": 0,
+    "last_desc": -1,
+    "last_texts": -1,
+    "last_why": "",
+    "last_heal_at": 0.0,
+    "skip_until": 0.0,
+}
+
+HEAL_WINDOW = 600.0     # 10 分钟
+HEAL_MAX = 2            # 同一窗口内最多重开 2 次
+_SETTLE = 15.0          # 重开后等树建好的上限
+
+_LOG = [None]
+
+
+def _on():
+    v = str(os.environ.get("BOSS_UIAHEAL", "1")).strip().lower()
+    return v not in ("0", "false", "off", "no")
+
+
+def _envf(name, default):
+    try:
+        v = float(os.environ.get(name) or default)
+        return v if v > 0 else default
+    except Exception:
+        return default
+
+
+def _min_desc():
+    return int(_envf("BOSS_UIAHEAL_MIN_DESC", 40))
+
+
+def _min_texts():
+    return int(_envf("BOSS_UIAHEAL_MIN_TEXTS", 8))
+
+
+def _wait_s():
+    return _envf("BOSS_UIAHEAL_WAIT", 12.0)
+
+
+def _restart_on():
+    v = str(os.environ.get("BOSS_UIAHEAL_RESTART", "1")).strip().lower()
+    return v not in ("0", "false", "off", "no")
+
+
+def _say(level, msg, *a):
+    """优先写跑批日志（app-*.log），没有再退回安装时那个口。"""
+    try:
+        txt = (msg % a) if a else msg
+    except Exception:
+        txt = msg
+    try:
+        from . import boss_greet as bg
+        lg = getattr(bg, "log", None)
+        fn = getattr(lg, level, None) if lg is not None else None
+        if callable(fn):
+            fn(txt)
+            return
+    except Exception:
+        pass
+    sink = _LOG[0]
+    if sink is not None:
+        try:
+            sink(txt)
+        except Exception:
+            pass
+
+
+# ------------------------------------------------------------------ 健康度
+def probe(hwnd=None):
+    """读一次健康度。返回 {alive, desc, texts, hwnd, why}；读不到按「死」处理。"""
+    h = 0
+    try:
+        h = int(hwnd or 0)
+    except Exception:
+        h = 0
+    if not h:
+        try:
+            from . import winfix
+            h = int(winfix._best_window() or 0)
+        except Exception:
+            h = 0
+    if not h:
+        try:
+            from . import boss_greet as bg
+            wins = bg.find_boss_window() or []
+            h = int(wins[0][0]) if wins else 0
+        except Exception:
+            h = 0
+    if not h:
+        return {"alive": False, "desc": 0, "texts": 0, "hwnd": 0,
+                "why": "找不到客户端主窗"}
+    desc = 0
+    try:
+        from . import uia
+        uia.ensure_dpi_aware()
+        el = uia.find_window(h)
+        desc = int(uia.count_descendants(el) or 0)
+    except Exception as exc:
+        return {"alive": False, "desc": 0, "texts": 0, "hwnd": h,
+                "why": "读 UIA 树失败：%r" % (exc,)}
+    texts = 0
+    try:
+        from . import scene
+        texts = len(scene._short_texts(h, 12) or [])
+    except Exception:
+        texts = 0
+    alive = desc >= _min_desc() or texts >= _min_texts()
+    why = ""
+    if not alive:
+        why = ("UIA 空壳：后代 %d 个 / 前 12 条文本 %d 条（判据 ≥%d 或 ≥%d）"
+               " —— 客户端多半没带 --force-renderer-accessibility"
+               % (desc, texts, _min_desc(), _min_texts()))
+    return {"alive": alive, "desc": desc, "texts": texts, "hwnd": h, "why": why}
+
+
+def _settle(hwnd, wait):
+    """等树建好：wait 秒内每 0.5 秒探一次。返回最后一次 probe。"""
+    t0 = time.time()
+    last = probe(hwnd)
+    while not last["alive"] and time.time() - t0 < wait:
+        time.sleep(0.5)
+        last = probe(hwnd)
+    return last
+
+
+# ------------------------------------------------------------------ 修复
+def _cfg():
+    try:
+        from . import boss_greet as bg
+    except Exception:
+        return None
+    try:
+        exe = ""
+        fn = getattr(bg, "_resolve_boss_exe", None)
+        if callable(fn):
+            try:
+                exe = str(fn(None) or "")
+            except TypeError:
+                exe = str(fn() or "")
+        if exe:
+            return bg.GreetConfig(boss_exe=exe)
+    except Exception:
+        pass
+    try:
+        return bg.GreetConfig()
+    except Exception:
+        return None
+
+
+def heal(cfg=None, budget=120.0):
+    """带参数重开客户端。返回 (hwnd, ok, why)。"""
+    now = time.time()
+    if not _restart_on():
+        return 0, False, "BOSS_UIAHEAL_RESTART=0，只报警不重开"
+    if now - STATE["last_heal_at"] < HEAL_WINDOW and STATE["heals"] >= HEAL_MAX:
+        return 0, False, ("10 分钟内已经重开 %d 次，不再重开（防止重开死循环）"
+                          % STATE["heals"])
+    if now < STATE["skip_until"]:
+        return 0, False, "重开冷却中（%.0f 秒）" % (STATE["skip_until"] - now)
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        return 0, False, "导入 boss_greet 失败：%r" % (exc,)
+    cfg = cfg or _cfg()
+    if cfg is None:
+        return 0, False, "拿不到配置（boss_exe 解析失败）"
+    STATE["heals"] += 1
+    STATE["last_heal_at"] = now
+    try:
+        n = bg._kill_flagless_dupes(cfg)
+        if n:
+            _say("info", "[UIA自愈] 清掉 %d 只不带启动参数的影子客户端", int(n))
+    except Exception as exc:
+        _say("info", "[UIA自愈] 清影子进程失败（继续重开）：%r", exc)
+    try:
+        bg.launch_client(cfg, force_restart=True)
+    except Exception as exc:
+        STATE["heal_fail"] += 1
+        return 0, False, "带参数重开失败：%r" % (exc,)
+    hwnd = 0
+    try:
+        hwnd, _fresh = bg.ensure_client_ready(cfg, budget=float(budget))
+        hwnd = int(hwnd or 0)
+    except Exception as exc:
+        _say("warning", "[UIA自愈] 等客户端就绪失败：%r", exc)
+        hwnd = 0
+    if not hwnd:
+        STATE["heal_fail"] += 1
+        STATE["skip_until"] = time.time() + 120.0
+        return 0, False, "重开后仍拿不到可读主窗（白屏 / 没登录 / 被 daemon 抢窗）"
+    last = _settle(hwnd, _SETTLE)
+    if last["alive"]:
+        _say("info", "[UIA自愈] 客户端已恢复：hwnd=%s 后代 %d / 文本 %d",
+             hwnd, last["desc"], last["texts"])
+        return hwnd, True, ""
+    STATE["heal_fail"] += 1
+    STATE["skip_until"] = time.time() + 120.0
+    return hwnd, False, last["why"] or "重开后 UIA 仍是空壳"
+
+
+def ensure(hwnd=None, cfg=None, wait=None, budget=120.0, why=""):
+    """读之前调这一下：返回 (hwnd, ok, note)。ok=False 时调用方必须报错，不许静默。"""
+    if not _on():
+        return int(hwnd or 0), True, ""
+    STATE["checks"] += 1
+    w = _wait_s() if wait is None else float(wait)
+    last = _settle(hwnd, w)
+    STATE["last_desc"] = last["desc"]
+    STATE["last_texts"] = last["texts"]
+    STATE["last_why"] = last["why"]
+    if last["alive"]:
+        return last["hwnd"], True, ""
+
+    # 先试最便宜的一步：窗口被最小化/没铺满时，UIA 一样读不出字（实测 desc=0）。
+    # 这种情况把窗口摆回来就行，**不该重开客户端**（重开会关掉操作者正在聊的窗口）。
+    try:
+        from . import geokeep
+        hh = int(last["hwnd"] or 0)
+        if hh and geokeep.repair(hh, _LOG[0] or print, wait=2.0):
+            last = _settle(hh, 4.0)
+            if last["alive"]:
+                STATE["last_desc"] = last["desc"]
+                STATE["last_texts"] = last["texts"]
+                STATE["last_why"] = ""
+                _say("info", "[UIA自愈] 窗口被最小化/没铺满，摆回后已可读："
+                             "hwnd=%s 后代 %d / 文本 %d",
+                     hh, last["desc"], last["texts"])
+                return hh, True, "窗口已摆回"
+    except Exception as exc:
+        _say("info", "[UIA自愈] 摆回窗口失败（继续按空壳处理）：%r", exc)
+
+    STATE["dead"] += 1
+    _say("warning", "[UIA自愈] %s —— %s，带参数重开客户端",
+         why or "读之前自检", last["why"])
+    h2, ok, note = heal(cfg=cfg, budget=budget)
+    if ok:
+        return h2, True, "客户端已带参数重开"
+    _say("error", "[UIA自愈] 客户端读不出界面：%s。"
+                  "本步会拿不到岗位/筛选项 —— 请人工看一眼客户端是不是白屏/没登录，"
+                  "或点「一键准备」带参数重开", note)
+    return (h2 or last["hwnd"]), False, note
+
+
+# ------------------------------------------------------------------ 挂点
+def _wrap_scrape(bg):
+    orig = getattr(bg, "scrape_post_names", None)
+    if not callable(orig) or getattr(orig, "_uiaheal", False):
+        return False
+
+    def scrape_post_names(cfg=None, *a, **kw):
+        try:
+            _h, ok, note = ensure(cfg=cfg, why="读岗位前")
+            if not ok:
+                return {"window": 0, "current": "", "names": [], "truncated": False,
+                        "error": "客户端 UIA 读不出字（%s）" % (note or "空壳")}
+            if note:
+                _say("info", "[UIA自愈] 读岗位前：%s", note)
+        except Exception as exc:
+            _say("info", "[UIA自愈] 读岗位前自检出错（按原样跑）：%r", exc)
+        return orig(cfg, *a, **kw)
+
+    scrape_post_names.__name__ = "scrape_post_names"
+    scrape_post_names.__doc__ = getattr(orig, "__doc__", None)
+    scrape_post_names._uiaheal = True
+    bg.scrape_post_names = scrape_post_names
+    return True
+
+
+def _wrap_scanned(bg):
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        return False
+    orig = getattr(cls, "greet_scanned", None)
+    if not callable(orig) or getattr(orig, "_uiaheal", False):
+        return False
+
+    def greet_scanned(self, post, target, *a, **kw):
+        try:
+            cfg = getattr(self, "cfg", None)
+            dry = bool(getattr(self, "dry_run", False))
+            name = ""
+            try:
+                name = str(getattr(post, "post_name", "") or "")
+            except Exception:
+                name = ""
+            _h, ok, note = ensure(cfg=cfg, why="岗位「%s」开工前" % (name or "本岗"),
+                                  wait=6.0)
+            if not ok and not dry:
+                _say("error", "[UIA自愈] 岗位「%s」跳过：客户端读不出界面（%s）",
+                     name or "本岗", note or "空壳")
+                try:
+                    self.summary.details.append(
+                        "%s：客户端读不出界面（UIA 空壳），本岗位跳过"
+                        % (name or "本岗"))
+                except Exception:
+                    pass
+                return 0
+        except Exception as exc:
+            _say("info", "[UIA自愈] 岗位前自检出错（按原样跑）：%r", exc)
+        return orig(self, post, target, *a, **kw)
+
+    greet_scanned.__name__ = "greet_scanned"
+    greet_scanned.__doc__ = getattr(orig, "__doc__", None)
+    greet_scanned._uiaheal = True
+    cls.greet_scanned = greet_scanned
+    return True
+
+
+def report():
+    out = dict(STATE)
+    try:
+        from . import winfix
+        out["best_window"] = int(winfix._best_window() or 0)
+    except Exception:
+        out["best_window"] = 0
+    return out
+
+
+def install(log=None):
+    _LOG[0] = log
+    if not _on():
+        _say("info", "[UIA自愈] BOSS_UIAHEAL=0，不装")
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        _say("info", "[UIA自愈] 导入 boss_greet 失败，不装：%r", exc)
+        return False
+    done = []
+    if _wrap_scrape(bg):
+        done.append("scrape_post_names")
+    if _wrap_scanned(bg):
+        done.append("GreetRunner.greet_scanned")
+    if not done:
+        _say("info", "[UIA自愈] 什么都没挂上")
+        return False
+    _say("info", "[UIA自愈] 已装（%s）：读岗位/每岗开工前先查 UIA 是否空壳"
+                 "（≥%d 后代或 ≥%d 条文本），空壳就带参数重开客户端；"
+                 "10 分钟内最多重开 %d 次（BOSS_UIAHEAL=0 可关，"
+                 "BOSS_UIAHEAL_RESTART=0 只报警）",
+         "、".join(done), _min_desc(), _min_texts(), HEAL_MAX)
+    return True

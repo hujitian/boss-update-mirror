@@ -1,0 +1,389 @@
+# -*- coding: utf-8 -*-
+"""detachfix.py —— 脱离（活树不在可见窗口上）时的恢复路径（缺陷⑨-D，2026-12-06）。
+
+现场
+----
+2026-12-06 实机：主窗 hwnd=4986136（`Chrome_WidgetWin_0`，rect (-11,-11,2571,1551)，
+可见），活树在渲染子窗 hwnd=13112026（278 节点 / 2 颗 Document / 185 个 Text）上，
+而**它的父窗口是 hwnd=656798 —— 一只不可见的 0×0 `Chrome_WidgetWin_0`**。
+`rootfind` 把这个状态叫**脱离**（`resolve()["how"] == "process"`），于是：
+
+  · `rootfind.click_ok()` → False：拒绝一切鼠标点击（脱离时按活树坐标点下去会打到
+    屏幕上**别的东西**上）；
+  · `inputgate` 把本进程三个 user32 对象上的 `mouse_event` / `SetCursorPos` 全拦掉。
+
+可是**没有任何人去把脱离修回来**，而且更糟：
+
+  · `liveread` 把 `treealive._nodes` 的读换成了活根 → 读到 **278** → `treealive.ensure()`
+    判「树是活的」→ **既不唤醒也不带参数重开**；
+  · 闸门又拒点 → 程序停在这里，**永久卡住**，直到操作者自己把窗口摆正。
+
+这就是操作者说的「卡在某个奇怪的地方」的其中一种，而且它**吃掉整批**：
+600 招呼只要中途脱离一次，这批就废了。
+
+这个补丁做什么
+--------------
+  ① **让 treealive 看见真相**：脱离时 `treealive._nodes` / `_texts` 一律走
+     `liveread.raw()` 读**窗口本来的树**（主根 6~7 个节点）→ `ensure()` 判树死 →
+     它自己那套**已经验过的**阶梯就会跑（`wake_a11y` → 带参数重开客户端）。
+     ⚠ 只在**确凿脱离**时改读；`how="main"` / `how="child"`（活树就在主窗下面，
+     点击本来就被允许）一个字节都不动 —— 否则会把正常机器误判成树死、白重开。
+     读不到（返回 -1）时返回 **0**（照样判死）：脱离 + 读不到主根 = 只能升级。
+  ② **先试便宜的复位，再交给重开**：脱离时先跑三步不动内容的窗口复位
+     （最小化→还原 / 1 像素抖动 / 最小化→还原重建），每步之后用
+     `rootfind.resolve(force=True)` 复判；修回来就作废缓存、**继续交给 treealive
+     核一次**（此时树已活，它不会重开；窗口要是被还原动作改了尺寸，它会摆回基线）。
+     三步都修不回来才落到 `treealive.ensure()` 的重开上。
+  ③ **修回来之后把所有缓存作废**（treeguard 换根 / docroot 换根 / pagename 页面身份 /
+     cardgate 页面判据 / liveread 主窗 / rootfind 自己的缓存），否则下一步还读旧根。
+  ④ **修不回来就响亮说清人话**：到底卡在哪、操作者要做什么（把 BOSS 窗口还原一次 /
+     手动重开客户端），20 秒限流。不静默、不空转。
+
+不做的事
+--------
+不点界面、不发任何鼠标键盘输入、不抢前台、不锁屏、不碰登录态/验证码、
+不改词表/阈值/次数/节奏。窗口复位只做「最小化→还原 / 1 像素抖动」这类
+**treeguard 早就在做**的动作（`_show` / `_move`），不杀进程、不自己拉客户端
+（重开是 `treealive` 自己那套已验过的路，本补丁只是让它**看得见**该重开了）。
+
+闸门与回滚
+----------
+  · `BOSS_DETACHFIX=0` 整个不装；删 `bootstrap.PATCHES` 里的 "detachfix" 同效。
+  · `BOSS_DETACHFIX_ACT=0` 只让 treealive 看见真相（①）+ 响亮报错（④），
+    **不动窗口**（② 不跑）—— 想先观察不想动窗口时用。
+  · `BOSS_DETACHFIX_RAW=0` 不改 treealive 的读（只留 ②③④）。
+"""
+import time
+
+from . import patchutil as pu
+
+LOUD_GAP = 20.0
+STEP_WAIT = 0.6          # 每一步窗口动作之后等一下再复判
+MAX_STEPS = 3            # 一轮最多三步（三步都修不回来就交给重开）
+
+STATE = {
+    "ensure_calls": 0,       # treealive.ensure 被调几次
+    "nodes_calls": 0,        # treealive._nodes 被调几次
+    "nodes_raw": 0,          # 其中因为脱离改成原样读几次
+    "nodes_forced": 0,       # 脱离 + 读不到主根 → 强制报 0（判死）几次
+    "texts_raw": 0,
+    "detached_seen": 0,      # 认出脱离几次
+    "attempts": 0,           # 跑了几轮窗口复位
+    "reattached": 0,         # 复位成功几次
+    "steps_ok": {"iconic": 0, "jitter": 0, "rebuild": 0},
+    "forget": 0,             # 作废缓存几次
+    "handed_over": 0,        # 交给 treealive 重开几次
+    "errors": 0,
+    "loud": 0,
+    "last_why": "",
+}
+
+_LOG = [None]
+_LOUD_T = [0.0]
+
+
+def _on(name, default=True):
+    return pu.env_on(name, default)
+
+
+def _say(msg, *a):
+    pu.say(_LOG[0], msg, *a)
+
+
+def _loud(msg, *a):
+    now = time.time()
+    if STATE["loud"] and now - _LOUD_T[0] < LOUD_GAP:
+        return
+    _LOUD_T[0] = now
+    STATE["loud"] += 1
+    _say(msg, *a)
+
+
+def report():
+    return dict(STATE)
+
+
+def _raw_ctx():
+    """liveread 的 raw()；没有这个补丁 / 导入失败 → None（照旧直接读）。"""
+    try:
+        from . import liveread as lr
+        return getattr(lr, "raw", None)
+    except Exception:
+        return None
+
+
+def _detached(main):
+    """确凿脱离才 True；判不出来一律 False（绝不因为闸门自己瞎了去动窗口）。"""
+    try:
+        from . import rootfind as rf
+        return bool(rf.detached(main))
+    except Exception:
+        return False
+
+
+def _still_detached(main):
+    """强制重判（不吃 rootfind 的 2 秒缓存）。返回 (还脱离吗, 原因)。
+
+    判不出来一律按**还脱离**处理 —— 宁可交给重开，也不谎报「修好了」。
+    """
+    try:
+        from . import rootfind as rf
+        info = rf.resolve(main, force=True)
+        how = info.get("how") or ""
+        return (how == "process"), (info.get("why") or "")
+    except Exception as exc:
+        STATE["errors"] += 1
+        return True, "重判抛 %r（按「还脱离」处理，交给重开）" % (exc,)
+
+
+_FORGET = (("docroot", "_CHILD"), ("pagename", "_PAGE"),
+          ("cardgate", "_PAGE"), ("liveread", "_MAIN"),
+          ("rootfind", "_CACHE"), ("rootfind", "_GATE"))
+
+
+def _blank(key, val):
+    """按类型把缓存键清回「必然落空」的初值。
+
+    真实形状（2026-12-06 核对）：
+      rootfind._CACHE={"main","t","info"} / rootfind._GATE={"main","t","ok","why"}
+      liveread._MAIN={"hwnd","t"} / docroot._CHILD={"hwnd","el","t","nodes"}
+      pagename._PAGE={"hwnd","t","info"} / cardgate._PAGE={"hwnd","t","ok","why"}
+    这些缓存全都按「主窗 hwnd + 时间戳」判命中，把 hwnd/t 清零就一定落空；
+    布尔一律回 True（放行），免得闸门带着旧判据卡住后面的读。
+    """
+    if key == "nodes":
+        return -1                     # docroot 的初值就是 -1
+    if isinstance(val, bool):
+        return True
+    if isinstance(val, int):
+        return 0
+    if isinstance(val, float):
+        return 0.0
+    if isinstance(val, str):
+        return ""
+    return None                       # info / el / doc / 列表 / 对象
+
+
+def forget_all():
+    """复位之后把所有「记住的根 / 页面」作废，否则下一步还读旧根。"""
+    STATE["forget"] += 1
+    try:
+        from . import treeguard as tg
+        tg._forget_roots()
+    except Exception:
+        pass
+    for mod_name, attr in _FORGET:
+        try:
+            mod = __import__("rpa_replica.%s" % mod_name, fromlist=["x"])
+            box = getattr(mod, attr, None)
+            if isinstance(box, dict):
+                for k in list(box.keys()):
+                    box[k] = _blank(k, box[k])
+        except Exception:
+            pass
+
+
+# ------------------------------------------------------------------ 窗口复位
+def _step_iconic(main):
+    """窗口被最小化了 → 还原。"""
+    try:
+        from . import treeguard as tg
+        if tg._restore_if_iconic(int(main)):
+            return "窗口最小化→还原"
+    except Exception:
+        STATE["errors"] += 1
+    return ""
+
+
+def _step_jitter(main):
+    """1 像素抖动：把窗口缩 1 像素再摆回去，唤回渲染子窗。"""
+    try:
+        from . import treeguard as tg
+        rect = tg._win_rect(int(main))
+        if not rect:
+            return ""
+        small = (rect[0], rect[1], rect[2] - 1, rect[3] - 1)
+        tg._move(int(main), small)
+        time.sleep(STEP_WAIT)
+        tg._move(int(main), rect)
+        time.sleep(STEP_WAIT)
+        return "1 像素抖动（唤回渲染子窗）"
+    except Exception:
+        STATE["errors"] += 1
+        return ""
+
+
+def _step_rebuild(main):
+    """最小化→还原：唯一能拆掉渲染子窗、让它重新挂回主窗的动作。"""
+    try:
+        from . import treeguard as tg
+        tg._show(int(main), 6)          # SW_MINIMIZE
+        time.sleep(1.2)
+        tg._show(int(main), 9)          # SW_RESTORE
+        time.sleep(STEP_WAIT)
+        return "最小化→还原（拆掉渲染子窗）"
+    except Exception:
+        STATE["errors"] += 1
+        return ""
+
+
+_STEPS = (("iconic", _step_iconic), ("jitter", _step_jitter),
+          ("rebuild", _step_rebuild))
+
+
+def attempt(main, log=None):
+    """脱离时先试便宜复位。返回 (修回来了吗, 做了哪几步 / 为什么没修回来)。"""
+    STATE["attempts"] += 1
+    did = []
+    for key, fn in _STEPS:
+        what = fn(main)
+        if what:
+            did.append(what)
+        bad, why = _still_detached(main)
+        if not bad:
+            STATE["reattached"] += 1
+            STATE["steps_ok"][key] = STATE["steps_ok"].get(key, 0) + 1
+            forget_all()
+            return True, "；".join(did) or "（没动窗口就自己好了）"
+    bad, why = _still_detached(main)
+    return False, ("三步都试过（%s）仍脱离：%s"
+                   % ("；".join(did) or "一步都没做成", why))
+
+
+# ------------------------------------------------------------------ 挂点
+def _wrap_nodes(ta):
+    orig = getattr(ta, "_nodes", None)
+    if not callable(orig) or getattr(orig, "_detachfix", False):
+        return False
+    if not _on("BOSS_DETACHFIX_RAW", True):
+        return False
+
+    def _nodes(hwnd):
+        STATE["nodes_calls"] += 1
+        if not _detached(hwnd):
+            return orig(hwnd)
+        STATE["nodes_raw"] += 1
+        raw = _raw_ctx()
+        if raw is None:
+            return orig(hwnd)
+        try:
+            with raw():
+                n = orig(hwnd)
+        except Exception:
+            n = -1
+        try:
+            n = int(n)
+        except Exception:
+            n = -1
+        if n < 0:
+            # 脱离 + 主根读不到：只能升级（treealive 只把 0<=n<MIN_NODES 判成死）
+            STATE["nodes_forced"] += 1
+            return 0
+        return n
+
+    _nodes.__name__ = "_nodes"
+    _nodes.__doc__ = getattr(orig, "__doc__", None)
+    _nodes._detachfix = True
+    ta._nodes = _nodes
+    return True
+
+
+def _wrap_texts(ta):
+    orig = getattr(ta, "_texts", None)
+    if not callable(orig) or getattr(orig, "_detachfix", False):
+        return False
+    if not _on("BOSS_DETACHFIX_RAW", True):
+        return False
+
+    def _texts(hwnd, limit=400):
+        if not _detached(hwnd):
+            return orig(hwnd, limit)
+        STATE["texts_raw"] += 1
+        raw = _raw_ctx()
+        if raw is None:
+            return orig(hwnd, limit)
+        try:
+            with raw():
+                return orig(hwnd, limit)
+        except Exception:
+            return []
+
+    _texts.__name__ = "_texts"
+    _texts.__doc__ = getattr(orig, "__doc__", None)
+    _texts._detachfix = True
+    ta._texts = _texts
+    return True
+
+
+def _wrap_ensure(ta):
+    orig = getattr(ta, "ensure", None)
+    if not callable(orig) or getattr(orig, "_detachfix", False):
+        return False
+
+    def ensure(why, log=None, runner=None, cfg=None, allow_relaunch=True):
+        STATE["ensure_calls"] += 1
+        main = 0
+        try:
+            main = int(ta.find_main_window()[0] or 0)
+        except Exception:
+            main = 0
+        if main and _detached(main):
+            STATE["detached_seen"] += 1
+            if _on("BOSS_DETACHFIX_ACT", True):
+                ok, how = attempt(main, log)
+                if ok:
+                    _loud("[脱离复位] %s：活树不在可见窗口上，已用窗口复位修回来"
+                          "（%s），缓存已作废 —— 仍交给 treealive 核一次几何/树活。",
+                          why, how)
+                else:
+                    STATE["handed_over"] += 1
+                    STATE["last_why"] = how
+                    _loud("[脱离复位] %s：%s —— 交给「带参数重开客户端」那套阶梯；"
+                          "要是它也修不回来，请把 BOSS 窗口还原（取消最大化再最大化）"
+                          "一次，或手动重开客户端。", why, how)
+            else:
+                STATE["last_why"] = "BOSS_DETACHFIX_ACT=0：只报不动窗口"
+                _loud("[脱离复位] %s：活树不在可见窗口上（点击闸门已拒点），"
+                      "本补丁被设成不动窗口 —— 请手动把 BOSS 窗口还原一次。", why)
+        return orig(why, log=log, runner=runner, cfg=cfg,
+                    allow_relaunch=allow_relaunch)
+
+    ensure.__name__ = getattr(orig, "__name__", "ensure")
+    ensure.__doc__ = getattr(orig, "__doc__", None)
+    ensure._detachfix = True
+    ta.ensure = ensure
+    return True
+
+
+def install(log=None):
+    """装补丁。开关关掉 / 找不到 treealive / 已经装过 → 返回 False。"""
+    _LOG[0] = log
+    if not _on("BOSS_DETACHFIX", True):
+        _say("[脱离复位] BOSS_DETACHFIX=0，不装")
+        return False
+    try:
+        from . import treealive as ta
+    except Exception as exc:
+        _say("[脱离复位] treealive 导入失败，不装：%r" % (exc,))
+        return False
+    if getattr(ta, "_detachfix", False):
+        return False
+
+    done = []
+    if _wrap_nodes(ta):
+        done.append("treealive._nodes")
+    if _wrap_texts(ta):
+        done.append("treealive._texts")
+    if _wrap_ensure(ta):
+        done.append("treealive.ensure")
+    if not done:
+        _say("[脱离复位] 什么都没挂上")
+        return False
+    ta._detachfix = True
+    _say("[脱离复位] 已装：%s —— 脱离（活树不在可见窗口上）时，treealive 原来读的是"
+         "被换过的活根（几百个节点）→ 判「树活」→ 既不唤醒也不重开，而点击闸门又拒点"
+         "→ 永久卡住。现在脱离时它读窗口本来的树（判死，走它自己那套已验过的阶梯），"
+         "并且先试三步不动内容的窗口复位（最小化→还原 / 1 像素抖动 / 重建），修回来"
+         "就作废所有缓存继续跑批；只在确凿脱离时动手。BOSS_DETACHFIX=0 可关，"
+         "BOSS_DETACHFIX_ACT=0 只报不动窗口。" % "、".join(done))
+    return True

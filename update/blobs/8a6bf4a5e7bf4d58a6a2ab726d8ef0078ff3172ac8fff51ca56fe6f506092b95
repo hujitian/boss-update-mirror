@@ -1,0 +1,676 @@
+# -*- coding: utf-8 -*-
+"""rootfind.py —— 找根不能只看主窗；读到的树必须和看得见的窗口是同一个（缺陷⑨，2026-12-06）。
+
+现场（2026-12-06 实机，本机 2560x1600 / DPI 144）
+------------------------------------------------
+操作者原话：「程序卡住、重启」「重启之后找不到打招呼页面」「我的目标是 600 招呼能
+一次性打完，而不会中途卡在某个奇怪的地方」。
+
+实测到一个**从来没被任何补丁覆盖过**的状态：
+
+  · `find_main()` 给的可见主窗 hwnd=4986136（`Chrome_WidgetWin_0`，标题「BOSS直聘」，
+    外框 (-11,-11,2571,1551)）**底下已经没有渲染子窗**了，只剩一个
+    `Intermediate D3D Window`；它的 UIA 树 6 个节点、0 个 Document、0 个 Text。
+  · 那棵**活树还在**：`Chrome_RenderWidgetHostHWND` hwnd=13112026，278 个节点 /
+    2 个 Document / 185 个 Text（内容是消息页：新招呼、全部职位、未读、沟通职位、
+    牛人分析器、求简历都在；筛选 / 打招呼 / 推荐牛人都不在）。
+    但它的**父窗口变成了 hwnd=656798 —— 一个不可见的 0x0 窗口**，不是主窗。
+  · 同一个进程（pid 29640）名下还有 3 颗别的渲染子窗（两颗 70x56 的小窗，一颗 0 节点），
+    都是空的 —— 活树只有这一棵。
+
+为什么这一条能解释「卡在某个奇怪的地方」
+----------------------------------------
+  ① 读：找根的两条既有路径**都只在主窗下面枚举子窗** ——
+     `treeguard._child_hwnds()`（treeguard.py:494-520）和
+     `docroot._render_children()`（docroot.py:132-158）。主窗下没有渲染子窗 →
+     两条都返回空表 → `child_root()` 返回 None → `_wrap_window()` **一声不吭把死主根
+     递出去**（treeguard.py:1445-1447 的注释就写着「子根也找不到 → 原样返回主根」）。
+     于是 `page_kind` / `filter_ui.doc` / `chip_count` / `_all_texts` /
+     `scene._short_texts` / `screen_cards` / `card_items` 全部读 0，**没有一个报错**。
+  ② 点：`filter_ui.renderer()`（冻结代码，反汇编核对）同样只在主窗下枚举
+     `Chrome_RenderWidgetHostHWND*`，找不到就 `raise RuntimeError('没找到 Chromium
+     渲染子窗口')` —— 实测现场**就是这么抛的**。所以筛选链路每一次点击都会抛，
+     而 `win32.click`（真鼠标事件）打到的是那个**没有网页内容的可见窗口**。
+  ③ 结果：读不到、点不动、还不报错 —— 就是操作者说的「卡在某个奇怪的地方」。
+
+这个补丁做什么
+--------------
+  ① **找根扩展到整个 boss 进程**：主窗下找不到渲染子窗时，把同进程所有顶层窗口
+     （含不可见的）的渲染子窗都列出来当候选，按「有没有 Document → 节点数」挑最好的。
+     只在**主根已经塌了**（`find(Document)` 约 5 毫秒）之后才扫进程，主根正常的机器上
+     一个字节的行为都不变、也没有额外开销。
+  ② **脱离判定**：活根如果不是主窗的后代（父窗口链走不到主窗），就判「读到的树不在
+     可见窗口上」。这种情况下：
+       · 鼠标类动作（`win32.click` / `double_click` / `wheel` / `filter_ui.click`）
+         **一律拒绝**，返回 None（跟原函数的返回值一样，不会把调用方带崩）；
+       · `BossLocator` 的五个读数（greet_buttons / screen_cards / card_items /
+         post_items / login_state）**一律作废成空**（跟 treeguard 树冻结时的口径一致），
+         让 runner 走「列表没人」分支而不是拿着错坐标去点人；
+       · 每 20 秒响亮报一次原因（含主窗 hwnd、活根 hwnd、它的父窗口 hwnd、可见性）。
+     判据是**确凿的**（主窗下没有渲染子窗 + 别的窗口下有活根），不是猜的；拿不到
+     hwnd / 枚举失败 / 读不到树时**一律不拦**。
+  ③ 不点界面、不动窗口、不抢前台、不杀进程、不重开客户端、不碰登录态/验证码、
+     不改词表/阈值/次数/节奏。键盘动作（press/hotkey）不拦 —— 留给程序自己的恢复流程。
+
+闸门与回滚
+----------
+  · `BOSS_ROOTFIND=0` 整个不装；删 `bootstrap.PATCHES` 里的 "rootfind" 同效。
+  · `BOSS_ROOTFIND_GATE=0` 只留「全进程找根」（读能恢复），不拦点击、不作废读数。
+  · `BOSS_ROOTFIND_SCAN=0` 不扫进程，只在主窗下找（等于回到补丁前的行为）。
+"""
+import ctypes
+import time
+from ctypes import wintypes
+
+from . import patchutil as pu
+
+RENDER_PREFIX = "Chrome_RenderWidgetHostHWND"
+MIN_NODES = 60          # 与 treeguard / treealive 同一阈值：正常页面 174~6318，塌掉 6~7
+TTL = 2.0               # resolve() 结果缓存秒数
+GATE_TTL = 1.0          # 点击闸门缓存秒数（正常路径只花一次 EnumChildWindows）
+LOUD_GAP = 20.0         # 响亮报错的最小间隔
+
+STATE = {
+    "resolves": 0,          # resolve() 真跑了几次
+    "scans": 0,             # 扫进程找根几次
+    "main_ok": 0,           # 主根自己就有 Document
+    "child_ok": 0,          # 活根是主窗的后代（正常）
+    "proc_ok": 0,           # 活根不在主窗下（脱离）
+    "detached": 0,          # 同上，单独计一次方便看
+    "composited": 0,        # 合成渲染（Chromium 117+ 正常态，不是脱离）
+    "none": 0,              # 哪儿都找不到活根
+    "gate_pass": 0,
+    "gate_blocks": 0,
+    "read_blocks": 0,
+    "loud": 0,
+    "last_main": 0,
+    "last_kid": 0,
+    "last_host": 0,
+    "last_why": "",
+}
+
+_READ_HOOKS = ("greet_buttons", "screen_cards", "card_items", "post_items",
+               "login_state")
+_EMPTY = {"greet_buttons": [], "screen_cards": [], "card_items": [],
+          "post_items": [], "login_state": "unknown"}
+
+_LOG = [None]
+_CACHE = {"main": 0, "t": 0.0, "info": None}
+_GATE = {"main": 0, "t": 0.0, "ok": True, "why": ""}
+_LOUD_T = [0.0]
+_U = [None]
+_CB = [None]
+
+
+def _on(name, default=True):
+    return pu.env_on(name, default)
+
+
+def _say(msg, *a):
+    pu.say(_LOG[0], msg, *a)
+
+
+def _loud(msg, *a):
+    """响亮报错：同一段时间内只报一次，免得刷屏。"""
+    now = time.time()
+    if STATE["loud"] and now - _LOUD_T[0] < LOUD_GAP:
+        return
+    _LOUD_T[0] = now
+    STATE["loud"] += 1
+    _say(msg, *a)
+
+
+# ------------------------------------------------------------------ win32
+def _u32():
+    """自己一份 user32（不动 w32u 的那个单例，免得改到别人的 argtypes）。"""
+    if _U[0] is None:
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        try:
+            u.EnumWindows.argtypes = [ctypes.c_void_p, wintypes.LPARAM]
+            u.EnumChildWindows.argtypes = [wintypes.HWND, ctypes.c_void_p,
+                                           wintypes.LPARAM]
+            u.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR,
+                                        ctypes.c_int]
+            u.GetWindowRect.argtypes = [wintypes.HWND,
+                                        ctypes.POINTER(wintypes.RECT)]
+            u.GetParent.argtypes = [wintypes.HWND]
+            u.GetParent.restype = wintypes.HWND
+            u.IsWindowVisible.argtypes = [wintypes.HWND]
+            u.GetWindowThreadProcessId.argtypes = [
+                wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        except Exception:
+            pass
+        _U[0] = u
+    return _U[0]
+
+
+def _cbtype():
+    if _CB[0] is None:
+        try:
+            from . import w32u
+            _CB[0] = w32u.WNDENUMPROC
+        except Exception:
+            _CB[0] = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND,
+                                        wintypes.LPARAM)
+    return _CB[0]
+
+
+def _cls(h):
+    try:
+        b = ctypes.create_unicode_buffer(256)
+        _u32().GetClassNameW(ctypes.c_void_p(int(h)), b, 256)
+        return b.value
+    except Exception:
+        return ""
+
+
+def _rect(h):
+    try:
+        r = wintypes.RECT()
+        if _u32().GetWindowRect(ctypes.c_void_p(int(h)), ctypes.byref(r)):
+            return (int(r.left), int(r.top), int(r.right), int(r.bottom))
+    except Exception:
+        pass
+    return None
+
+
+def _visible(h):
+    try:
+        return bool(_u32().IsWindowVisible(ctypes.c_void_p(int(h))))
+    except Exception:
+        return False
+
+
+def _parent(h):
+    try:
+        p = _u32().GetParent(ctypes.c_void_p(int(h)))
+        return int(p) if p else 0
+    except Exception:
+        return 0
+
+
+def _pid(h):
+    try:
+        d = wintypes.DWORD(0)
+        _u32().GetWindowThreadProcessId(ctypes.c_void_p(int(h)),
+                                       ctypes.byref(d))
+        return int(d.value)
+    except Exception:
+        return 0
+
+
+def _is_render(h):
+    return _cls(h).startswith(RENDER_PREFIX)
+
+
+def _descendants(h):
+    out = []
+
+    def cb(k, _p):
+        try:
+            out.append(int(k))
+        except Exception:
+            pass
+        return True
+    try:
+        _u32().EnumChildWindows(ctypes.c_void_p(int(h)), _cbtype()(cb), 0)
+    except Exception:
+        return []
+    return out
+
+
+def _render_under(h):
+    return [k for k in _descendants(h) if _is_render(k)]
+
+
+def _tops():
+    out = []
+
+    def cb(h, _p):
+        try:
+            out.append(int(h))
+        except Exception:
+            pass
+        return True
+    try:
+        _u32().EnumWindows(_cbtype()(cb), 0)
+    except Exception:
+        return []
+    return out
+
+
+def _render_in_pid(pid):
+    """同进程所有顶层窗口（含不可见）下面的渲染子窗。"""
+    out = []
+    seen = set()
+    for h in _tops():
+        if _pid(h) != pid:
+            continue
+        cands = ([h] if _is_render(h) else []) + _render_under(h)
+        for k in cands:
+            if k not in seen:
+                seen.add(k)
+                out.append(k)
+    return out
+
+
+def _is_descendant(kid, main, limit=32):
+    k = int(kid)
+    m = int(main)
+    for _ in range(limit):
+        p = _parent(k)
+        if not p:
+            return False
+        if p == m:
+            return True
+        if p == k:
+            return False
+        k = p
+    return False
+
+
+def _client(h):
+    try:
+        r = wintypes.RECT()
+        if _u32().GetClientRect(ctypes.c_void_p(int(h)), ctypes.byref(r)):
+            return (int(r.right), int(r.bottom))
+    except Exception:
+        pass
+    return None
+
+
+def _has_d3d(main):
+    """可见主窗底下有没有 Intermediate D3D Window（Chromium 合成渲染的标志）。"""
+    for k in _descendants(main):
+        if _cls(k).startswith("Intermediate D3D Window"):
+            return True
+    return False
+
+
+def _composited(kid, main):
+    """渲染子窗挂在 0x0 隐藏顶层窗下、画面经 D3D 合成到可见主窗 —— 正常态，不是脱离。
+
+    2026-12-13 实机（Chromium 新窗口架构）：
+      · 可见主窗 1051898 下面只剩 `Intermediate D3D Window`，没有
+        `Chrome_RenderWidgetHostHWND`；
+      · 活树在渲染子窗 1967912 上，父窗口是 6817320（0x0 隐藏顶层窗）；
+      · 1967912 客户区 1707x1027（DPI 感知后 2561x1541）= 主窗客户区，UIA 坐标
+        与渲染子窗客户区 1:1，PostMessage 点击坐标不需要缩放；
+      · 这是 Chromium 117+ 的合成渲染：页面内容由 D3D 子窗显示，渲染子窗本身
+        不必是主窗的窗口后代。
+
+    判据（全部成立才算，任何一项读不到都判 False）：
+      · 主窗可见；
+      · 主窗底下有 Intermediate D3D Window；
+      · 渲染子窗与主窗同进程；
+      · 渲染子窗客户区尺寸 == 主窗客户区（±4 px）。
+    Document / 节点数由调用方 `_score` 另行验证。
+    """
+    try:
+        m = int(main or 0)
+        k = int(kid or 0)
+        if not m or not k or m == k:
+            return False
+        if not _visible(m):
+            return False
+        pid = _pid(m)
+        if not pid or _pid(k) != pid:
+            return False
+        if not _has_d3d(m):
+            return False
+        a = _client(k)
+        b = _client(m)
+        if not a or not b:
+            return False
+        return abs(a[0] - b[0]) <= 4 and abs(a[1] - b[1]) <= 4
+    except Exception:
+        return False
+
+
+# ------------------------------------------------------------------ UIA
+def _raw_ctx():
+    """liveread 的 `raw()`；没有这个补丁 / 导入失败 → None（照旧直接读）。
+
+    判「主根有没有 Document / 活根在不在可见主窗下」必须读窗口**本来**那棵树。
+    `liveread` 会把「读主窗」改读活根，不排除掉就会把活根的 Document 当成主根自己的
+    → `how` 变成 "main" → `detached()` 恒 False、`click_ok()` 恒 True → 点击闸门整个
+    失效（缺陷⑨-C，2026-12-06 实测：两个补丁都装时 click_ok()=True，只装 rootfind 时
+    click_ok()=False）。
+    """
+    try:
+        from . import liveread as lr
+        return getattr(lr, "raw", None)
+    except Exception:
+        return None
+
+
+def _score(h):
+    """返回 (element, 有没有 Document, 节点数)；读不到返回 (None, 0, -1)。"""
+    try:
+        from . import uia as U
+        raw = _raw_ctx()
+        if raw is None:
+            el = U.find_window(int(h))
+        else:
+            with raw():
+                el = U.find_window(int(h))
+    except Exception:
+        return None, 0, -1
+    if el is None:
+        return None, 0, -1
+    doc = 0
+    try:
+        doc = 1 if el.find("Document") is not None else 0
+    except Exception:
+        doc = 0
+    n = -1
+    try:
+        n = int(U.count_descendants(el))
+    except Exception:
+        n = -1
+    return el, doc, n
+
+
+def _main(main=None):
+    if main:
+        try:
+            return int(main)
+        except Exception:
+            return 0
+    try:
+        from . import filter_ui as fu
+        return int(fu.find_main() or 0)
+    except Exception:
+        return 0
+
+
+def _blank(main, why):
+    return {"main": main, "el": None, "hwnd": 0, "how": "", "nodes": -1,
+            "attached": True, "composited": False, "kid_visible": False,
+            "kid_rect": None, "host": 0,
+            "main_rect": _rect(main) if main else None,
+            "why": why}
+
+
+# ------------------------------------------------------------------ 找根
+def resolve(main=None, force=False):
+    """找出能读到 Document 的根，并判定它是不是挂在可见主窗下面。
+
+    返回 dict：
+        main        主窗 hwnd
+        el          UIA element（找不到为 None）
+        hwnd        活根 hwnd（主根自己就是时等于 main）
+        how         "main"   主根自己就有 Document
+                    "child"  活根是主窗下面的渲染子窗（正常）
+                    "process" 活根不在主窗下面 —— **脱离**
+                    ""       哪儿都没有活根
+        nodes       活根节点数
+        attached    活根是不是主窗的后代
+        kid_visible 活根窗口是否可见
+        kid_rect    活根窗口矩形（屏幕坐标）
+        host        活根的父窗口 hwnd
+        main_rect   主窗矩形（屏幕坐标）
+        why         人话原因
+    """
+    main = _main(main)
+    if not main:
+        return _blank(0, "拿不到主窗口 hwnd")
+    now = time.time()
+    c = _CACHE
+    if (not force and c["info"] is not None and c["main"] == main
+            and now - c["t"] < TTL):
+        return c["info"]
+
+    STATE["resolves"] += 1
+    STATE["last_main"] = main
+    el, doc, n = _score(main)
+    if el is not None and doc:
+        STATE["main_ok"] += 1
+        info = _blank(main, "主窗口根自己就有 Document（%d 个节点）" % n)
+        info.update({"el": el, "hwnd": main, "how": "main", "nodes": n})
+        c.update({"main": main, "t": now, "info": info})
+        STATE["last_why"] = info["why"]
+        return info
+
+    STATE["scans"] += 1
+    cands = [(k, True) for k in _render_under(main)]
+    if _on("BOSS_ROOTFIND_SCAN", True):
+        pid = _pid(main)
+        if pid:
+            known = set(k for k, _u in cands)
+            for k in _render_in_pid(pid):
+                if k not in known:
+                    known.add(k)
+                    cands.append((k, _is_descendant(k, main)))
+
+    best = None
+    for k, under in cands:
+        e2, d2, n2 = _score(k)
+        if e2 is None:
+            continue
+        if not d2 and n2 < MIN_NODES:
+            continue
+        sc = (d2, n2)
+        if best is None or sc > best[0]:
+            best = (sc, e2, k, under)
+
+    if best is None:
+        STATE["none"] += 1
+        info = _blank(main, "主根没有 Document（%d 个节点），主窗下和整个 boss 进程里"
+                            "都找不到能读到 Document 的渲染子窗" % n)
+        c.update({"main": main, "t": now, "info": info})
+        STATE["last_why"] = info["why"]
+        return info
+
+    sc, e2, k, under = best
+    comp = (not under) and _composited(k, main)
+    if comp:
+        under = True                 # 合成渲染：读到的树就是屏幕上那份，照常允许点击
+        STATE["composited"] += 1
+    info = _blank(main, "")
+    info.update({"el": e2, "hwnd": int(k), "nodes": int(sc[1]),
+                 "attached": bool(under), "composited": bool(comp),
+                 "kid_visible": _visible(k),
+                 "kid_rect": _rect(k), "host": _parent(k)})
+    STATE["last_kid"] = int(k)
+    STATE["last_host"] = int(info["host"])
+    if comp:
+        STATE["child_ok"] += 1
+        info["how"] = "child"
+        info["why"] = ("主窗下面没有渲染子窗，但同进程的渲染子窗 hwnd=%s"
+                       "（%d 个节点）客户区与主窗一致，画面经 Intermediate D3D "
+                       "Window 合成到可见主窗 —— Chromium 合成渲染，不是脱离"
+                       % (k, sc[1]))
+    elif under:
+        STATE["child_ok"] += 1
+        info["how"] = "child"
+        info["why"] = ("主根塌了（%d 个节点），改读主窗下面的渲染子窗 hwnd=%s"
+                       "（%d 个节点）" % (n, k, sc[1]))
+    else:
+        STATE["proc_ok"] += 1
+        STATE["detached"] += 1
+        info["how"] = "process"
+        info["why"] = ("主窗 hwnd=%s 下面没有渲染子窗；活树在渲染子窗 hwnd=%s"
+                       "（%d 个节点）上，它的父窗口是 hwnd=%s（可见=%s）—— "
+                       "读到的树不在可见窗口上" %
+                       (main, k, sc[1], info["host"], info["kid_visible"]))
+    c.update({"main": main, "t": now, "info": info})
+    STATE["last_why"] = info["why"]
+    return info
+
+
+def detached(main=None):
+    """活根是不是脱离可见主窗（读到的树和看得见的窗口不是同一个）。"""
+    try:
+        return resolve(main)["how"] == "process"
+    except Exception:
+        return False
+
+
+def click_ok(main=None):
+    """(能不能点, 原因)。正常路径只花一次 EnumChildWindows（约 1 毫秒）。"""
+    main = _main(main)
+    if not main:
+        return True, ""
+    now = time.time()
+    g = _GATE
+    if g["main"] == main and now - g["t"] < GATE_TTL:
+        return g["ok"], g["why"]
+    # 便宜判据：主窗下面有没有渲染子窗。有 → 正常，不扫进程。
+    try:
+        if _render_under(main):
+            g.update({"main": main, "t": now, "ok": True, "why": ""})
+            STATE["gate_pass"] += 1
+            return True, ""
+    except Exception:
+        return True, ""
+    info = resolve(main, force=True)
+    ok = info["how"] != "process"
+    why = "" if ok else info["why"]
+    g.update({"main": main, "t": now, "ok": ok, "why": why})
+    if ok:
+        STATE["gate_pass"] += 1
+    else:
+        STATE["gate_blocks"] += 1
+    return ok, why
+
+
+def report():
+    return dict(STATE)
+
+
+# ------------------------------------------------------------------ 挂点
+def _patch_finder(mod, fname, log):
+    """把「只在主窗下枚举渲染子窗」换成「主窗下没有就扫整个 boss 进程」。"""
+    try:
+        mod_ = __import__("rpa_replica.%s" % mod, fromlist=["x"])
+    except Exception as exc:
+        _say("[活根] %s 导入失败，跳过：%r", mod, exc)
+        return False
+    orig = getattr(mod_, fname, None)
+    if not callable(orig) or getattr(orig, "_rootfind", False):
+        return False
+
+    def finder(hwnd):
+        out = list(orig(hwnd) or [])
+        if not _on("BOSS_ROOTFIND_SCAN", True):
+            return out
+        try:
+            h = int(hwnd or 0)
+        except Exception:
+            return out
+        if not h:
+            return out
+        pid = _pid(h)
+        if not pid:
+            return out
+        seen = set(out)
+        for k in _render_in_pid(pid):
+            if k not in seen:
+                seen.add(k)
+                out.append(k)
+        return out
+
+    finder.__name__ = fname
+    finder.__doc__ = getattr(orig, "__doc__", None)
+    finder._rootfind = True
+    setattr(mod_, fname, finder)
+    return True
+
+
+def _wrap_click(mod, name, label, log):
+    try:
+        mod_ = __import__("rpa_replica.%s" % mod, fromlist=["x"])
+    except Exception as exc:
+        _say("[活根] %s 导入失败，跳过：%r", mod, exc)
+        return False
+    orig = getattr(mod_, name, None)
+    if not callable(orig) or getattr(orig, "_rootfind", False):
+        return False
+
+    def wrapped(*a, **k):
+        try:
+            ok, why = click_ok()
+        except Exception:
+            ok, why = True, ""
+        if not ok:
+            _loud("[活根] 拒绝%s：%s —— 客户端画面和可读树不在同一个窗口上，"
+                  "点了也点不准。请把 BOSS 客户端窗口恢复正常（必要时自己重启"
+                  "客户端）后再跑；本补丁不杀进程、不自己重开客户端。" % (label, why))
+            return None
+        return orig(*a, **k)
+
+    wrapped.__name__ = name
+    wrapped.__doc__ = getattr(orig, "__doc__", None)
+    wrapped._rootfind = True
+    setattr(mod_, name, wrapped)
+    return True
+
+
+def _wrap_read(cls, name, log):
+    orig = getattr(cls, name, None)
+    if not callable(orig) or getattr(orig, "_rootfind", False):
+        return False
+    empty = _EMPTY.get(name, [])
+
+    def wrapped(self, *a, **k):
+        try:
+            ok, why = click_ok(getattr(self, "hwnd", 0))
+        except Exception:
+            ok, why = True, ""
+        if not ok:
+            STATE["read_blocks"] += 1
+            _loud("[活根] %s 的读数作废（返回空）：%s" % (name, why))
+            return empty
+        return orig(self, *a, **k)
+
+    wrapped.__name__ = name
+    wrapped.__doc__ = getattr(orig, "__doc__", None)
+    wrapped._rootfind = True
+    setattr(cls, name, wrapped)
+    return True
+
+
+def install(log=None):
+    """装补丁。开关关掉或什么都没挂上返回 False。"""
+    _LOG[0] = log
+    if not _on("BOSS_ROOTFIND", True):
+        _say("[活根] BOSS_ROOTFIND=0，不装")
+        return False
+    done = []
+    for mod, fname in (("treeguard", "_child_hwnds"),
+                       ("docroot", "_render_children")):
+        try:
+            if _patch_finder(mod, fname, log):
+                done.append("%s.%s" % (mod, fname))
+        except Exception as exc:
+            _say("[活根] 挂 %s.%s 失败：%r", mod, fname, exc)
+
+    if _on("BOSS_ROOTFIND_GATE", True):
+        try:
+            from . import boss_greet as bg
+            loc_cls = getattr(bg, "BossLocator", None)
+            if loc_cls is not None:
+                for nm in _READ_HOOKS:
+                    if _wrap_read(loc_cls, nm, log):
+                        done.append("BossLocator.%s" % nm)
+        except Exception as exc:
+            _say("[活根] 挂 BossLocator 读数失败：%r", exc)
+        for mod, name, label in (("win32", "click", "鼠标点击"),
+                                 ("win32", "double_click", "鼠标双击"),
+                                 ("win32", "wheel", "鼠标滚轮"),
+                                 ("filter_ui", "click", "筛选点击")):
+            try:
+                if _wrap_click(mod, name, label, log):
+                    done.append("%s.%s" % (mod, name))
+            except Exception as exc:
+                _say("[活根] 挂 %s.%s 失败：%r", mod, name, exc)
+
+    if not done:
+        _say("[活根] 什么都没挂上（treeguard/docroot/boss_greet/win32/"
+             "filter_ui 都没找到）")
+        return False
+    _say("[活根] 已装：%s —— 主窗下找不到渲染子窗时改到整个 boss 进程里找活根；"
+         "活根不在可见主窗下时拒绝鼠标点击并把读数作废（BOSS_ROOTFIND_GATE=0 "
+         "只留找根；BOSS_ROOTFIND_SCAN=0 不扫进程）。" % "、".join(done))
+    return True

@@ -1,0 +1,8 @@
+# -*- coding: utf-8 -*-
+"""rpa_replica —— BOSS 直聘自动打招呼的补丁层。
+
+以前这个包只有打包时生成的 __init__.pyc（Python 3.10 magic），换新版 Python
+（3.14，安装器/release_check 用的就是它）导入会直接报
+`bad magic number in 'rpa_replica'`，出包闸门因此误判「读不到 bootstrap.PATCHES」。
+补上这个源码 __init__.py 后，3.10 / 3.14 都能正常导入；pyc 留着也不影响。
+"""

@@ -1,0 +1,190 @@
+# -*- coding: utf-8 -*-
+"""patchutil.py —— 补丁层公共小工具（2026-12-04）。
+
+补丁模块里 `_say` / `_rect` / `_name` / 环境开关到处各写一份，行为还不完全一致；
+新补丁统一用这里。老补丁不强制迁移，改到哪个体就顺手换，避免一次性动 90 个包。
+
+原则：
+· 只做无状态的小函数，不 import boss_greet，不装补丁，不点界面；
+· 所有函数都不抛异常（补丁层自己的错误不能把主流程带崩）；
+· 文本/坐标/控件名都按 BOSS 的 UIA 现状做最小归一化，不猜业务。
+"""
+import os
+import sys
+
+
+def env_on(name, default=True):
+    """环境开关：0/false/no/off/空 视为关；没设返回 default。"""
+    v = os.environ.get(name)
+    if v is None:
+        return bool(default)
+    return str(v).strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def say(log, msg, *a):
+    """兼容 logging.Logger / 普通函数 / None 的日志输出。"""
+    try:
+        text = (msg % a) if a else msg
+    except Exception:
+        text = str(msg)
+    for fn in (getattr(log, "info", None), getattr(log, "warning", None),
+               log if callable(log) else None):
+        try:
+            if fn is not None:
+                fn(text)
+                return
+        except Exception:
+            continue
+
+
+def name_of(el):
+    try:
+        return str(el.name or "").strip()
+    except Exception:
+        return ""
+
+
+def rect_of(el, min_w=5, min_h=5):
+    """有效矩形；零宽高/读不到返回 None。"""
+    try:
+        r = el.rect
+    except Exception:
+        return None
+    try:
+        if not r or (r[2] - r[0]) < min_w or (r[3] - r[1]) < min_h:
+            return None
+    except Exception:
+        return None
+    return r
+
+
+def center(rect):
+    return ((rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2)
+
+
+def find_all(win, control_type):
+    try:
+        return list(win.find_all(control_type) or [])
+    except Exception:
+        return []
+
+
+def pick_left_nav(win, prefixes, types=("Hyperlink", "Button", "ListItem", "TabItem"),
+                  text_exact=()):
+    """在左侧导航里找名字等于/以 prefixes 开头的元素，返回一个元素或 None。
+
+    先按控件类型优先级（Hyperlink 最像导航），同类型取最左一列，再取最上。
+    `text_exact` 是最后的 Text 兜底，只认严格相等的名字，避免点正文。
+    """
+    for ct in types:
+        cands = []
+        for el in find_all(win, ct):
+            name = name_of(el)
+            if not any(name == p or name.startswith(p) for p in prefixes):
+                continue
+            r = rect_of(el)
+            if not r:
+                continue
+            cands.append((int(r[0]), int(r[1]), el))
+        if cands:
+            cands.sort(key=lambda x: (x[0], x[1]))
+            x0 = cands[0][0]
+            left = [c for c in cands if c[0] <= x0 + 120]
+            left.sort(key=lambda x: (x[1], x[0]))
+            return left[0][2]
+    for el in find_all(win, "Text"):
+        if text_exact and name_of(el) not in text_exact:
+            continue
+        if not text_exact:
+            break
+        r = rect_of(el)
+        if r:
+            return el
+    return None
+
+
+def wrap_method(cls, name, wrapper, tag, log=None):
+    """幂等包类方法：wrapper(orig, self, *a, **k)。
+
+    保留原函数名/文档，打上 tag；已经包过就返回 False，避免重复叠。
+    """
+    orig = getattr(cls, name, None)
+    if not callable(orig):
+        return False
+    if getattr(orig, tag, False):
+        return False
+
+    def wrapped(self, *a, **k):
+        return wrapper(orig, self, *a, **k)
+
+    wrapped.__name__ = getattr(orig, "__name__", name)
+    wrapped.__doc__ = getattr(orig, "__doc__", None)
+    setattr(wrapped, tag, True)
+    setattr(cls, name, wrapped)
+    if log is not None:
+        say(log, "[patchutil] %s 已包（%s）", name, tag)
+    return True
+
+
+# --------------------------------------------------------------- 挂界面类
+# 2026-12-05：runsteady（长跑断点续命）和 resumejob（断点保鲜放宽）都要
+# 「包 BossGreetApp._resume_snapshot，界面模块还没加载时先挂 ui_theme.apply
+# 等它建好再补挂」—— 两个模块各写了四十来行一模一样的装配代码。判定逻辑各留各的
+# （make_wrapper），装配统一走下面这两个函数。
+def wrap_app_method(cls, make_wrapper, tag, attr="_resume_snapshot", log=None):
+    """幂等包界面类上的一个方法。make_wrapper(orig, log=log) 返回新函数。
+
+    已经打过 tag 就直接返回 True（不重复叠）；找不到 attr 返回 False。
+    """
+    if getattr(cls, tag, False):
+        return True
+    orig = getattr(cls, attr, None)
+    if not callable(orig):
+        return False
+    setattr(cls, attr, make_wrapper(orig, log=log))
+    setattr(cls, tag, True)
+    return True
+
+
+def hook_app_method(make_wrapper, tag, ui_tag, log=None,
+                    attr="_resume_snapshot", cls_name="BossGreetApp",
+                    main_module="__main__", ui_module="rpa_replica.ui_theme",
+                    ui_attr="apply"):
+    """现在就挂一次；界面模块没加载时挂 ui_attr，等它建好再补挂。
+
+    返回 (now_ok, later_hooked)。tag / ui_tag 必须是模块自己独有的名字
+    （两个模块都挂同一个类/同一个 ui_theme，tag 撞了会被误判成「已经挂过」）。
+    """
+    def _now():
+        mod = sys.modules.get(main_module)
+        cls = getattr(mod, cls_name, None) if mod is not None else None
+        if cls is None:
+            return False
+        try:
+            return wrap_app_method(cls, make_wrapper, tag, attr=attr, log=log)
+        except Exception:
+            return False
+
+    ok = _now()
+    later = False
+    try:
+        mod = __import__(ui_module, fromlist=["_"])
+    except Exception:
+        mod = None
+    if mod is not None and not getattr(mod, ui_tag, False):
+        orig_apply = getattr(mod, ui_attr, None)
+        if callable(orig_apply):
+            def apply2(root, scale=1.0, *a, **k):
+                out = orig_apply(root, scale, *a, **k)
+                try:
+                    _now()
+                except Exception:
+                    pass
+                return out
+
+            apply2.__name__ = getattr(orig_apply, "__name__", ui_attr)
+            apply2.__doc__ = getattr(orig_apply, "__doc__", None)
+            setattr(mod, ui_attr, apply2)
+            setattr(mod, ui_tag, True)
+            later = True
+    return ok, later

@@ -1,0 +1,935 @@
+# -*- coding: utf-8 -*-
+"""logship.py —— 诊断包打包 + 日志回传（原 日志回传.py 的本体，2026-11-30 搬进来）。
+
+为什么搬到 rpa_replica/ 下
+--------------------------
+更新通道只发 `rpa_replica/*.py`（见 updater._allowed），根目录的 `日志回传.py`
+发不出去。日志通道要能随「一键更新」到别的电脑，本体必须住在这里；
+根目录 `日志回传.py` 只剩一个壳，双击/被 检查更新.pyw、自动巡检.pyw 调用时行为不变。
+
+用法（两种）
+------------
+1. 双击根目录 日志回传.py（或在「更新与日志」窗口里点「导出诊断包」）：
+   生成 <app>\logs\回传\诊断包-<机器名>-<时间>.zip，然后用微信/网盘/U 盘拿回来。
+2. 配好 config.json → logs.ship 之后，点「上传日志」：
+   - url   ：HTTP/HTTPS 地址（PUT 一个 zip；WebDAV 也能用，支持 basic 认证）
+   - smtp  ：邮件通道（跨网络的机器连不到本机接收端时用这个，附件就是诊断包）
+   - dir   ：网络盘/OneDrive/坚果云同步目录，直接把 zip 拷进去
+   配了几条走几条。
+
+包里有什么（只读，不改任何文件）
+--------------------------------
+    app-*.log（最近 N 天）、launcher.log、update-*.log、auto-*.log、batchship-*.log
+    批次记录.jsonl（每批一行：账号/岗位/确认数/停止原因/问题摘要）、最近批次.md
+    补丁戳.json、版本.json、progress.json（如果有）
+    跑批诊断-*.md（最近 5 份）
+    machine.txt（机器名/系统/Python/磁盘/屏幕/客户端窗口几何）
+    config.sanitized.json（**关键词和岗位方案只留条数，不留内容**）
+    accounts-summary.json（各账号的岗位/断点/额度摘要，不含候选人姓名）
+    _manifest.json（包里文件清单 + sha256，方便核对没被改）
+
+包里**没有**：简历库、简历投喂、招呼账本、config.json 原件、任何账号密码。
+"""
+import argparse
+import getpass
+import glob
+import hashlib
+import io
+import json
+import os
+import platform
+import re
+import shutil
+import smtplib
+import socket
+import sys
+import time
+import urllib.error
+import urllib.request
+import zipfile
+
+APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+def out_dir(appdir=None):
+    """诊断包放 <appdir>\\logs\\回传（跟着安装目录走，不写死本机路径）。"""
+    d = os.path.join(appdir or APP_ROOT, "logs", "回传")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+UA = "BossGreetLogship/1.0 (Windows NT 10.0; Win64; x64)"
+
+
+# ------------------------------------------------------------------ 配置
+def _preset_ship(appdir):
+    """安装器放的 update_preset.json 里的 logs.ship（读不到返回空）。
+
+    2026-12-04 现场：HUJUNTAO 的 config.json 被程序整份重写后只剩 greet/runtime 等
+    已知段，update/logs 两段没了；update_preset.json 还在，但 load_cfg 只读 config，
+    于是点「上传日志」直接弹「没配 logs.ship.url / logs.ship.dir」。这里把 preset
+    当兜底，不覆盖 config 里已有的值。
+    """
+    for p in (os.path.join(appdir, "update_preset.json"),
+              os.path.join(os.path.dirname(appdir), "update_preset.json")):
+        try:
+            with io.open(p, encoding="utf-8-sig") as f:
+                d = json.load(f)
+            s = ((d.get("logs") or {}).get("ship") or {})
+            if isinstance(s, dict) and s:
+                return s
+        except Exception:
+            continue
+    return {}
+
+
+# 静态更新镜像（GitHub raw / Gitee raw / 反代）只读，不能 PUT /ship。
+# 2026-12-07：公网加密镜像进了 update.sources，推导 /ship 时跳过它。
+_STATIC_HOSTS = ("github.com", "githubusercontent.com", "gitee.com",
+                 "ghproxy.net", "gh-proxy.com", "mirror.ghproxy.com",
+                 "gh.llkk.cc", "jsdelivr.net")
+
+
+def _is_static_mirror(url):
+    try:
+        import urllib.parse as _UP
+        host = (_UP.urlsplit(str(url)).hostname or "").lower()
+    except Exception:
+        return False
+    return any(host == h or host.endswith("." + h) for h in _STATIC_HOSTS)
+
+
+def load_cfg(appdir=None):
+    appdir = appdir or APP_ROOT
+    try:
+        with io.open(os.path.join(appdir, "config.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception:
+        cfg = {}
+    s = (cfg.get("logs") or {}).get("ship") or {}
+    s = dict(s) if isinstance(s, dict) else {}
+    preset = _preset_ship(appdir)
+    if preset:
+        # 只补 config 缺的/空的键；用户自己配过的地址、口令一个都不动。
+        for k, v in preset.items():
+            if k not in s or s.get(k) in (None, "", [], {}):
+                s[k] = v
+    # 2026-12-07：没配 logs.ship 时，按 update.sources 推 /ship（同一个中转端）。
+    # 现场（HUJUNTAO 2.16.08）点「问题上传」直接弹「请填 SMTP」——其实更新源是通的，
+    # 中转端已经能收 PUT /ship，只差地址。这里兜底推导，口令沿用 update.token。
+    # 2026-12-09：原来只在「完全没配 url/urls」时才推导。实机踩坑：config 里留着
+    # 换网段前的老 URL（192.168.1.165），PUT 先打老的 → 502，之后没有备选地址，
+    # 「导出诊断」永远失败。改成：不管配没配主地址，都把更新源推导出的 /ship 追加到
+    # 备选列表（去重、不覆盖用户自己的地址），主地址失败还能落到本机/LAN 中转端。
+    upd = cfg.get("update") if isinstance(cfg.get("update"), dict) else {}
+    ship_urls = []
+    for u in (upd.get("sources") or []):
+        u = str(u or "").strip().rstrip("/")
+        if not u or _is_static_mirror(u):
+            continue
+        if u.endswith("/update"):
+            u = u[:-len("/update")]
+        ship_urls.append(u + "/ship")
+    if ship_urls:
+        cur = s.get("urls")
+        cur = list(cur) if isinstance(cur, list) else []
+        have = set(str(x).strip() for x in cur)
+        for u in ship_urls:
+            if u not in have:
+                cur.append(u)
+                have.add(u)
+        s["urls"] = cur
+        if not s.get("token"):
+            s["token"] = str(upd.get("token") or "").strip()
+        if not s.get("method"):
+            s["method"] = "PUT"
+        if not s.get("timeout"):
+            s["timeout"] = 120
+    smtp = s.get("smtp") if isinstance(s.get("smtp"), dict) else {}
+    return {
+        "url": str(s.get("url") or "").strip(),
+        # 2026-11-30：主机名解析不了时按顺序换 IP；配几条试几条
+        "urls": [str(x).strip() for x in (s.get("urls") or [])
+                 if str(x).strip()],
+        "dir": str(s.get("dir") or "").strip(),
+        "method": str(s.get("method") or "PUT").strip().upper(),
+        "token": str(s.get("token") or "").strip(),
+        "user": str(s.get("user") or "").strip(),
+        "password": str(s.get("password") or ""),
+        # 2026-11-30：跨网络的机器连不到本机接收端，加一条邮件通道：
+        # 每天把诊断包当附件发到操作者邮箱，不依赖公网服务器/端口映射。
+        "smtp": smtp,
+        "keep_days": int(s.get("keep_days") or 30),
+        "include_config": bool(s.get("include_config")),
+        "timeout": float(s.get("timeout") or 60),
+    }
+
+
+
+# ------------------------------------------------------------------ 上传前脱敏
+# 2026-12-05 安全整改：诊断包里原来装的是原始日志和 scene 快照，里面有从 BOSS
+# 窗口读到的整屏文字（候选人姓名、公司、职位，可能还有聊天片段），而每批结束
+# 还会自动上传。这里加一层：中文串白名单 + 强规则打码 —— 结构全留、内容不外传。
+#
+# 顺序：先中文白名单（把不在白名单里的汉字串换成〔中文N字〕），再强规则
+# （手机/邮箱/令牌/凭据）。反过来会把占位符里的中文二次打码。
+_STRONG = (
+    (re.compile(r"github_pat_[A-Za-z0-9_]+"), "〔PAT〕"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}"), "〔令牌〕"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"), "〔令牌〕"),
+    (re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[A-Za-z0-9._\-]{12,}"),
+     r"\1〔令牌〕"),
+    (re.compile(r"(?i)(x-update-token\s*[:=]\s*)\S+"), r"\1〔口令〕"),
+    (re.compile(r"(://[^:/@\s]+:)[^@\s]+(@)"), r"\1〔凭据〕\2"),
+    (re.compile(r"(?i)((?:token|secret|password|passwd|pwd|api[_-]?key|授权码|口令)"
+                r"\s*[:=]\s*[\"']?)[^\s\"',;]{8,}"), r"\1〔已隐去〕"),
+    (re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"), "〔手机号〕"),
+    (re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]{2,}"), "〔邮箱〕"),
+    (re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)"), "〔证件号〕"),
+    (re.compile(r"(?<!\d)\d{16,19}(?!\d)"), "〔卡号〕"),
+    (re.compile(r"(?i)(微信|QQ)\s*[:：]?\s*[A-Za-z0-9_\-]{5,}"), r"\1〔已隐去〕"),
+)
+
+# 只认汉字；全角标点（：（）、。「」等）不算进中文串，原样留着当结构。
+_HANZI_CH = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_CJK_RUN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
+_TEXT_KEYS = ("texts", "text", "lines", "texts_all", "all_texts")
+_ALLOW_CACHE = {}
+
+# 结构单字：只放我们日志里当量词/序号用的字。故意不放「中上下左右大小多少」
+# 这类常用字，也不放「张天元目件套支份只台项」—— 它们在姓名/公司名里太常见，
+# 放了等于漏半个名字（第一版就漏了个「张」，2026-12-05 自测抓出来的）。
+_SINGLE_WORDS = frozenset(
+    "第步条字个次秒分时轮批页行列屏号版数度量率倍折类"
+)
+
+# BOSS 界面常用词 + 我们自己的日志说法（真正的候选人会出现在这里）
+_BASE_WORDS = frozenset("""
+推荐 最新 精选 筛选 不合适 打招呼 消息 更多 职位 公司 已沟通 立即沟通 简历 登录 扫码
+安全验证 今日沟通上限 沟通上限 首页 我的 搜索 城市 薪资 经验 学历 岗位 条件 关键词 状态
+正常 异常 卡死 未响应 白屏 树死 窗口 页面 列表 刷新 重启 恢复 兜底 闸门 自救 回岗 回推荐
+场景 更新 上传 下载 打包 导出 诊断 日志 批次 记录 账本 词表 阈值 次数 节奏 账号 机器 版本
+补丁 戳 构建 时间 秒 分钟 小时 天 轮 次 个 文件 目录 路径 源 中转 接收端 口令 令牌 签名
+清单 校验 失败 成功 跳过 完成 开始 结束 等待 超时 重试 上限 下限 间隔 冷却 预算 看门狗
+线程 进程 句柄 矩形 面积 坐标 文本 字数 条 数量 大小 字节 磁盘 内存 截图 剪贴板 按钮 标签
+输入框 弹窗 通知 提示 报错 原因 结果 结论 通过 拦截 拒绝 放行 停批 续跑 断点 差额 计划
+硬闸 岗位选择器 顶部 左侧 右侧 导航 锚点 元素 树 节点 名字 标题 候选 候选人 姓名 手机号
+邮箱 微信 聊天 会话 列表页 消息页 详情页 扫码页 验证页 登录页 客户端 主窗 守护 启动 关闭
+退出 重开 拉起 杀掉 进程名 图像 头像 滚动 翻页 下一页 上一页 加载中 暂无数据 网络 断开
+连接 代理 镜像 反代 直连 内网 外网 公网 局域网 本机 远程 缓存 暂存 应用 覆盖 安装 卸载
+备份 回滚 升级 降级 撤回 灰度 通道 稳定 测试 演练 真实 模拟 离线 在线 端到端 回归 验收
+终检 交付 文档 说明 脚本 工具 源码 补丁层 冻结 运行时 环境 开关 变量 配置 参数 默认值
+兼容 老版 新版 当前 之前 之后 现在 昨天 今天 明天 上次 本次 这次 那次 步 阶段 流程 环节
+动作 点击 双击 右键 左键 键盘 输入 粘贴 复制 剪切 全选 删除 确认 取消 确定 是否 正常值
+重启闸 日志回传 批次记录 岗位不在 先自救 再重启 窗口化 拖小 铺满 整屏 读字 可读 稳住
+回来了 回来 认出 接上 衔接 卡住 停住 不动 没动 零日志 刷不出 新人 整只 不掉 掉登录 点树
+最右 屏上 读出 行字 聊天内容 直聘 岗位词表 打招呼语 招呼语 每日上限 已读 未读
+""".split())
+
+
+def _allow_words(appdir=None):
+    """白名单 = 内置界面词 + 结构单字 + 本机自己源码里出现过的中文短语。
+
+    候选人的名字不会出现在我们自己的源码里，所以这样既保住排查价值又不外传。
+    """
+    key = appdir or APP_ROOT
+    hit = _ALLOW_CACHE.get(key)
+    if hit:
+        return hit
+    words = set(w for w in _BASE_WORDS if len(w) >= 2)
+    try:
+        for root, dirs, files in os.walk(key):
+            dirs[:] = [d for d in dirs if d not in (
+                "logs", "__pycache__", ".update", "备份", "temp", "data",
+                "简历库", "简历投喂", "runtime")]
+            for fn in files:
+                if not fn.endswith((".py", ".pyw")) or ".bak" in fn:
+                    continue
+                try:
+                    t = io.open(os.path.join(root, fn), encoding="utf-8",
+                                errors="replace").read()
+                except Exception:
+                    continue
+                for m in _CJK_RUN.finditer(t):
+                    w = m.group(0)
+                    if 2 <= len(w) <= 12:
+                        words.add(w)
+    except Exception:
+        pass
+    mx = max([len(w) for w in words] or [2])
+    words |= set(_SINGLE_WORDS)
+    _ALLOW_CACHE[key] = (words, min(mx, 12))
+    return _ALLOW_CACHE[key]
+
+
+def _mask_run(run, allow, maxlen):
+    res = []
+    i = 0
+    n = len(run)
+    masked = 0
+    while i < n:
+        hit = None
+        for L in range(min(maxlen, n - i), 0, -1):     # 一直试到 1 字
+            if run[i:i + L] in allow:
+                hit = run[i:i + L]
+                break
+        if hit:
+            if masked:
+                res.append("〔中文%d字〕" % masked)
+                masked = 0
+            res.append(hit)
+            i += len(hit)
+        else:
+            masked += 1
+            i += 1
+    if masked:
+        res.append("〔中文%d字〕" % masked)
+    return "".join(res)
+
+
+def redact_text(s, allow=None, maxlen=12):
+    """一行文本脱敏：先把不在白名单里的汉字串换掉，再上强规则。"""
+    if not s:
+        return s
+    if allow is None:
+        allow, maxlen = _allow_words()
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if not _HANZI_CH.match(s[i]):
+            out.append(s[i])
+            i += 1
+            continue
+        j = i
+        while j < n and _HANZI_CH.match(s[j]):
+            j += 1
+        out.append(_mask_run(s[i:j], allow, maxlen))
+        i = j
+    s = "".join(out)
+    for rx, rp in _STRONG:
+        s = rx.sub(rp, s)
+    return s
+
+
+def _redact_obj(o, allow, maxlen, depth=0):
+    if depth > 6:
+        return "〔太深〕"
+    if isinstance(o, dict):
+        out = {}
+        for k, v in o.items():
+            if isinstance(v, list) and str(k) in _TEXT_KEYS:
+                joined = "\n".join(str(x) for x in v[:400]
+                                    if isinstance(x, (str, int, float)))
+                out[str(k) + "_n"] = len(v)
+                out[str(k) + "_sha1"] = hashlib.sha1(
+                    joined.encode("utf-8", "replace")).hexdigest()[:12]
+                continue
+            out[k] = _redact_obj(v, allow, maxlen, depth + 1)
+        return out
+    if isinstance(o, list):
+        return [_redact_obj(x, allow, maxlen, depth + 1) for x in o[:200]]
+    if isinstance(o, str):
+        return redact_text(o, allow, maxlen)
+    return o
+
+
+def redact_bytes(rel, data, appdir=None):
+    """按文件名挑脱敏方式；二进制原样返回。"""
+    allow, maxlen = _allow_words(appdir)
+    name = str(rel).rsplit("/", 1)[-1].lower()
+    try:
+        if name.endswith(".jsonl"):
+            lines = []
+            for line in data.decode("utf-8", "replace").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    o = json.loads(line)
+                    lines.append(json.dumps(_redact_obj(o, allow, maxlen),
+                                            ensure_ascii=False))
+                except Exception:
+                    lines.append(redact_text(line, allow, maxlen))
+            return ("\n".join(lines) + "\n").encode("utf-8")
+        if name.endswith(".json"):
+            try:
+                o = json.loads(data.decode("utf-8", "replace"))
+                return json.dumps(_redact_obj(o, allow, maxlen),
+                                  ensure_ascii=False, indent=1).encode("utf-8")
+            except Exception:
+                return redact_text(data.decode("utf-8", "replace"),
+                                   allow, maxlen).encode("utf-8")
+        if name.endswith((".log", ".md", ".txt", ".csv")):
+            return redact_text(data.decode("utf-8", "replace"),
+                               allow, maxlen).encode("utf-8")
+    except Exception:
+        return data
+    return data
+
+
+# ------------------------------------------------------------------ 收集
+def _machine_txt(appdir):
+    lines = ["机器名: %s" % socket.gethostname(),
+             "用户: %s" % getpass.getuser(),
+             "系统: %s %s (%s)" % (platform.system(), platform.release(),
+                                   platform.version()),
+             "Python: %s" % sys.version.replace("\n", " "),
+             "时间: %s" % time.strftime("%Y-%m-%d %H:%M:%S"),
+             "安装目录: %s" % appdir]
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        lines.append("屏幕: %dx%d" % (u.GetSystemMetrics(0), u.GetSystemMetrics(1)))
+        # 客户端窗口几何（诊断「坐标点偏了」时最关键的一行）
+        try:
+            sys.path.insert(0, appdir)
+            from rpa_replica import winfix, geokeep
+            h = int(winfix._best_window() or 0)
+            if h:
+                lines.append("客户端主窗: hwnd=%s rect=%s zoomed=%s"
+                             % (h, geokeep._fmt(geokeep._rect(h)),
+                                bool(u.IsZoomed(h))))
+        except Exception as exc:
+            lines.append("客户端几何读不到: %s" % exc)
+    except Exception:
+        pass
+    try:
+        t = shutil.disk_usage(appdir)
+        lines.append("磁盘: 总 %.1f GB / 剩 %.1f GB"
+                     % (t.total / 1073741824.0, t.free / 1073741824.0))
+    except Exception:
+        pass
+    return "\n".join(lines) + "\n"
+
+
+def _redact(d):
+    """配置里回传口令/邮箱授权码一律隐去 —— 诊断包会被上传/发邮件。"""
+    if not isinstance(d, dict):
+        return d
+    out = {}
+    for k, v in d.items():
+        lk = str(k).lower()
+        if lk in ("token", "password", "token_bearer", "secret", "app_password",
+                  "blob_key"):
+            out[k] = "（已隐去）" if v else ""
+        elif lk == "smtp" and isinstance(v, dict):
+            out[k] = _redact(v)
+        elif isinstance(v, dict):
+            out[k] = _redact(v)
+        else:
+            out[k] = v
+    return out
+
+
+def _sanitized_cfg(appdir):
+    """把 config.json 洗一遍：关键词/岗位方案只留条数，路径保留（排查要用）。"""
+    try:
+        with io.open(os.path.join(appdir, "config.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception as exc:
+        return {"error": "config.json 读不了：%s" % exc}
+    g = cfg.get("greet") or {}
+    KW = ("post_profiles", "keywords_must", "keywords_any", "keywords_bonus",
+          "keywords_avoid", "post_names")
+    out = {"update": _redact(cfg.get("update")),
+           "runtime": cfg.get("runtime"),
+           "logs": _redact(cfg.get("logs")), "greet": {}}
+    for k, v in g.items():
+        if k not in KW:
+            out["greet"][k] = v
+        elif isinstance(v, list):
+            # 词表/岗位名单：只留条数（诊断「筛出来几个人」够用了）
+            out["greet"][k] = "%d 条（内容已隐去）" % len(v)
+    profs = g.get("post_profiles") or {}
+    out["profiles"] = {}
+    for name, p in profs.items():
+        if not isinstance(p, dict):
+            continue
+        item = {}
+        for k, v in p.items():
+            if isinstance(v, list):
+                item[k] = "%d 条（内容已隐去）" % len(v)
+            elif isinstance(v, str) and k.startswith("keyword"):
+                item[k] = "（已隐去）"
+            else:
+                item[k] = v
+        out["profiles"][name] = item
+    out["_note"] = "关键词与岗位词表内容已隐去，只保留条数；config.json 原件不在包里"
+    return out
+
+
+def _accounts_summary(appdir):
+    """各账号的断点/额度摘要（只留岗位名与计数，不带候选人姓名/账本明细）。
+
+    多账号共用一台机时，远程最常问的是「A 和 B 各自的岗位、断点、额度有没有串」。
+    """
+    root = os.path.join(appdir, "logs", "accounts")
+    out = {"_note": "只含岗位名/计数/额度，不含候选人姓名与账本明细", "accounts": {}}
+    prof = {}
+    try:
+        with io.open(os.path.join(root, "quota_profiles.json"), encoding="utf-8") as f:
+            d = json.load(f)
+        prof = (d.get("accounts") if isinstance(d.get("accounts"), dict) else d) \
+            if isinstance(d, dict) else {}
+    except Exception:
+        prof = {}
+    if not os.path.isdir(root):
+        return out
+    for name in sorted(os.listdir(root)):
+        d = os.path.join(root, name)
+        if not os.path.isdir(d):
+            continue
+        item = {"quota_profile": prof.get(name) or None}
+        try:
+            with io.open(os.path.join(d, "progress.json"), encoding="utf-8") as f:
+                p = json.load(f)
+            item["progress"] = {
+                "status": p.get("status"), "updated_at": p.get("updated_at"),
+                "stop_reason": p.get("stop_reason"),
+                "posts": [{"post": r.get("post") or r.get("name"),
+                           "done": r.get("done"), "status": r.get("status")}
+                          for r in (p.get("posts") or []) if isinstance(r, dict)],
+            }
+        except Exception:
+            item["progress"] = None
+        try:
+            with io.open(os.path.join(d, "posts.json"), encoding="utf-8") as f:
+                item["posts_snapshot"] = json.load(f)
+        except Exception:
+            pass
+        item["has_relax"] = os.path.isfile(os.path.join(d, "放宽状态.json"))
+        item["quota_txt"] = sorted(x for x in os.listdir(d) if x.startswith("quota_"))
+        out["accounts"][name] = item
+    return out
+
+
+def _recent(folder, patterns, days, limit=None):
+    cutoff = time.time() - max(1, days) * 86400
+    out = []
+    for pat in patterns:
+        for p in glob.glob(os.path.join(folder, pat)):
+            try:
+                if os.path.getmtime(p) >= cutoff:
+                    out.append(p)
+            except Exception:
+                continue
+    out.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    return out[:limit] if limit else out
+
+
+def build_package(appdir=None, days=None, log=print):
+    """打诊断包，返回 zip 路径。"""
+    appdir = appdir or APP_ROOT
+    cfg = load_cfg(appdir)
+    days = int(days or 7)
+    logs = os.path.join(appdir, "logs")
+    od = out_dir(appdir)
+    host = socket.gethostname()
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    zp = os.path.join(od, "诊断包-%s-%s.zip" % (host, ts))
+
+    picked = []
+    if os.path.isdir(logs):
+        picked += _recent(logs, ["app-*.log", "launcher.log", "update-*.log",
+                                 "auto-*.log", "batchship-*.log"], days)
+        picked += _recent(logs, ["跑批诊断-*.md", "最近批次.md"], days, limit=5)
+        # 2026-12-04：卡死现场（stallwatch 的 JSON）+ 健康/场景账，自动回传也带上；
+        # 以前只有主日志，卡住时的线程帧/客户端 RSS 全丢了。
+        picked += _recent(logs, ["卡死-*.json"], days, limit=5)
+        picked += _recent(logs, ["健康.jsonl", "scene-*.jsonl",
+                                 "intrusive-*.jsonl"], days, limit=6)
+        for name in ("补丁戳.json", "progress.json", "巡检状态.json", "批次记录.jsonl",
+                     # 2026-12-01：年龄滑杆换招后的现场、体检拦截原因 —— 排障第一手证据
+                     "年龄滑杆诊断-最新.json", "体检没过-最新.txt"):
+            p = os.path.join(logs, name)
+            if os.path.isfile(p):
+                picked.append(p)
+    for name in ("版本.json",):
+        p = os.path.join(appdir, name)
+        if os.path.isfile(p):
+            picked.append(p)
+    if cfg["include_config"]:
+        # 2026-12-05 安全整改：config.json 原件里有真口令/令牌，绝不进包；
+        # 只放下面已经洗过的 config.sanitized.json。
+        log("[日志回传] include_config=true 已忽略：config.json 原件不进包"
+            "（只放 config.sanitized.json）")
+
+    man = {"machine": host, "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+           "appdir": appdir, "days": days, "files": [],
+           "redacted": "2026-12-05 强规则 + 中文白名单；texts 只留条数与哈希"}
+    with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
+        for p in picked:
+            try:
+                rel = os.path.relpath(p, appdir).replace("\\", "/")
+                data = open(p, "rb").read()
+                # 2026-12-05：上传前脱敏（结构全留，姓名/公司/聊天内容不外传）
+                data = redact_bytes(rel, data, appdir)
+                z.writestr(rel, data)
+                man["files"].append({"path": rel, "size": len(data),
+                                     "sha256": hashlib.sha256(data).hexdigest()})
+            except Exception as exc:
+                log("[日志回传] 跳过 %s：%s" % (p, exc))
+        z.writestr("machine.txt", _machine_txt(appdir))
+        z.writestr("config.sanitized.json",
+                   json.dumps(_sanitized_cfg(appdir), ensure_ascii=False, indent=1))
+        try:
+            z.writestr("accounts-summary.json",
+                       json.dumps(_accounts_summary(appdir), ensure_ascii=False, indent=1))
+        except Exception as exc:
+            log("[日志回传] 账号摘要没进去（不影响其余文件）：%s" % exc)
+        z.writestr("_manifest.json", json.dumps(man, ensure_ascii=False, indent=1))
+    log("[日志回传] 打好：%s（%d 个文件，%.1f KB）"
+        % (zp, len(man["files"]) + 3, os.path.getsize(zp) / 1024.0))
+    return zp
+
+
+# ------------------------------------------------------------------ 上传
+def _zip_facts(zp):
+    """从包里读版本/补丁/机器名，给邮件标题和正文用（读不到就空着）。"""
+    out = {"version": "", "build": 0, "patch_stamp": "", "patches": 0,
+           "machine": socket.gethostname()}
+    try:
+        with zipfile.ZipFile(zp) as z:
+            names = set(z.namelist())
+            if "版本.json" in names:
+                d = json.loads(z.read("版本.json").decode("utf-8", "replace"))
+                out["version"] = str(d.get("version") or "")
+                out["build"] = int(d.get("build") or 0)
+                out["patch_stamp"] = str(d.get("patch_stamp") or "")
+                out["patches"] = int(d.get("patches") or 0)
+            if "logs/补丁戳.json" in names:
+                d = json.loads(z.read("logs/补丁戳.json").decode("utf-8", "replace"))
+                out["patches"] = int(d.get("patches_ok") or out["patches"] or 0)
+                out["patch_stamp"] = str(d.get("short") or out["patch_stamp"] or "")
+    except Exception:
+        pass
+    return out
+
+
+def _send_mail(zp, smtp, log=print):
+    """把诊断包当附件发邮件。返回 True/False，不抛。
+
+    config.json → logs.ship.smtp：
+        {"host":"smtp.qq.com","port":465,"ssl":true,"user":"你@qq.com",
+         "password":"邮箱授权码","to":"你@qq.com","subject":"[BOSS日志]"}
+    """
+    from email.message import EmailMessage
+    smtp = smtp if isinstance(smtp, dict) else {}
+    host = str(smtp.get("host") or "").strip()
+    to = str(smtp.get("to") or "").strip()
+    if not host or not to:
+        return False
+    port = int(smtp.get("port") or 465)
+    use_ssl = bool(smtp.get("ssl", port == 465))
+    starttls = bool(smtp.get("starttls", port == 587))
+    user = str(smtp.get("user") or "").strip()
+    password = str(smtp.get("password") or "")
+    sender = str(smtp.get("sender") or user or "").strip()
+    rcpts = [x.strip() for x in to.replace(";", ",").split(",") if x.strip()]
+    if not sender or not rcpts:
+        log("[日志回传] 邮件配置不全（sender/to），跳过")
+        return False
+    facts = _zip_facts(zp)
+    prefix = str(smtp.get("subject") or "[BOSS日志]").strip()
+    ver = ("v%s" % facts["version"]) if facts["version"] else "无版本记录"
+    subj = "%s %s %s build %s %s" % (prefix, facts["machine"], ver,
+                                     facts["build"], time.strftime("%Y-%m-%d"))
+    body = "\n".join([
+        "机器名：%s" % facts["machine"],
+        "版本：%s（build %s）" % (ver, facts["build"]),
+        "补丁：%s 个 / 戳 %s" % (facts["patches"], facts["patch_stamp"] or "无"),
+        "生成时间：%s" % time.strftime("%Y-%m-%d %H:%M:%S"),
+        "包大小：%.1f KB" % (os.path.getsize(zp) / 1024.0),
+        "",
+        "附件是诊断包，解压后先看 machine.txt 和 _manifest.json。",
+        "包里没有简历库、招呼账本、config.json 原件；关键词只留条数。",
+    ]) + "\n"
+    msg = EmailMessage()
+    msg["Subject"] = subj
+    msg["From"] = sender
+    msg["To"] = ", ".join(rcpts)
+    msg.set_content(body)
+    try:
+        with open(zp, "rb") as f:
+            data = f.read()
+        msg.add_attachment(data, maintype="application", subtype="zip",
+                           filename=os.path.basename(zp))
+    except Exception as exc:
+        log("[日志回传] 读包失败，邮件没发：%s" % exc)
+        return False
+    tmo = float(smtp.get("timeout") or 60)
+    srv = None
+    try:
+        if use_ssl:
+            srv = smtplib.SMTP_SSL(host, port, timeout=tmo)
+        else:
+            srv = smtplib.SMTP(host, port, timeout=tmo)
+            if starttls:
+                srv.starttls()
+        srv.ehlo()
+        if user:
+            srv.login(user, password)
+        srv.send_message(msg, from_addr=sender, to_addrs=rcpts)
+        log("[日志回传] 邮件已发：%s → %s" % (subj, ", ".join(rcpts)))
+        return True
+    except Exception as exc:
+        log("[日志回传] 邮件发送失败：%s" % exc)
+        return False
+    finally:
+        try:
+            if srv is not None:
+                srv.quit()
+        except Exception:
+            pass
+
+
+# ------------------------------------------------------------------ 自动上传总闸
+# 2026-12-05 安全整改：自动上传默认关，要传就点主界面「导出诊断」。
+# 根目录 自动巡检.pyw 不在更新通道里（通道只发 rpa_replica/*.py），改不了它，
+# 所以在这里按调用栈认人：巡检 / 每批 / 退出时触发的算「自动」，一律先过闸。
+_AUTO_CALLERS = ("自动巡检", "batchship", "telemetry")
+
+
+def _called_by_auto():
+    try:
+        import inspect
+        for fr in inspect.stack()[1:14]:
+            fn = os.path.basename(fr.filename or "")
+            if any(k in fn for k in _AUTO_CALLERS):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _auto_upload_on(appdir=None):
+    """logs.ship.auto_upload（默认 false）或 BOSS_LOG_AUTO=1 才放行自动上传。"""
+    v = os.environ.get("BOSS_LOG_AUTO", "").strip().lower()
+    if v in ("1", "true", "on", "yes"):
+        return True
+    if v in ("0", "false", "off", "no"):
+        return False
+    try:
+        d = json.load(io.open(os.path.join(appdir or APP_ROOT, "config.json"),
+                              encoding="utf-8"))
+        return bool(((d.get("logs") or {}).get("ship") or {}).get("auto_upload",
+                                                                 False))
+    except Exception:
+        return False
+
+
+def upload(zp, cfg=None, log=print, appdir=None, auto=None):
+    """先 HTTP 上传，再发邮件，再拷到配置的目录；配了几条走几条。
+
+    auto=None 时按调用栈判断：巡检/每批/退出触发的算自动上传，默认关。
+    操作者点「导出诊断」或脚本直接调用不受影响。
+    """
+    if auto is None:
+        auto = _called_by_auto()
+    if auto and not _auto_upload_on(appdir):
+        log("[日志回传] 自动上传默认关（2026-12-05）：包留在本地 %s；"
+            "要传就点主界面「导出诊断」，或 logs.ship.auto_upload=true / "
+            "BOSS_LOG_AUTO=1" % zp)
+        return False
+    cfg = cfg or load_cfg(appdir)
+    cfg = dict({"url": "", "dir": "", "method": "PUT", "token": "", "user": "",
+                "password": "", "smtp": {}, "keep_days": 30,
+                "include_config": False, "timeout": 60}, **cfg)     # 传进来的半截配置也能用
+    did = False
+    urls = []
+    for u in [cfg.get("url")] + list(cfg.get("urls") or []):
+        u = str(u or "").strip()
+        if u and u not in urls:
+            urls.append(u)
+    if urls:
+        import urllib.parse
+        try:
+            data = open(zp, "rb").read()
+        except Exception as exc:
+            data = None
+            log("[日志回传] 读包失败：%s" % exc)
+        name = os.path.basename(zp)
+        for url in urls:
+            if data is None:
+                break
+            try:
+                base = url.rstrip("/")
+                # 文件名带中文：URL 里必须百分号编码，否则 urllib 直接抛
+                # UnicodeEncodeError（这条是 U25 实测踩出来的）
+                target = base + "/" + urllib.parse.quote(name)
+                req = urllib.request.Request(target, data=data, method=cfg["method"])
+                req.add_header("User-Agent", UA)
+                req.add_header("Content-Type", "application/zip")
+                req.add_header("Content-Disposition",
+                               "attachment; filename*=UTF-8''" + urllib.parse.quote(name))
+                # 2026-12-04：主机按机器名/IP 禁用客户端时，上传也要能认出来。
+                # 头只能是 latin-1，中文机器名百分号编码。
+                req.add_header("X-Machine",
+                               urllib.parse.quote(socket.gethostname(), safe=""))
+                if cfg["token"]:
+                    req.add_header("X-Update-Token", cfg["token"])
+                if cfg["user"]:
+                    import base64
+                    raw = ("%s:%s" % (cfg["user"], cfg["password"])).encode("utf-8")
+                    req.add_header("Authorization", "Basic " + base64.b64encode(raw).decode())
+                with urllib.request.urlopen(req, timeout=cfg["timeout"]) as r:
+                    code = getattr(r, "status", 200)
+                log("[日志回传] 已上传：%s（HTTP %s）" % (target, code))
+                did = True
+                break
+            except Exception as exc:
+                log("[日志回传] 上传失败（%s）：%s" % (url, exc))
+    if cfg.get("smtp"):
+        if _send_mail(zp, cfg["smtp"], log=log):
+            did = True
+    d = cfg["dir"]
+    if d:
+        try:
+            os.makedirs(d, exist_ok=True)
+            dst = os.path.join(d, os.path.basename(zp))
+            shutil.copy2(zp, dst)
+            log("[日志回传] 已拷到：%s" % dst)
+            did = True
+        except Exception as exc:
+            log("[日志回传] 拷到目录失败：%s" % exc)
+    if not did:
+        if urls or d or cfg.get("smtp"):
+            log("[日志回传] 上传/邮件/拷贝都没成功，包留在本地：%s" % zp)
+            if not cfg.get("smtp"):
+                # 2026-11-30：跨网络的机器连不到本机接收端，只有 SMTP 一条路
+                log("[日志回传] 提示：这台机器不在发布机局域网里？双击「配置跨网络」填 "
+                    "SMTP 授权码后，每批日志会自动走邮件；包已留在本地，也可以先拷走。")
+        else:
+            log("[日志回传] 没配 logs.ship.url / smtp / dir，包留在本地：%s" % zp)
+            log("[日志回传] 提示：同局域网 → 双击「配置跨网络」点「立即巡检一次」写入默认地址；"
+                "跨网络 → 填 SMTP 授权码。")
+    return did
+
+
+def prune(cfg=None, log=print, appdir=None):
+    cfg = cfg or load_cfg(appdir)
+    keep = max(1, int(cfg["keep_days"]))
+    cutoff = time.time() - keep * 86400
+    n = 0
+    for p in glob.glob(os.path.join(out_dir(appdir), "诊断包-*.zip")):
+        try:
+            if os.path.getmtime(p) < cutoff:
+                os.remove(p)
+                n += 1
+        except Exception:
+            pass
+    if n:
+        log("[日志回传] 清掉 %d 个超过 %d 天的旧包" % (n, keep))
+    return n
+
+
+def _mb(title, text, icon=0x40):
+    """弹一个框；自测/无人值守时 BOSS_NO_MB=1 跳过。"""
+    if os.environ.get("BOSS_NO_MB"):
+        return
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, text, title, icon)
+    except Exception:
+        pass
+
+
+def _brief(appdir=None):
+    """弹框用的几行摘要：版本、补丁戳、年龄滑杆最近一次结果。"""
+    appdir = appdir or APP_ROOT
+    out = []
+    try:
+        v = json.load(io.open(os.path.join(appdir, "版本.json"), encoding="utf-8"))
+        out.append("版本 %s / build %s / 戳 %s"
+                   % (v.get("version"), v.get("build"), v.get("patch_stamp")))
+    except Exception:
+        pass
+    try:
+        p = json.load(io.open(os.path.join(appdir, "logs", "补丁戳.json"),
+                              encoding="utf-8"))
+        out.append("补丁 %s/%s · 最新改动 %s"
+                   % (p.get("patches_ok"), p.get("patches_total"),
+                      p.get("newest_change")))
+    except Exception:
+        pass
+    try:
+        d = json.load(io.open(os.path.join(appdir, "logs",
+                                           "年龄滑杆诊断-最新.json"),
+                              encoding="utf-8"))
+        out.append("年龄滑杆 %s：%s" % (d.get("result"), d.get("why") or ""))
+    except Exception:
+        pass
+    return out
+
+
+def gui_upload(appdir=None, days=3):
+    """双击「日志回传/问题上传」时的单键流程：打包 → 上传/邮件/拷贝 → 弹框说结果。
+
+    2026-12-01：被控机和发布机不在一个局域网、入站端口也调不了，所以让被控机
+    主动把诊断包发出去（SMTP 邮件 / 配置的上传地址 / 本地目录），这边用 IMAP
+    拉回来。这一步只负责「发出去」，不碰账号、验证码、登录态。
+    """
+    appdir = appdir or APP_ROOT
+    lines, zp, ok = [], None, False
+    try:
+        zp = build_package(appdir, days, log=lines.append)
+    except Exception as exc:
+        lines.append("打包失败：%s" % exc)
+    if zp:
+        try:
+            ok = bool(upload(zp, log=lines.append, appdir=appdir))
+        except Exception as exc:
+            lines.append("上传出错：%s" % exc)
+        try:
+            prune(log=lambda m: None, appdir=appdir)
+        except Exception:
+            pass
+    body = ["问题上传%s" % ("完成" if ok else "没传出去")]
+    if zp:
+        body.append("诊断包：%s" % os.path.basename(zp))
+    body.extend(_brief(appdir))
+    body.append("")
+    if ok:
+        body.append("已按配置发出（邮箱 / 上传地址 / 目录）。")
+    else:
+        body.append("包留在本机：%s" % (zp or "(打包失败)"))
+        body.append("先双击「配置跨网络」填 SMTP（host/端口/账号/授权码/收件人），"
+                    "再点一次。")
+    text = "\n".join(body)
+    try:
+        p = os.path.join(appdir, "logs", "回传结果-最新.txt")
+        io.open(p, "w", encoding="utf-8").write(
+            "\n".join([time.strftime("%Y-%m-%d %H:%M:%S")] + body
+                      + ["", "--- 过程 ---"] + lines))
+    except Exception:
+        pass
+    _mb("问题上传", text, 0x40 if ok else 0x30)
+    return 0 if ok else 1
+
+
+def main(argv=None):
+    if argv is None and len(sys.argv) <= 1:
+        # 双击（无参数）= 问题上传：打包 + 发出去 + 一个框说结果
+        return gui_upload()
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--app", default=APP_ROOT)
+    ap.add_argument("--days", type=int, default=7)
+    ap.add_argument("--upload", action="store_true", help="打完就上传/拷贝")
+    ap.add_argument("--no-prune", action="store_true")
+    a = ap.parse_args(argv)
+    zp = build_package(a.app, a.days, log=print)
+    ok = True
+    if a.upload:
+        ok = upload(zp, log=print, appdir=a.app)
+    if not a.no_prune:
+        prune(log=print, appdir=a.app)
+    print(zp)
+    # 配了接收端但没传上去，退出码必须非 0：不然脚本/任务计划看不出失败
+    return 0 if (ok or not a.upload) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

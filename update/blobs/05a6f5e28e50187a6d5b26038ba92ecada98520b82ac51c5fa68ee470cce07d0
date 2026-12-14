@@ -1,0 +1,258 @@
+# -*- coding: utf-8 -*-
+"""filterpos.py —— 筛选抽屉按「实际位置」解析，不再假设标签列宽（2026-12-03）。
+
+现场
+----
+操作者原话：「每个岗位的筛选条件还不一样」「大部分是一样的，但是他们的位置
+可能有改变」。反汇编 `filter_ui.parse`（以及 clickxy 的锚定版）查实：
+
+    left      = 各行的最左 x（标签列）
+    label_max = left + LABEL_COL_W      # ← LABEL_COL_W 写死 120
+    x <= label_max  → 当小节名
+    x >  label_max  → 当选项
+
+120 是 2K 大窗量出来的。换 1920/1280 窗、DPI 不同、BOSS 改版把标签列压窄，
+选项列就可能落在 left+120 以内 —— 于是「不限 / 本科 / 3-5年」全被当成小节名，
+parse 返回一堆空小节，pick 一项都找不到，日志里就是「勾中 0 项 / 生效 0 条」。
+同一份方案，窗口位置/宽度一变，结果就变，正是操作者说的「位置可能有改变」。
+
+做法（只改解析，不碰词表/阈值/判定/点击节奏）
+--------------------------------------------
+包住 `filter_ui.parse`：
+  1. 先跑原解析（含 clickxy 的锚定版）；
+  2. 结果自相矛盾（小节不少，但选项总数 < 10 且空小节过半）才动手 ——
+     正常布局、抽屉滚到一半都原样放行，一个字节不改；
+  3. 按实际坐标重新算两列：标签列 = 最左的高频 x，选项列 = 它右边最近的
+     高频 x（都不写死），再按「标签行 → 下一标签行」切小节；
+  4. 重解析成功就用它，并记一行 `[筛选位置] ... 标签列 x=… 选项列 x=…`；
+     失败就原样返回，不影响原流程。
+另把 `_find_opt` 的空白归一化补齐（含全角空格/制表符），只加不删。
+
+开关：`BOSS_FILTERPOS=0` 关掉。回滚：`bootstrap.PATCHES` 删 "filterpos"。
+"""
+import os
+import re
+from collections import Counter, OrderedDict
+
+_MUST = ("学历要求", "经验要求", "薪资待遇", "求职状态", "活跃度")
+
+
+def _on():
+    return str(os.environ.get("BOSS_FILTERPOS", "1")).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _bad(cat):
+    """解析结果像不像坏的。
+
+    三类信号（都只看「结构自相矛盾」，不猜业务）：
+      1) 小节很少但选项一大堆 —— 标签列被漏掉，选项自己当了大节；
+      2) 关键小节名一个都没有 —— 标签列整列被漏掉；
+      3) 小节不少，但选项总数 <10 且空小节过半 —— 选项被当成了小节名。
+    抽屉滚到一半本来就会少小节，这时会多跑一次重解析，但重解析同样缺小节，
+    不会替换结果，也不刷日志。
+    """
+    if not isinstance(cat, dict):
+        return True
+    total = 0
+    empty = 0
+    for v in cat.values():
+        try:
+            n = len(v)
+        except Exception:
+            n = 0
+        total += n
+        if not n:
+            empty += 1
+    if len(cat) < 4:
+        return total > 8
+    if not any(k in cat for k in _MUST):
+        return True
+    return total < 10 and empty * 2 > len(cat)
+
+
+def _title_anchor(fu, main):
+    """返回 (document, (x_min, y_min))；锚不到时 y_min/x_min 为 None。"""
+    d = fu.doc(main)
+    if d is None:
+        return None, None
+    for c in getattr(d, "children", None) or []:
+        try:
+            if (c.control_type == "Text"
+                    and (c.name or "").strip() == "筛选条件"):
+                r = c.rect
+                return d, (float(r[0]) - 40.0, float(r[1]) - 30.0)
+        except Exception:
+            continue
+    return d, None
+
+
+def _entries(fu, d, x_min, y_min):
+    out = []
+    for c in getattr(d, "children", None) or []:
+        try:
+            if c.control_type != "Text":
+                continue
+            nm = (c.name or "").strip()
+            r = c.rect
+        except Exception:
+            continue
+        if not nm or r[2] <= r[0] or r[3] <= r[1]:
+            continue
+        if r[1] < y_min or r[0] < x_min:
+            continue
+        if fu._is_glyph(nm) or nm in fu.SKIP_NAMES or nm.startswith("*"):
+            continue
+        out.append((nm, r))
+    return out
+
+
+def _cols(entries):
+    """按实际坐标找标签列 / 选项列；找不到返回 None。"""
+    cnt = Counter()
+    for _nm, r in entries:
+        cnt[int(round(float(r[0]) / 2.0)) * 2] += 1
+    if not cnt:
+        return None
+    # 小节少（如只有一行「性别[单选]」）时不能要求 3 次出现，否则永远找不到列
+    min_label = 3 if len(entries) >= 12 else 1
+    min_opt = 2 if len(entries) >= 12 else 1
+    freq = [(x, n) for x, n in cnt.items() if n >= min_label]
+    if not freq:
+        return None
+    label_x = min(x for x, _n in freq)          # 标签列在最左
+    right = sorted(x for x, n in cnt.items()
+                   if x > label_x + 24 and n >= min_opt)
+    if not right:
+        return None
+    option_x = right[0]                          # 右边最近的高频列 = 选项列
+    gap = option_x - label_x
+    if not (40 <= gap <= 800):
+        return None
+    return label_x, option_x
+
+
+def _parse_layout(entries, label_x, option_x, singles=None):
+    """标签行 → 下一标签行；落在选项列的文字算这一节的选项。"""
+    tol = 6
+    labels = [i for i, (_nm, r) in enumerate(entries)
+              if abs(float(r[0]) - label_x) <= tol]
+    if not labels:
+        return None
+    out = OrderedDict()
+    for k, idx in enumerate(labels):
+        name = entries[idx][0]
+        if singles is not None and "[单选]" in name:
+            singles.add(re.sub(r"\[.*?\]\s*$", "", name).strip())
+        name = re.sub(r"\[.*?\]\s*$", "", name).strip()
+        end = labels[k + 1] if k + 1 < len(labels) else len(entries)
+        opts = OrderedDict()
+        for j in range(idx + 1, end):
+            nm, r = entries[j]
+            if float(r[0]) >= option_x - tol:
+                opts[nm] = r
+        out[name] = opts
+    return out
+
+
+def _win_rect(main):
+    try:
+        import ctypes
+        from ctypes import wintypes
+        r = wintypes.RECT()
+        if ctypes.windll.user32.GetWindowRect(int(main), ctypes.byref(r)):
+            return (int(r.left), int(r.top), int(r.right), int(r.bottom))
+    except Exception:
+        pass
+    return None
+
+
+def _norm(s):
+    return re.sub(r"[\s\u3000]+", "", str(s))
+
+
+def _install_parse(fu, log):
+    if getattr(fu, "_filterpos_parse", False):
+        return False
+    orig = fu.parse
+
+    def parse(main=None, singles=None):
+        out = orig(main, singles)
+        if not _bad(out):
+            return out
+        try:
+            m = main if main is not None else fu.find_main()
+            d, anchor = _title_anchor(fu, m)
+            if d is None:
+                return out
+            if anchor is None:
+                w = _win_rect(m)
+                if not w:
+                    return out
+                x_min, y_min = float(w[0]) + 60.0, float(w[1]) + 100.0
+            else:
+                x_min, y_min = anchor
+            entries = _entries(fu, d, x_min, y_min)
+            cols = _cols(entries)
+            if not cols:
+                return out
+            fixed = _parse_layout(entries, cols[0], cols[1], singles)
+            if fixed and not _bad(fixed):
+                miss = [k for k in _MUST if k not in (out or {})]
+                log("[筛选位置] 原解析 %d 节%s，按实际位置重解析：标签列 x=%d 选项列 x=%d → %d 节 %d 项"
+                    % (len(out or {}), ("（缺 %s）" % "/".join(miss)) if miss else "",
+                       cols[0], cols[1], len(fixed),
+                       sum(len(v) for v in fixed.values())))
+                return fixed
+        except Exception as exc:
+            log("[筛选位置] 重解析失败（不影响原流程）：%s" % exc)
+        return out
+
+    parse.__name__ = "parse"
+    parse.__doc__ = "筛选抽屉解析：结果像坏的时按实际坐标重解析（filterpos）。"
+    fu.parse = parse
+    fu._filterpos_parse = True
+    log("[筛选位置] parse 已包：标签列/选项列按实际位置算（不写死 120px）")
+    return True
+
+
+def _install_find(fu, log):
+    if getattr(fu, "_filterpos_find", False):
+        return False
+    orig = fu._find_opt
+
+    def _find_opt(secs, section, value):
+        r = orig(secs, section, value)
+        if r is not None:
+            return r
+        try:
+            opts = (secs or {}).get(section) or {}
+            want = _norm(value)
+            for k, v in opts.items():
+                if _norm(k) == want:
+                    return v
+        except Exception:
+            pass
+        return None
+
+    _find_opt.__name__ = "_find_opt"
+    _find_opt.__doc__ = "选项查找：空白（含全角/制表）归一后再比（filterpos）。"
+    fu._find_opt = _find_opt
+    fu._filterpos_find = True
+    log("[筛选位置] _find_opt 已包：空白归一化再匹配")
+    return True
+
+
+def install(log=print):
+    if not _on():
+        log("[筛选位置] BOSS_FILTERPOS=0，不装")
+        return False
+    from rpa_replica import filter_ui as fu
+
+    done = False
+    for fn in (_install_parse, _install_find):
+        try:
+            done = fn(fu, log) or done
+        except Exception as exc:
+            log("[筛选位置] %s 失败：%r" % (fn.__name__, exc))
+    return done

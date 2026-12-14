@@ -1,0 +1,66 @@
+# -*- coding: utf-8 -*-
+"""v2.10.0 真机跑批：四个岗位依次跑，每岗按方案里的次数（不是界面默认 30）。
+
+为什么单独写这一个：greet_job 一次只跑一个岗位，串四个要外面套一层；
+顺便把每岗的起止时间、结果摘要记进 logs/跑批-<日期>-<时序>.jsonl，事后可比。
+"""
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+
+APP = r"C:\Users\Administrator\Desktop\BOSS自动打招呼"
+EXE = os.path.join(APP, "BOSS自动打招呼.exe")
+
+JOBS = [
+    ("QE成品工程师 _ 深圳 14-18K", 51),
+    ("公用设备-设备工程师（工程组）深圳 _ 深圳 14-18K", 50),
+    ("采购项目代表（电子与结构物料） _ 深圳 15-17K", 50),
+    ("采购机加件工程师 _ 深圳 13-15K", 50),
+]
+
+
+def main():
+    argv = sys.argv[1:]
+    only = ""
+    if "--only" in argv:
+        i = argv.index("--only")
+        only = argv[i + 1] if i + 1 < len(argv) else ""
+    jobs = [j for j in JOBS if (not only or only in j[0])]
+    if not jobs:
+        print("没有岗位名匹配 %r" % only, flush=True)
+        return 2
+    stamp = time.strftime("%Y%m%d_%H%M")
+    out = os.path.join(APP, "logs", "跑批-%s.jsonl" % stamp)
+    for post, count in jobs:
+        t0 = time.time()
+        rec = {"post": post, "count": count,
+               "start": time.strftime("%H:%M:%S")}
+        try:
+            p = subprocess.run([EXE, "--mcp-greet-job", "--post", post,
+                                "--count", str(count), "--restart-client"],
+                               cwd=APP, capture_output=True, timeout=3600)
+            txt = (p.stdout or b"").decode("utf-8", "replace").strip()
+            last = txt.splitlines()[-1] if txt else ""
+            try:
+                rec.update(json.loads(last))
+            except Exception:
+                rec["raw"] = txt[-2000:]
+                rec["rc"] = p.returncode
+        except Exception as exc:
+            rec["error"] = "%s: %s" % (type(exc).__name__, exc)
+        rec["seconds_wall"] = round(time.time() - t0, 1)
+        rec["end"] = time.strftime("%H:%M:%S")
+        with io.open(out, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        print(json.dumps({k: rec.get(k) for k in
+                          ("post", "count", "greetings", "aborted",
+                           "seconds_wall", "error")}, ensure_ascii=False),
+              flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

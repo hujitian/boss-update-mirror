@@ -1,0 +1,563 @@
+# -*- coding: utf-8 -*-
+"""navslot.py —— 左导航「与名字无关」的识别（缺陷②，2026-12-06，第 100 个补丁）。
+
+现场
+----
+操作者原话：「现在是有时候会卡在主页，但实际上你点一下左侧消息按钮，就到了打招呼界面」
+「重启之后找不到打招呼页面」「要考虑到各种分辨率和屏幕尺寸对我们打招呼稳定性的影响」。
+
+2026-12-06 实机多档宽度实测（客户区 2582x1562 / 1600x1000 / 1280x900，
+每档都是**最小化→还原真重建后的新鲜树**，用 treeguard.fresh_el 逐档确认）：
+
+    客户区        8 颗左导航 Hyperlink 的 name            30045 ValueValue
+    2582x1562    消息... 推荐 搜索 职位 互动 道具 数据 面试   6 颗带 URL
+    1600x1000    '...' + 7 个空                            完全相同
+    1280x900     '...' + 7 个空                            完全相同
+
+  · 名字在客户区 ≤1600 时**整列塌成空**（侧栏收成纯图标，文字被隐藏）；
+  · 但 `30045 ValueValue` 的 URL 一个字都没变，纵向顺序（消息/推荐/搜索/职位/
+    互动/道具/数据/面试）和 69 像素行距也没变；
+  · 于是三条互相独立的导航路径同时失效，全部表现为「卡在主页」：
+      ① `chatnav` → `patchutil.pick_left_nav(win, ("消息",))` 按名字 → None
+         → `chat_read._find_message_page` 返回 0 → 「请手动切到消息页再跑」
+      ② `uinav._named(self, "推荐", _left_box)` 按名字精确 → None
+         → `_goto_recommend` 兜底点不到
+      ③ `navback` / `postguard.recommend_point` 靠 `_texts()` 里的「消息」Text
+         锚点插值 → 窄窗口侧栏文字没了 → 「树里没有「消息」锚点」→ 不盲点
+
+  另外实测发现**第二个真 bug**：`navback._named_reco` 用
+  `uia.automation().element_from_handle(hwnd)` 拿的是**主窗口根**，而本机主根
+  永久塌成 6~7 个节点、0 个 Document —— 这个函数在这台机器上**永远返回 None**，
+  也就是说 navback 的第一条点法从来没生效过。
+
+这个补丁做什么
+--------------
+一个共享的 `pick_slot(win, slot)`，按三层认左导航的 8 个槽位：
+
+  ① **URL 精确**（`30045 ValueValue`，与名字/分辨率/侧栏展开无关）——
+     消息 / 职位 / 互动 / 道具 / 数据 / 面试 六颗各有唯一 URL；
+  ② **名字精确**（宽窗口 / URL 读不到时）—— 与原来行为一致；
+  ③ **相对「消息」的行**（推荐 / 搜索 这两颗**没有 URL**）——
+     「消息」下面第 1 行 = 推荐、第 2 行 = 搜索；并且要求「职位」仍然在它下面，
+     版式变了（多出/少了一颗）就**不猜**，返回 None 走原来的响亮失败。
+
+  三层都认不出时还有一个**结构兜底**（`BOSS_NAVSLOT_GUESS`，默认开）：
+  要求「最左一列 Hyperlink、恰好 8 行、行距 45~100 且均匀（±6 像素）」这个
+  很强的结构签名才认第 0 行为消息、第 1 行为推荐；不满足一律 None。
+  **只用于导航**（点错了也只是换个页面，后面都有 `_feed_now` / ready 复核），
+  绝不用于发消息。
+
+挂点（四个，全部是「原来失败才补」，正常路径零改动、零额外开销）
+----------------------------------------------------------------
+  · `patchutil.pick_left_nav` —— 原版返回 None 才补（chatnav 走这条）
+  · `uinav._named` —— 名字找不到且槽位是导航槽、且目标矩形过得了传进来的
+    `box`（顶部页签那条路 box 会把左导航筛掉，不会串）
+  · `postguard.recommend_point` —— 「消息」Text 锚点没了才用槽位算**屏幕坐标**
+    （2026-12-06：clickxy 之后点击入口收的是屏幕坐标；返回形状统一成
+    ((x, y), 原因)，跟 postguard 一致）
+  · `navback._named_reco` —— 换成「能读到 Document 的根」（主根塌了换渲染子窗口）
+    + 槽位识别
+
+闸门与红线
+----------
+  · 只读 UIA，**不点击、不动窗口、不动鼠标键盘、不杀进程、不重开客户端**；
+    真正的点击仍由原来那几处（已带锁屏/演练/登录页闸门）执行；
+  · 不碰验证码/登录态，不碰接口，不改词表/阈值/次数；
+  · `BOSS_NAVSLOT=0` 整个不装；`BOSS_NAVSLOT_GUESS=0` 关掉结构兜底（只认
+    URL/名字/相对行）；删 `bootstrap.PATCHES` 里的 "navslot" 回滚。
+"""
+import ctypes
+import os
+import time
+
+from . import patchutil as pu
+
+PID_VALUE = 30045
+
+# 2026-12-06 实机实测：六颗带 URL 的槽位（客户区 2582/1600/1280 三档全一致）
+NAV_URLS = {
+    "消息": "https://www.zhipin.com/web/client/index",
+    "职位": "https://www.zhipin.com/web/client/job/list",
+    "互动": "https://www.zhipin.com/web/client/interaction",
+    "道具": "https://www.zhipin.com/web/client/business/mall",
+    "数据": "https://www.zhipin.com/web/client/data-recruit",
+    "面试": "https://www.zhipin.com/web/client/report/interview",
+}
+_URL_TO_SLOT = {}
+for _k, _v in NAV_URLS.items():
+    _URL_TO_SLOT[_v.rstrip("/")] = _k
+
+# 实测纵向顺序（2582/1600/1280 三档一致，行距 69 像素）
+NAV_ORDER = ("消息", "推荐", "搜索", "职位", "互动", "道具", "数据", "面试")
+
+# 「推荐」「搜索」没有 URL：它们是「消息」下面第 1、第 2 行
+REL_BELOW_MSG = {"推荐": 1, "搜索": 2}
+
+MAX_W = 420
+MIN_W = 20
+MIN_H = 20
+MAX_H = 160
+PITCH_MIN = 45.0
+PITCH_MAX = 100.0
+PITCH_TOL = 6.0
+GUESS_ROWS = 8          # 结构兜底要求恰好 8 行
+RENDER_CLASSES = ("Chrome_RenderWidgetHostHWND",)
+
+STATE = {"rows": 0, "url": 0, "name": 0, "rel": 0, "guess": 0, "miss": 0,
+         "last": "", "last_t": 0.0}
+
+
+def _say(log, msg, *a):
+    pu.say(log, msg, *a)
+
+
+def _on(name="BOSS_NAVSLOT", default=True):
+    return pu.env_on(name, default)
+
+
+def _val(el):
+    """30045 ValueValue；读不到返回空串（不抛）。"""
+    try:
+        v = el._prop(PID_VALUE)
+    except Exception:
+        return ""
+    if not isinstance(v, str):
+        return ""
+    return v.strip()
+
+
+def _url_slot(url):
+    if not url:
+        return None
+    u = str(url).split("?")[0].split("#")[0].rstrip("/")
+    return _URL_TO_SLOT.get(u)
+
+
+def _row(rect, el):
+    return {"el": el, "rect": rect, "name": pu.name_of(el),
+            "url": _val(el), "slot": None}
+
+
+def nav_rows(win):
+    """左导航那一列 Hyperlink，按 y 从上到下。返回 [{el,rect,name,url,slot}]。
+
+    认列的办法：先找 URL 认得出来的锚点，锚点所在的 x 区间就是导航列；
+    一个锚点都没有时才退回「最左一列」。
+    """
+    if win is None:
+        return []
+    cand = []
+    for el in pu.find_all(win, "Hyperlink"):
+        r = pu.rect_of(el, min_w=MIN_W, min_h=MIN_H)
+        if not r:
+            continue
+        w, h = r[2] - r[0], r[3] - r[1]
+        if w > MAX_W or h > MAX_H:
+            continue
+        cand.append((r, el))
+    if not cand:
+        return []
+
+    anchored = []
+    for r, el in cand:
+        s = _url_slot(_val(el))
+        if s:
+            anchored.append((r, el, s))
+    if anchored:
+        x0 = min(r[0] for r, _e, _s in anchored)
+        x1 = max(r[2] for r, _e, _s in anchored)
+        col = [(r, e) for r, e in cand if r[0] <= x1 and r[2] >= x0]
+    else:
+        x0 = min(r[0] for r, _e in cand)
+        col = [(r, e) for r, e in cand if r[0] <= x0 + 60]
+
+    col.sort(key=lambda t: (t[0][1], t[0][0]))
+    rows = []
+    for r, el in col:
+        if rows and abs(r[1] - rows[-1]["rect"][1]) <= 12:
+            # 同一行有好几颗：优先留带 URL 的那颗
+            if not rows[-1]["slot"] and _url_slot(_val(el)):
+                rows[-1] = _row(r, el)
+            continue
+        rows.append(_row(r, el))
+    for row in rows:
+        row["slot"] = _url_slot(row["url"])
+    return rows
+
+
+def _uniform(rows):
+    """行距是否均匀。返回 (是否均匀, 中位行距)。"""
+    if len(rows) < 2:
+        return False, 0.0
+    gaps = [float(rows[i + 1]["rect"][1] - rows[i]["rect"][1])
+            for i in range(len(rows) - 1)]
+    gaps.sort()
+    med = gaps[len(gaps) // 2]
+    if not (PITCH_MIN <= med <= PITCH_MAX):
+        return False, med
+    for g in gaps:
+        if abs(g - med) > PITCH_TOL:
+            return False, med
+    return True, med
+
+
+def pick_slot(win, slot, allow_guess=None):
+    """认左导航的一个槽位。返回 (元素, 说明) 或 (None, 说明)。
+
+    顺序：URL 精确 → 名字精确 → 相对「消息」的行 → 结构兜底。
+    """
+    slot = str(slot or "").strip()
+    if not slot:
+        return None, "没给槽位名"
+    rows = nav_rows(win)
+    STATE["rows"] = len(rows)
+    STATE["last_t"] = time.time()
+    if not rows:
+        STATE["miss"] += 1
+        return None, "左导航一列认不出来（0 颗 Hyperlink）"
+
+    # ① URL 精确
+    if slot in NAV_URLS:
+        for row in rows:
+            if row["slot"] == slot:
+                STATE["url"] += 1
+                STATE["last"] = "url:%s" % slot
+                return row["el"], "URL 精确命中 %s" % NAV_URLS[slot]
+
+    # ② 名字精确（宽窗口 / URL 读不到）
+    for row in rows:
+        nm = row["name"]
+        if nm == slot or (slot == "消息" and nm.startswith("消息")):
+            STATE["name"] += 1
+            STATE["last"] = "name:%s" % slot
+            return row["el"], "名字精确命中 %r" % nm
+
+    # ③ 相对「消息」的行（推荐 / 搜索）
+    if slot in REL_BELOW_MSG:
+        mi = None
+        for i, row in enumerate(rows):
+            if row["slot"] == "消息":
+                mi = i
+                break
+        if mi is None:
+            for i, row in enumerate(rows):
+                if row["name"] == "消息" or row["name"].startswith("消息"):
+                    mi = i
+                    break
+        if mi is not None:
+            j = mi + REL_BELOW_MSG[slot]
+            ji = None
+            for i, row in enumerate(rows):
+                if row["slot"] == "职位":
+                    ji = i
+                    break
+            if j < len(rows) and (ji is None or j < ji):
+                STATE["rel"] += 1
+                STATE["last"] = "rel:%s" % slot
+                return (rows[j]["el"],
+                        "「消息」下面第 %d 行（URL 锚定；职位仍在下面）"
+                        % REL_BELOW_MSG[slot])
+            STATE["miss"] += 1
+            return None, ("「消息」下面第 %d 行放不下「%s」（职位行=%s）"
+                          "—— 版式变了，不猜" % (REL_BELOW_MSG[slot], slot, ji))
+
+    # ④ 结构兜底：恰好 8 行 + 行距均匀 + 顺序已知
+    if allow_guess is None:
+        allow_guess = _on("BOSS_NAVSLOT_GUESS", True)
+    if allow_guess and slot in NAV_ORDER and len(rows) == GUESS_ROWS:
+        ok, med = _uniform(rows)
+        if ok:
+            i = NAV_ORDER.index(slot)
+            STATE["guess"] += 1
+            STATE["last"] = "guess:%s" % slot
+            return (rows[i]["el"],
+                    "结构兜底：最左一列恰好 %d 行、行距 %.0f 均匀，"
+                    "按实测顺序取第 %d 行" % (GUESS_ROWS, med, i))
+
+    STATE["miss"] += 1
+    return None, "左导航 %d 行里认不出「%s」" % (len(rows), slot)
+
+
+def _root(hwnd):
+    """能读到 Document 的根：主窗口根不行就换渲染子窗口。
+
+    本机主根（`Chrome_WidgetWin_0`）永久塌成 6~7 个节点、0 个 Document，
+    `element_from_handle(hwnd)` 拿到的就是它 —— navback._named_reco 因此
+    在这台机器上永远返回 None（2026-12-06 实测）。
+    """
+    try:
+        from . import uia as U
+    except Exception:
+        return None
+    hwnd = int(hwnd or 0)
+    if not hwnd:
+        return None
+    try:
+        el = U.find_window(hwnd)
+    except Exception:
+        el = None
+    if el is not None:
+        try:
+            if el.find("Document") is not None:
+                return el
+        except Exception:
+            pass
+    try:
+        from . import w32u
+        u32 = w32u.u32()
+    except Exception:
+        return None
+    kids = []
+
+    def cb(k, _):
+        kids.append(int(k))
+        return True
+
+    try:
+        u32.EnumChildWindows(ctypes.c_void_p(hwnd), w32u.WNDENUMPROC(cb), 0)
+    except Exception:
+        return None
+    for k in kids:
+        try:
+            buf = ctypes.create_unicode_buffer(256)
+            u32.GetClassNameW(ctypes.c_void_p(k), buf, 256)
+        except Exception:
+            continue
+        if buf.value not in RENDER_CLASSES:
+            continue
+        try:
+            kid = U.find_window(k)
+        except Exception:
+            continue
+        if kid is None:
+            continue
+        try:
+            if kid.find("Document") is not None:
+                return kid
+        except Exception:
+            continue
+    return None
+
+
+def _slot_of_prefix(prefix):
+    """把 pick_left_nav 的前缀映射到槽位；认不出返回 None。"""
+    s = str(prefix or "").strip()
+    if not s:
+        return None
+    for slot in NAV_ORDER:
+        if s == slot or slot.startswith(s):
+            return slot
+    return None
+
+
+# ------------------------------------------------------------------ 挂点 ①
+def _wrap_pick_left_nav(log):
+    orig = getattr(pu, "pick_left_nav", None)
+    if not callable(orig) or getattr(orig, "_navslot", False):
+        return False
+
+    def pick_left_nav(win, prefixes, types=("Hyperlink", "Button", "ListItem",
+                                            "TabItem"), text_exact=()):
+        try:
+            el = orig(win, prefixes, types=types, text_exact=text_exact)
+        except Exception:
+            el = None
+        if el is not None or not _on():
+            return el
+        for p in (prefixes or ()):
+            slot = _slot_of_prefix(p)
+            if slot is None:
+                continue
+            got, why = pick_slot(win, slot)
+            if got is not None:
+                _say(log, "[左导航] 名字认不出「%s」，改用%s", p, why)
+                return got
+        return None
+
+    pick_left_nav.__name__ = "pick_left_nav"
+    pick_left_nav.__doc__ = getattr(orig, "__doc__", None)
+    pick_left_nav._navslot = True
+    pu.pick_left_nav = pick_left_nav
+    return True
+
+
+# ------------------------------------------------------------------ 挂点 ②
+def _wrap_uinav(log):
+    try:
+        from . import uinav
+    except Exception:
+        return False
+    orig = getattr(uinav, "_named", None)
+    if not callable(orig) or getattr(orig, "_navslot", False):
+        return False
+
+    def _named(self, name, box=None,
+               types=("Hyperlink", "Text", "Button", "ListItem", "TabItem")):
+        try:
+            el, r = orig(self, name, box=box, types=types)
+        except Exception:
+            el, r = None, None
+        if el is not None or not _on():
+            return el, r
+        if str(name or "").strip() not in NAV_ORDER:
+            return el, r
+        try:
+            win = self.loc.window()
+        except Exception:
+            return el, r
+        got, why = pick_slot(win, name)
+        if got is None:
+            return el, r
+        rr = pu.rect_of(got)
+        if rr is None:
+            return el, r
+        # box 是「左侧带」还是「顶部带」由调用方决定；顶部带会把左导航筛掉，
+        # 所以这里必须再过一遍 box，绝不能把左导航的「推荐」当顶部页签点。
+        if box is not None:
+            try:
+                if not box(rr):
+                    return el, r
+            except Exception:
+                return el, r
+        _say(log, "[左导航] 名字认不出「%s」，改用%s（%s）", name, why, rr)
+        return got, rr
+
+    _named.__name__ = "_named"
+    _named.__doc__ = getattr(orig, "__doc__", None)
+    _named._navslot = True
+    uinav._named = _named
+    return True
+
+
+# ------------------------------------------------------------------ 挂点 ③
+def _wrap_postguard(log):
+    try:
+        from . import postguard
+    except Exception:
+        return False
+    orig = getattr(postguard, "recommend_point", None)
+    if not callable(orig) or getattr(orig, "_navslot", False):
+        return False
+
+    def recommend_point(hwnd):
+        try:
+            out = orig(hwnd)
+        except Exception:
+            out = None
+        # 原函数失败时返回的是 (None, 原因) 而不是 None —— 2026-12-06 实机踩过：
+        # 第一版按 `out is not None` 判成功，把「读不到窗口文本」原样放行，
+        # 兜底永远不生效（本机 postguard._texts 走主窗口根，而主根永久塌了）。
+        if out is not None and not _on():
+            return out
+        if out is not None:
+            try:
+                if out[0] is not None:
+                    return out
+            except Exception:
+                return out
+        try:
+            from . import win32 as w
+            wr = w.window_rect(int(hwnd))
+        except Exception:
+            wr = None
+        win = _root(hwnd)
+        if wr is None or win is None:
+            return out
+        got, why = pick_slot(win, "推荐")
+        if got is None:
+            return out
+        r = pu.rect_of(got)
+        if r is None:
+            return out
+        x = int((r[0] + r[2]) / 2)
+        y = int((r[1] + r[3]) / 2)
+        _say(log, "[左导航] 「消息」文字锚点塌了，改用槽位算「推荐」屏幕坐标 (%d,%d)：%s",
+             x, y, why)
+        # 形状必须跟 postguard.recommend_point 一致：((x, y), 原因)。
+        # 2026-12-06 之前这里返回 (x, y, 原因) 三元组，调用方 `pt, why = ...`
+        # 直接 ValueError → 槽位兜底在消息页上永远等于没装。
+        return ((x, y), "名字锚点塌了，改用左导航槽位（%s）" % why)
+
+    recommend_point.__name__ = "recommend_point"
+    recommend_point.__doc__ = getattr(orig, "__doc__", None)
+    recommend_point._navslot = True
+    postguard.recommend_point = recommend_point
+    return True
+
+
+# ------------------------------------------------------------------ 挂点 ④
+def _wrap_navback(log):
+    try:
+        from . import navback
+    except Exception:
+        return False
+    orig = getattr(navback, "_named_reco", None)
+    if not callable(orig) or getattr(orig, "_navslot", False):
+        return False
+
+    def _named_reco(hwnd, wr):
+        try:
+            r = orig(hwnd, wr)
+        except Exception:
+            r = None
+        if r is not None or not _on():
+            return r
+        if wr is None:
+            return None
+        win = _root(hwnd)
+        if win is None:
+            return None
+        got, why = pick_slot(win, "推荐")
+        if got is None:
+            return None
+        rr = pu.rect_of(got)
+        if rr is None:
+            return None
+        # 与原函数同口径：必须落在左侧带里（优先用 navback 自己的 _left_box）
+        try:
+            box = getattr(navback, "_left_box", None)
+            if callable(box):
+                if not box(wr)(rr):
+                    return None
+            else:
+                wl, wt, wr_, _wb = wr
+                ww = max(1, wr_ - wl)
+                x_max = wl + max(120, int(ww * 0.15))
+                if not (rr[0] >= wl - 8 and rr[2] <= x_max
+                        and rr[1] >= wt - 8):
+                    return None
+        except Exception:
+            return None
+        _say(log, "[左导航] 「推荐」元素按名字找不到，改用槽位：%s（%s）", why, rr)
+        return rr
+
+    _named_reco.__name__ = "_named_reco"
+    _named_reco.__doc__ = getattr(orig, "__doc__", None)
+    _named_reco._navslot = True
+    navback._named_reco = _named_reco
+    return True
+
+
+def report():
+    return dict(STATE)
+
+
+def install(log=print):
+    if not _on():
+        _say(log, "[左导航] BOSS_NAVSLOT=0：本补丁不装")
+        return False
+    n = 0
+    for fn in (_wrap_pick_left_nav, _wrap_uinav, _wrap_postguard,
+               _wrap_navback):
+        try:
+            if fn(log):
+                n += 1
+        except Exception as exc:
+            _say(log, "[左导航] 挂点 %s 出错（不影响其它）：%s",
+                 getattr(fn, "__name__", fn), exc)
+    _say(log, "[左导航] 已挂 %d 处：左导航 8 颗在窄窗口名字整列塌空时，"
+              "改用 30045 ValueValue 的 URL（消息/职位/互动/道具/数据/面试）"
+              "和「消息下面第 1/2 行」（推荐/搜索）认；"
+              "navback 的「推荐」元素改读能用的根（主根塌了换渲染子窗口）。"
+              "BOSS_NAVSLOT=0 可关，BOSS_NAVSLOT_GUESS=0 关结构兜底", n)
+    return n > 0

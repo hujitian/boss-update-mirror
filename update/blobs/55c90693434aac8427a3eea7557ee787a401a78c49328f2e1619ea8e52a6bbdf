@@ -1,0 +1,196 @@
+# -*- coding: utf-8 -*-
+"""kwdedupe.py —— 关键词「包含关系」去重（2026-11-23 23:1x，含 23:2x 修正）。
+
+现场问题（真机日志原文）
+------------------------
+    22:47:20 WARNING [口径] 岗位「采购项目代表（电子与结构物料） _ 深圳 15-17K」
+    有 4 组词会互相借命中 —— 一句话可能算两条，等于把「至少中 3 条」放低一档：
+      包含：开发采购 里面含 采购（必要条件）
+      包含：项目采购 里面含 采购
+      包含：采购代表 里面含 采购
+      包含：可采购性评估 里面含 采购
+
+程序自己看出来了，但只是 WARNING，判定照样重复计数。实测（离线）：
+
+    judge("负责开发采购与项目采购，供应商开发",
+          must=["采购"], bonus=["开发采购","项目采购","采购代表","供应商",…],
+          need=2)
+    -> 放行：必要条件「采购」+ 加分「开发采购」「项目采购」
+
+一句话里的「采购」既是必要条件、又在加分里被数了两遍。
+
+怎么修
+------
+判定前把「被更短的词包含」的加分词从池子里摘掉，只剩最短的那条：
+
+    开发采购 / 项目采购 / 采购代表 / 可采购性评估  →  只算「采购」那一组
+    机加工 / 机加件                                →  只算「机加」
+    制程工程师 / 制程改善 / 组装工艺                 →  只算「制程」「工艺」
+
+文本里写「开发采购」照样命中「采购」，只是不再重复计分。词表本身不动。
+
+三条边界（吃过亏才这么写）
+------------------------
+1. **短 ASCII 词有词边界**：判定器里 `IE` 不会命中 `PIE`（实测 0 命中），
+   所以「短 ASCII 包含」不能当重复 —— 否则 `PIE ⊂ IE` 会把岗位核心词 PIE
+   误杀（第一次写就踩了，audit 里 14 条词被砍成 9 条）。
+2. **必要条件只当「上界」，绝不删**：must 是硬闸，一条都不动；bonus 里
+   跟 must 字面相同、或包含 must 的，才算「借命中」被摘掉。
+3. **只做字符串包含，不做模糊**：OCR 噪声、近义词交给原版（含 `*` 标注），
+   本补丁不掺和。
+"""
+import logging
+import os
+import re
+
+STATE = {"sigs": {}}
+_ASCII_RE = re.compile(r"^[a-z0-9\-_.+/]+$")
+
+
+def _ascii_inside(short, long_n):
+    """短 ASCII 词在有词边界的匹配下，会不会落在 long_n 里。"""
+    return re.search(r"(?<![a-z0-9])%s(?![a-z0-9])" % re.escape(short),
+                     long_n) is not None
+
+
+def _covers(short_n, long_n):
+    """short 这个词，会不会在 long 这段文字里命中。"""
+    if not short_n or not long_n or short_n == long_n:
+        return False
+    if len(short_n) >= len(long_n):
+        return False
+    if _ASCII_RE.match(short_n):
+        return _ascii_inside(short_n, long_n)
+    return short_n in long_n
+
+
+def _dedupe(bonus, kw, must=()):
+    """返回 (新加分池, [(被删的, 它包含在谁里面)])。
+
+    must 里的词不删，只作为「谁被谁包含」的上界。
+    """
+    items = []          # (原文, 规范形, 是不是必要条件)
+    for raw in (bonus or ()):
+        if raw is None:
+            continue
+        s = str(raw)
+        items.append((s, kw.norm(s), False))
+    for raw in (must or ()):
+        if raw is None:
+            continue
+        s = str(raw)
+        items.append((s, kw.norm(s), True))
+
+    keep, dropped = [], []
+    for i, (s, n, is_must) in enumerate(items):
+        if is_must:
+            continue                      # 必要条件不进加分池，也不删
+        if not n:
+            continue
+        cover = ""
+        for j, (s2, n2, _m2) in enumerate(items):
+            if i == j or not n2:
+                continue
+            if n2 == n and j < i:
+                cover = s2                 # 完全重复，留前面那条
+                break
+            if _covers(n2, n):
+                cover = s2
+                break
+        if cover:
+            dropped.append((s, cover))
+        else:
+            keep.append(s)
+    return keep, dropped
+
+
+_CACHE = {"mtime": None, "flags": (True, True)}
+
+
+def _flags():
+    """配置开关（都写在 config.json → greet 下，默认全开）。
+
+    * kw_dedupe       —— 整个包含关系去重（false = 退回原版行为）
+    * kw_dedupe_must  —— 「包含必要词的加分词」也摘掉（默认 true）。
+                         关掉它只合并加分词内部的包含，不动 must 那层。
+
+    判定是热路径（每个人都要跑），按 mtime 缓存，不做重复 I/O。
+    """
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "config.json")
+    try:
+        mt = os.path.getmtime(path)
+    except Exception:
+        return (True, True)
+    if _CACHE["mtime"] == mt:
+        return _CACHE["flags"]
+    flags = (True, True)
+    try:
+        import io
+        import json
+        with io.open(path, encoding="utf-8") as fh:
+            g = (json.load(fh) or {}).get("greet") or {}
+        flags = (bool(g.get("kw_dedupe", True)),
+                 bool(g.get("kw_dedupe_must", True)))
+    except Exception:
+        flags = (True, True)
+    _CACHE["mtime"] = mt
+    _CACHE["flags"] = flags
+    return flags
+
+
+def install(log=print):
+    """包 rpa_replica.keyword.judge。返回 True = 这次真的装上了。"""
+    try:
+        from . import keyword as kw
+    except Exception as exc:
+        log("[口径去重] 装不上（不影响跑批）：%s" % exc)
+        return False
+    orig = getattr(kw, "judge", None)
+    if orig is None:
+        log("[口径去重] keyword 里没有 judge（版本对不上？）")
+        return False
+    if getattr(orig, "_kwdedupe", False):
+        return False
+
+    try:
+        from . import boss_greet
+        glog = getattr(boss_greet, "log", None) or logging.getLogger("kwdedupe")
+    except Exception:
+        glog = logging.getLogger("kwdedupe")
+
+    def judge_deduped(*a, **k):
+        on, on_must = _flags()
+        if not on:
+            return orig(*a, **k)
+        idx = 2 if len(a) > 2 else None
+        bonus = a[idx] if idx is not None else k.get("bonus")
+        must = (a[1] if len(a) > 1 else k.get("must")) or ()
+        if not bonus:
+            return orig(*a, **k)
+        keep, dropped = _dedupe(bonus, kw, must if on_must else ())
+        if not dropped:
+            return orig(*a, **k)
+        sig = (tuple(str(x) for x in bonus), tuple(str(x) for x in must))
+        if sig not in STATE["sigs"]:
+            STATE["sigs"][sig] = True
+            pairs = "；".join("%s ⊂ %s" % (s, c) for s, c in dropped[:12])
+            try:
+                glog.info("[口径去重] 这 %d 条加分词被更短的词包含，只算一次：%s",
+                          len(dropped), pairs)
+            except Exception:
+                pass
+        if idx is not None:
+            a = list(a)
+            a[idx] = keep
+            return orig(*a, **k)
+        k = dict(k)
+        k["bonus"] = keep
+        return orig(*a, **k)
+
+    judge_deduped.__name__ = "judge"
+    judge_deduped.__doc__ = getattr(orig, "__doc__", None)
+    judge_deduped._kwdedupe = True
+    kw.judge = judge_deduped
+    log("[口径去重] 已装：被更短词包含的加分词只算一条（必要条件只当上界，不删）")
+    return True

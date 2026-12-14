@@ -1,0 +1,323 @@
+# -*- coding: utf-8 -*-
+"""occlguard.py —— 遮挡闸门：BOSS 主窗被别的 TOPMOST 窗口盖住时，Chromium 会把投递
+进来的鼠标消息整条丢掉，程序所有点击失效（2026-12-06 实机确证）。
+
+现场（2026-12-06，2560×1600 / LOGPIRERLSX=144，BOSS 主窗 hwnd=4986136
+`Chrome_WidgetWin_0` rect (-11,-11,2571,1551)，渲染子窗 hwnd=13112026）
+--------------------------------------------------------------------------
+程序点不动任何东西，但**客户端完全健康**（真实鼠标 hover 出高亮、真实点击真换页）。
+逐格实测：
+
+  · `filter_ui.click` 是 `PostMessageW`（WM_MOUSEMOVE → WM_LBUTTONDOWN+MK_LBUTTON
+    → WM_LBUTTONUP）发给渲染子窗 —— 不抢焦点、锁屏也能用（`filter_ui` 原设计）。
+  · 对 **主窗 / 渲染子窗 / Intermediate D3D 窗** 三个目标各发一次「推荐」左导航点击：
+    像素 md5 不变、树不变 —— **一条鼠标消息都没进 Chromium**。
+  · 查 Z 序：`ZCode`(21172068) 和 `KuroCat`(67232, Tauri) 都是 **WS_EX_TOPMOST**，
+    且 rect 与 BOSS 主窗完全相同 —— BOSS 只排 **Z4**，被**完全遮挡**。
+  · 真实鼠标输入这时会打到 ZCode 身上（点完前景窗变成 ZCode）—— 所以「真实输入也没
+    反应」是**假结论**，是打错了窗口。
+  · **把 BOSS 提到 `HWND_TOPMOST` 之后**：PostMessage「职位」728→513 节点（真职位页）、
+    「消息」728→284 节点（真消息页）、UIA `invoke()`「数据」728→161 节点（真数据页），
+    **3/3 真换页**。
+  · 再量工程参数：**只提 topmost、不抢焦点、不等待** 就够 —— 4/4 生效（职位/互动/
+    数据/面试），`SetWindowPos` 本身耗时 **0.001s**。
+  · 对照：不提 topmost 时同样的 PostMessage 全部无效；静默连读 3 次树都是 728 节点
+    —— **树塌成 6 节点不是自发的，是无效点击/SendMessage 触发的**。
+
+这就是操作者说的「卡在主页」「点一下左侧消息按钮就到了打招呼界面」「程序反应过慢」
+「打招呼数量对不上」的**总根因**：不是树慢、不是卡死、不是坐标错，是**点不动**。
+
+这个补丁做什么
+--------------
+  ① `ensure(main)`：把 BOSS 主窗提到 `HWND_TOPMOST`，
+     `SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE` —— **不抢焦点、不动位置、不动尺寸、
+     不动用户鼠标**。已经是 topmost 也会再调一次（保证它排在 topmost 带的最上面，
+     别的 topmost 窗后来居上时不会被压回去）。
+  ② 包 `filter_ui.click`（点击总漏斗：`uinav._click_rect` / `clickxy.close_drawer` /
+     `open_drawer` / `pick` 最终都走它）：**每次点击前** `ensure` 一次。
+  ③ 包 `filter_ui.scroll`（滚轮不是点击，被遮挡时同样会被丢）。
+  ④ 包 `boss_greet.GreetRunner._run_all`：批次开始 `ensure`，`finally` 里 `drop`
+     （`HWND_NOTOPMOST`）把窗口层级还给操作者。
+
+不做的事
+--------
+不点界面、不发任何鼠标/键盘输入、不移动用户光标、不抢前台、不锁屏、不杀进程、
+不自己拉客户端、不碰登录态/验证码、不改词表/阈值/次数/节奏。
+`drop` 只撤销**本补丁自己**提上去的 topmost；BOSS 原本就是 topmost 的不动它
+（`report()["was_top"]` 记了原状）。
+
+闸门与回滚
+----------
+  · `BOSS_OCCLGUARD=0` 整个不装；删 `bootstrap.PATCHES` 里的 "occlguard" 同效。
+  · `BOSS_OCCLGUARD_ACT=0` 只观测计数，**不动窗口层级**（想先看不想动时用）。
+  · `BOSS_OCCLGUARD_KEEP=1` 批次结束**不**撤销 topmost（默认撤销）。
+  · `BOSS_OCCLGUARD_SCROLL=0` 不包 `filter_ui.scroll`。
+"""
+import ctypes
+import time
+from ctypes import wintypes
+
+from . import patchutil as pu
+
+WS_EX_TOPMOST = 0x00000008
+GWL_EXSTYLE = -20
+SWP_NOMOVE = 0x0002
+SWP_NOSIZE = 0x0001
+SWP_NOACTIVATE = 0x0010
+HWND_TOPMOST = -1
+HWND_NOTOPMOST = -2
+
+STATE = {
+    "ensure_calls": 0,      # ensure 被调几次
+    "raised": 0,            # SetWindowPos(HWND_TOPMOST) 成功几次
+    "already_top": 0,       # ensure 时本来就已经是 topmost 几次
+    "drop_calls": 0,        # drop 被调几次
+    "dropped": 0,           # SetWindowPos(HWND_NOTOPMOST) 成功几次
+    "click_calls": 0,       # filter_ui.click 被调几次
+    "scroll_calls": 0,      # filter_ui.scroll 被调几次
+    "batch_in": 0,          # _run_all 进来几次
+    "batch_out": 0,         # _run_all 出去几次（含异常）
+    "was_top": None,        # 第一次 ensure 时主窗本来是不是 topmost
+    "errors": 0,
+    "last_main": 0,
+    "last_t": 0.0,
+}
+
+_LOG = [None]
+_U32 = [None]
+_TYPED = [False]
+
+
+def _say(msg, *a):
+    pu.say(_LOG[0], msg, *a)
+
+
+def report():
+    return dict(STATE)
+
+
+def _on(name, default=True):
+    return pu.env_on(name, default)
+
+
+def _act():
+    return _on("BOSS_OCCLGUARD_ACT", True)
+
+
+def _u32():
+    if _U32[0] is None:
+        _U32[0] = ctypes.windll.user32
+    u = _U32[0]
+    if not _TYPED[0]:
+        try:
+            u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int,
+                                       ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                       wintypes.UINT]
+            u.SetWindowPos.restype = wintypes.BOOL
+            u.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+            u.GetWindowLongW.restype = ctypes.c_long
+            _TYPED[0] = True
+        except Exception:
+            STATE["errors"] += 1
+    return u
+
+
+def is_topmost(main):
+    """主窗当前有没有 WS_EX_TOPMOST。读不到返回 False。"""
+    try:
+        h = int(main)
+        if not h:
+            return False
+        ex = int(_u32().GetWindowLongW(ctypes.c_void_p(h), GWL_EXSTYLE))
+        return bool(ex & WS_EX_TOPMOST)
+    except Exception:
+        STATE["errors"] += 1
+        return False
+
+
+def _setpos(main, after):
+    u = _u32()
+    return bool(u.SetWindowPos(ctypes.c_void_p(int(main)),
+                               ctypes.c_void_p(int(after)),
+                               0, 0, 0, 0,
+                               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+
+
+def ensure(main):
+    """把主窗提到 topmost（不抢焦点/不动位置尺寸/不动鼠标）。返回是否调用成功。
+
+    幂等、O(1)：一次 SetWindowPos。已经 topmost 也照调 —— 保证排在 topmost 带最上面。
+    """
+    try:
+        h = int(main or 0)
+    except Exception:
+        return False
+    if not h:
+        return False
+    STATE["ensure_calls"] += 1
+    STATE["last_main"] = h
+    STATE["last_t"] = time.time()
+    if STATE["was_top"] is None:
+        STATE["was_top"] = is_topmost(h)
+    if not _act():
+        return False
+    try:
+        if is_topmost(h):
+            STATE["already_top"] += 1
+        ok = _setpos(h, HWND_TOPMOST)
+        if ok:
+            STATE["raised"] += 1
+        return ok
+    except Exception:
+        STATE["errors"] += 1
+        return False
+
+
+def drop(main):
+    """撤销本补丁提上去的 topmost。BOSS 原本就是 topmost 的不动它。"""
+    try:
+        h = int(main or 0)
+    except Exception:
+        return False
+    if not h:
+        return False
+    STATE["drop_calls"] += 1
+    if not _act():
+        return False
+    if STATE["was_top"]:
+        return False                 # 原来就是 topmost，不动
+    try:
+        ok = _setpos(h, HWND_NOTOPMOST)
+        if ok:
+            STATE["dropped"] += 1
+        return ok
+    except Exception:
+        STATE["errors"] += 1
+        return False
+
+
+def _main_of(fu):
+    try:
+        return int(fu.find_main() or 0)
+    except Exception:
+        return 0
+
+
+# ------------------------------------------------------------------ 挂点
+def _wrap_click(fu):
+    orig = getattr(fu, "click", None)
+    if not callable(orig) or getattr(orig, "_occlguard", False):
+        return False
+
+    def click(*a, **k):
+        STATE["click_calls"] += 1
+        try:
+            ensure(_main_of(fu))
+        except Exception:
+            STATE["errors"] += 1
+        return orig(*a, **k)
+
+    click.__name__ = "click"
+    click.__doc__ = getattr(orig, "__doc__", None)
+    click._occlguard = True
+    fu.click = click
+    return True
+
+
+def _wrap_scroll(fu):
+    if not _on("BOSS_OCCLGUARD_SCROLL", True):
+        return False
+    orig = getattr(fu, "scroll", None)
+    if not callable(orig) or getattr(orig, "_occlguard", False):
+        return False
+
+    def scroll(*a, **k):
+        STATE["scroll_calls"] += 1
+        try:
+            ensure(_main_of(fu))
+        except Exception:
+            STATE["errors"] += 1
+        return orig(*a, **k)
+
+    scroll.__name__ = "scroll"
+    scroll.__doc__ = getattr(orig, "__doc__", None)
+    scroll._occlguard = True
+    fu.scroll = scroll
+    return True
+
+
+def _wrap_run_all():
+    try:
+        from . import boss_greet as bg
+    except Exception:
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        return False
+    orig = getattr(cls, "_run_all", None)
+    if not callable(orig) or getattr(orig, "_occlguard", False):
+        return False
+
+    def _run_all(self, *a, **k):
+        STATE["batch_in"] += 1
+        main = 0
+        try:
+            from . import filter_ui as fu
+            main = _main_of(fu)
+        except Exception:
+            main = 0
+        try:
+            ensure(main)
+        except Exception:
+            STATE["errors"] += 1
+        try:
+            return orig(self, *a, **k)
+        finally:
+            STATE["batch_out"] += 1
+            if not _on("BOSS_OCCLGUARD_KEEP", False):
+                try:
+                    drop(main)
+                except Exception:
+                    STATE["errors"] += 1
+
+    _run_all.__name__ = "_run_all"
+    _run_all.__doc__ = getattr(orig, "__doc__", None)
+    _run_all._occlguard = True
+    cls._run_all = _run_all
+    return True
+
+
+def install(log=None):
+    """装补丁。开关关掉 / 找不到 filter_ui / 已经装过 → 返回 False。"""
+    _LOG[0] = log
+    if not _on("BOSS_OCCLGUARD", True):
+        _say("[遮挡闸门] BOSS_OCCLGUARD=0，不装")
+        return False
+    try:
+        from . import filter_ui as fu
+    except Exception as exc:
+        _say("[遮挡闸门] filter_ui 导入失败，不装：%r" % (exc,))
+        return False
+    if getattr(fu, "_occlguard", False):
+        return False
+
+    done = []
+    if _wrap_click(fu):
+        done.append("filter_ui.click")
+    if _wrap_scroll(fu):
+        done.append("filter_ui.scroll")
+    if _wrap_run_all():
+        done.append("GreetRunner._run_all")
+    if not done:
+        _say("[遮挡闸门] 什么都没挂上")
+        return False
+    fu._occlguard = True
+    _say("[遮挡闸门] 已装：%s —— BOSS 主窗被别的 TOPMOST 窗口（实测是 ZCode / "
+         "KuroCat）完全遮挡时，Chromium 会把 PostMessage 进来的鼠标消息整条丢掉，"
+         "程序点不动任何东西（实机：三个目标窗口全废、像素与树都不变）；把主窗提到 "
+         "HWND_TOPMOST 后 PostMessage 3/3 真换页，且只需提 topmost、不抢焦点、不等待"
+         "（4/4 生效，SetWindowPos 0.001s）。现在每次点击/滚轮前 O(1) 提一次，"
+         "批次结束在 finally 里撤销。BOSS_OCCLGUARD=0 可关，"
+         "BOSS_OCCLGUARD_ACT=0 只观测不动窗口，BOSS_OCCLGUARD_KEEP=1 批次结束不撤销。"
+         % "、".join(done))
+    return True

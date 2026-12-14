@@ -1,0 +1,142 @@
+# -*- coding: utf-8 -*-
+"""today_posts.py —— 某一天「已经打过 / 判过」的岗位，一岗一行（2026-11-27）。
+
+用户原话（11-27）：
+    「你要把今天打已经打的岗位 单独列一个出来。」
+
+口径（跟 statreport 完全一致，数据源也只有一个）：
+    logs/greet_log.jsonl
+      result="ok"   → 确认（真的点了打招呼并成功）
+      result="skip" → 判过但跳过
+      两者相加      → 这一岗今天判过多少人
+
+用法：
+    D:\\Python310\\python.exe tools\\today_posts.py            # 只看今天
+    D:\\Python310\\python.exe tools\\today_posts.py 2026-11-26
+    D:\\Python310\\python.exe tools\\today_posts.py 2026-11-27 --md
+        → 同时写 logs\\今日已打岗位-20261127.md
+
+只读账本，不碰客户端、不改任何配置。
+"""
+import collections
+import datetime
+import io
+import json
+import os
+import sys
+
+APP_DIR = os.environ.get("BOSS_APPDIR") or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))
+LEDGER = os.path.join(APP_DIR, "logs", "greet_log.jsonl")
+
+
+def load(day=None):
+    rows = []
+    try:
+        fh = io.open(LEDGER, encoding="utf-8", errors="replace")
+    except Exception:
+        return rows
+    with fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(r, dict) or not r.get("day"):
+                continue
+            if day and r.get("day") != day:
+                continue
+            rows.append(r)
+    return rows
+
+
+def table(rows):
+    per = collections.OrderedDict()
+    for r in rows:
+        post = str(r.get("post") or "（没记岗位）")
+        d = per.setdefault(post, {"ok": 0, "skip": 0, "first": r.get("ts"),
+                                  "last": r.get("ts"), "batches": set(),
+                                  "why": collections.Counter()})
+        if r.get("result") == "ok":
+            d["ok"] += 1
+        else:
+            d["skip"] += 1
+            d["why"][str(r.get("reason") or "-")] += 1
+        ts = str(r.get("ts") or "")
+        if ts and (not d["first"] or ts < d["first"]):
+            d["first"] = ts
+        if ts and (not d["last"] or ts > d["last"]):
+            d["last"] = ts
+        if r.get("batch"):
+            d["batches"].add(str(r["batch"]))
+    out = []
+    for post, d in per.items():
+        total = d["ok"] + d["skip"]
+        top = d["why"].most_common(1)
+        out.append({
+            "post": post, "ok": d["ok"], "skip": d["skip"], "total": total,
+            "rate": (100.0 * d["ok"] / total) if total else 0.0,
+            "first": d["first"], "last": d["last"],
+            "batches": sorted(d["batches"]),
+            "why": top[0][0][:60] if top else "-",
+        })
+    out.sort(key=lambda x: (-x["ok"], -x["total"]))
+    return out
+
+
+def render(day, rows, tbl):
+    t0 = min((str(r.get("ts")) for r in rows), default="-")
+    t1 = max((str(r.get("ts")) for r in rows), default="-")
+    ok = sum(1 for r in rows if r.get("result") == "ok")
+    batches = sorted(set(str(r.get("batch")) for r in rows if r.get("batch")))
+    lines = ["# %s 已打岗位" % day, "",
+             "时间：%s → %s ｜ 确认 **%d** ｜ 判过 **%d** ｜ 批次：%s"
+             % (t0, t1, ok, len(rows) - ok, "、".join(batches) or "-"), "",
+             "| 岗位 | 确认 | 判过跳过 | 合计 | 通过率 | 首条 | 末条 |",
+             "|---|---:|---:|---:|---:|---|---|"]
+    for x in tbl:
+        lines.append("| %s | %d | %d | %d | %.1f%% | %s | %s |"
+                     % (x["post"], x["ok"], x["skip"], x["total"], x["rate"],
+                        str(x["first"])[11:], str(x["last"])[11:]))
+    lines.append("")
+    lines.append("最大跳过原因（每岗第一条）：")
+    for x in tbl:
+        lines.append("- %s：%s" % (x["post"], x["why"]))
+    lines.append("")
+    lines.append("*数据源 logs/greet_log.jsonl；只按账本算，手动在 BOSS 点的招呼不在内。*")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv):
+    day = None
+    md = False
+    for a in argv[1:]:
+        if a in ("--md", "-m"):
+            md = True
+        elif len(a) >= 10 and a[4] == "-" and a[7] == "-":
+            day = a[:10]
+    day = day or datetime.date.today().isoformat()
+    rows = load(day)
+    if not rows:
+        print("%s 账本里还没有记录。" % day)
+        return 0
+    tbl = table(rows)
+    print("%s：确认 %d ｜ 判过 %d ｜ %d 个岗位"
+          % (day, sum(x["ok"] for x in tbl), sum(x["skip"] for x in tbl), len(tbl)))
+    print("%-46s %5s %6s %6s %7s  %s" % ("岗位", "确认", "跳过", "合计", "通过率", "首条/末条"))
+    for x in tbl:
+        print("%-46s %5d %6d %6d %6.1f%%  %s → %s"
+              % (x["post"][:44], x["ok"], x["skip"], x["total"], x["rate"],
+                 str(x["first"])[11:], str(x["last"])[11:]))
+    if md:
+        path = os.path.join(APP_DIR, "logs", "今日已打岗位-%s.md" % day.replace("-", ""))
+        io.open(path, "w", encoding="utf-8", newline="").write(render(day, rows, tbl))
+        print("\n写成：%s" % path)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

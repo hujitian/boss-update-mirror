@@ -1,0 +1,147 @@
+# -*- coding: utf-8 -*-
+"""uifast.py —— 把界面线程上「每 0.4~1.5 秒跑一次」的窗口/进程扫描做短 TTL 缓存（2026-12-07）。
+
+现场（代码地图 + 冻结字节码核对）
+----------------------------------
+  · `_tick_progress` 每 400ms 调 `_client_guard_tick`，里面 `find_boss_window()`
+    要 `EnumWindows` 再逐窗口 `process_exe`（psutil，一次 50~150ms）；
+  · `_ghost_sweep_tick` 每 1500ms 调 `dismiss_boss_ghost_windows()`，
+    要 `EnumWindows` + `EnumChildWindows` + 逐窗口 `process_exe`，更重；
+  · `_client_state_sync` 每 3 秒也调一次 `find_boss_window()`。
+  这些全在 **Tk 主线程** 上同步跑。Windows 的「未响应」判据是 UI 线程 5 秒不取消息，
+  单次不至于，但叠加起来就是操作者说的「最前面容易无响应，要点好几次」——
+  点下去那一下正好撞上一次扫描，界面就吃掉这一下。
+
+本补丁做什么
+------------
+只给这两个**只读**函数加短 TTL 缓存（默认 `find_boss_window` 1.0 秒、
+`dismiss_boss_ghost_windows` 6.0 秒），并且：
+  · 缓存里的 hwnd 一旦 `IsWindow` 为假（窗口重建/重启）立刻失效重扫；
+  · 每次命中返回**新的 list 副本**，调用方改它不会污染缓存；
+  · 只缓存返回值，函数本身一行不改。
+
+不碰：判定、词表、阈值、点击节奏、筛选、次数、登录态。回滚：删 "uifast"，
+或 `BOSS_UIFAST=0`（`BOSS_UIFAST_TTL` 改 find 的 TTL 秒数）。
+"""
+import os
+import time
+
+STATE = {"find_calls": 0, "find_hits": 0, "ghost_calls": 0, "ghost_hits": 0,
+         "invalidated": 0}
+
+FIND_TTL = 1.0
+GHOST_TTL = 6.0
+_C = {"find": (0.0, None), "ghost": (0.0, None)}
+_LOG = [None]
+
+
+def _on():
+    v = str(os.environ.get("BOSS_UIFAST", "1")).strip().lower()
+    return v not in ("0", "false", "off", "no")
+
+
+def _find_ttl():
+    try:
+        v = float(os.environ.get("BOSS_UIFAST_TTL") or FIND_TTL)
+        return v if v > 0 else FIND_TTL
+    except Exception:
+        return FIND_TTL
+
+
+def _say(msg, *a):
+    try:
+        txt = (msg % a) if a else msg
+    except Exception:
+        txt = msg
+    sink = _LOG[0]
+    if sink is not None:
+        try:
+            sink(txt)
+        except Exception:
+            pass
+
+
+def _alive(rows):
+    """缓存里的窗口还在不在。空列表也算有效（「真的没有窗口」也是一种结论）。"""
+    if rows is None:
+        return False
+    if not rows:
+        return True
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        for row in rows:
+            try:
+                if not u.IsWindow(int(row[0])):
+                    return False
+            except Exception:
+                return False
+        return True
+    except Exception:
+        return True
+
+
+def install(log=None):
+    _LOG[0] = log
+    if not _on():
+        _say("[界面提速] BOSS_UIFAST=0，不装")
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        _say("[界面提速] 导入 boss_greet 失败，不装：%r" % (exc,))
+        return False
+    done = []
+
+    orig_find = getattr(bg, "find_boss_window", None)
+    if callable(orig_find) and not getattr(orig_find, "_uifast", False):
+        def find_boss_window(*a, **kw):
+            STATE["find_calls"] += 1
+            t, val = _C["find"]
+            now = time.time()
+            if val is not None and now - t < _find_ttl() and _alive(val):
+                STATE["find_hits"] += 1
+                return [tuple(r) for r in val]
+            if val is not None and not _alive(val):
+                STATE["invalidated"] += 1
+            out = orig_find(*a, **kw) or []
+            out = [tuple(r) for r in out]
+            _C["find"] = (now, out)
+            return [tuple(r) for r in out]
+
+        find_boss_window.__name__ = "find_boss_window"
+        find_boss_window.__doc__ = getattr(orig_find, "__doc__", None)
+        find_boss_window._uifast = True
+        bg.find_boss_window = find_boss_window
+        done.append("find_boss_window")
+
+    orig_ghost = getattr(bg, "dismiss_boss_ghost_windows", None)
+    if callable(orig_ghost) and not getattr(orig_ghost, "_uifast", False):
+        def dismiss_boss_ghost_windows(*a, **kw):
+            STATE["ghost_calls"] += 1
+            t, val = _C["ghost"]
+            now = time.time()
+            if val is not None and now - t < GHOST_TTL:
+                STATE["ghost_hits"] += 1
+                return val
+            out = orig_ghost(*a, **kw)
+            _C["ghost"] = (now, out)
+            return out
+
+        dismiss_boss_ghost_windows.__name__ = "dismiss_boss_ghost_windows"
+        dismiss_boss_ghost_windows.__doc__ = getattr(orig_ghost, "__doc__", None)
+        dismiss_boss_ghost_windows._uifast = True
+        bg.dismiss_boss_ghost_windows = dismiss_boss_ghost_windows
+        done.append("dismiss_boss_ghost_windows")
+
+    if not done:
+        _say("[界面提速] 什么都没挂上")
+        return False
+    _say("[界面提速] 已装（%s）：界面线程每 0.4~1.5 秒的窗口/进程扫描改成 "
+         "%.1f 秒 / %.0f 秒短缓存（窗口重建会立刻失效）。BOSS_UIFAST=0 可关",
+         "、".join(done), _find_ttl(), GHOST_TTL)
+    return True
+
+
+def report():
+    return dict(STATE)

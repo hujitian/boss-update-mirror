@@ -1,0 +1,130 @@
+# 修复记录 20261112-07：一屏只走一遍树（2.10.8）
+
+日期：2026-11-12
+版本标识：2.10.8
+用户提问（2026-11-12 15:2x）：
+
+> 「能不能加一个手动筛选呢，这样我选好岗位你直接去打招呼，读卡时间能再缩减一下吗」
+
+---
+
+## 一、手动模式：早就有了（v2.9.24），不用加
+
+`boss_greet_app.py:1557` 首页最上面那一行就是：
+
+```
+跑法： ( ) 自动（读岗位 → 切岗位 → 设筛选）
+       ( ) 手动（我在 BOSS 里设好岗位和筛选，只确认关键词直接打）
+```
+
+手动档做的事（`boss_greet.py:_manual_mode` / `_run_all` / `_greet_one_post`）：
+
+| 环节 | 自动 | 手动 |
+| --- | --- | --- |
+| 读岗位名单 | 读下拉 | **不读**，只读顶部那一行岗位名 |
+| 切岗位 | 逐个切 | **不切** |
+| 筛选抽屉 | 逐项勾 | **不点**，保持你在 BOSS 里设的 |
+| 关键词 | 按方案判 | 弹**一次**确认框，你点「开打」才开打 |
+| 断点账本 | 记 | 不记（岗位是你现场定的，没有名单可对） |
+
+代价写清楚了：中途你要是自己换了岗位，程序**不替你切回来**，直接停这一岗
+（`boss_greet.py:11483`）—— 拿 A 岗的词去打 B 岗的人比少打几个人严重。
+
+按 2026-11-12 的实测阶段耗时，手动档砍掉的是这三块：
+
+| 批次 | 切岗（阶段5） | 先筛岗位（阶段6） | 合计 |
+| --- | --- | --- | --- |
+| 13:15 采购机加件 | 27 s | 79 s | **106 s**（整批 849 s 的 12%） |
+| 12:55 SQA | 4 s | **816 s** | **820 s** |
+
+## 二、「读卡时间再缩减」：真正的刀口是一次遍历
+
+### 2.1 先算账（13:15 那批，47 个招呼 / 169 人判过 / 679 秒）
+
+| 动作 | 次数 | p50 | 合计 |
+| --- | --- | --- | --- |
+| 读卡片 | 43 | 1.69 s | 85 s |
+| 读按钮 | 44 | 1.43 s | 78 s |
+| 点招呼 | 48 | 1.64 s | 107 s |
+| 滚动 | 44 | 0.56 s | 63 s |
+| 判人 | 169 | 0.00 s | **0 s** |
+
+「判人」是关键词匹配，本来就是 0 秒 —— 时间全在**读界面**。
+而每一屏要读**两遍整树**：`greet_buttons()`（Button + 名字带「打招呼」）一遍，
+`screen_cards()`（ListItem）一遍。v2.9.3 已经把卡片内部的三遍扫描换成逐卡子树（0.09 秒），
+剩下的就是这两遍整树 FindAll —— 这台机器遍历一遍**跟树大小成正比、跟条件宽窄无关**，
+所以第二遍是纯白花。
+
+### 2.2 改法：CreateOrCondition 一次拿两种控件
+
+- `rpa_replica/uia.py`
+  - `_Automation._or_condition(a, b)`：vtable 第 28 项 `CreateOrCondition`
+    （23 CreatePropertyCondition / 25 CreateAndCondition / 28 CreateOrCondition，按 Windows SDK 顺序）。
+  - `Element.find_all_cond(cond)`：用外面拼好的条件跑一次 FindAll。
+    为什么不让调用方自己 `find_all()` 再筛：不带条件的 FindAll 返回整棵树（5800+ 节点），
+    逐个问 `control_type` 就是 5800 次 COM 往返，比省下来的还贵。
+- `rpa_replica/boss_greet.py`
+  - `SnapshotUnavailable(Exception)`：只表示「这个法子用不了」，**绝不表示这一屏没人**。
+  - `BossLocator._filter_greet_btns(cands)`：从 `greet_buttons` 里原样拆出来的三层过滤
+    （rect 合法 / 在可视区且不在头栏带 / ElementFromPoint 反查），口径一个字没改。
+  - `BossLocator._cards_from_items(items)`：从 `screen_cards` 里原样拆出来的读卡逻辑
+    （逐卡子树 → 空则整窗兜底 → 有头像才留 → 排序 → 填 `_read_cache`）。
+    拆的理由：一次遍历那条路手上已经有 ListItem 了，再调 `card_items()` 等于又扫一遍树。
+  - `BossLocator.screen_snapshot()`：拼 OR(Button, ListItem) → 一次 FindAll →
+    按 `control_type` 分流 → 按钮走三层过滤、卡片走 `_cards_from_items`，
+    返回 `(btns, cards)` 并把 `_screen_items` / `_read_cache` 填好。
+  - 主循环：先试 `screen_snapshot`，成功就跳过整屏读卡片；拿不到再退回老的两遍读。
+
+### 2.3 三条不能破的安全线
+
+1. **超时 ≠ 这条路不通。** `_uia_bounded` 现在把最后一次结果写进 `self._uia_last`
+   （`ok` / `timeout` / `refused`）。`timeout`、`refused` 仍然走老动作
+   （报「读按钮读不回来，这一轮重来」，绝不往下走）；只有「抛 SnapshotUnavailable」
+   才退回两遍读。混为一谈的话，客户端卡住时会连发两次读、把更多线程焊死。
+2. **读回卡片也算「树活着」。** 盖章判据从 `if btns:` 改成
+   `if btns or (_cards_ready and items):` —— 一屏可能一个按钮都没有但卡片在，
+   那不是空树，不该让 `_blank_guard` 白扫一遍。
+3. **退回老路时口径完全一致。** `screen_cards()` / `greet_buttons()` 保留原名、原签名，
+   只是内部改成调用新拆出来的函数，所以别的调用点（试判、扫描阶段）行为不变。
+
+## 三、回归
+
+- 新增 `tests/test_v2108_one_walk.py`：**15 passed**
+  - 一屏只许一次 `find_all_cond`，且不许再按条件扫树；
+  - OR 条件确实被拼出来；「继续沟通」不算打招呼按钮；没有定位信息 / OR 失败 → `SnapshotUnavailable`；
+  - `screen_cards` 改成委托后口径不变；小条（非卡片）照样被丢掉；
+  - 主循环源码：`screen_snapshot` 在 `greet_buttons` 之前；`timeout/refused` 仍判卡住；
+    合并成功时打 `读卡片(随一次遍历带上)`；退回老路时仍做整屏读卡片 + 缓存判据；
+  - `_uia_bounded` 的状态标记：`ok` / `timeout` / `refused`。
+- 改了一条既有用例：`test_v290_speed_one_tree_read::test_proof_stamp_only_on_successful_button_read`
+  的盖章判据从 `if btns:` 换成 `if btns or (_cards_ready and items):`（语义相同，多一支活证据）。
+- 全量（2.10.8 构建后）：**3670 passed, 22 subtests passed in 399.93s**，exit 0。
+
+## 四、预期收益（真机待验）
+
+- 每屏少一次整树遍历：`读按钮` 那一项应降到原来的约一半，`读卡片` 变成
+  `读卡片(随一次遍历带上)`（≈0 秒）。按 13:15 那批的量级估 **每批省 40~80 秒**。
+- 这是**行为零变化**的提速：一个判定词、一条闸门都没动。
+- 验收反面对照：同一岗位同一批的命中人数应与 2.10.7 基本一致（差 1~2 个属正常波动）；
+  人少了就是这条读法有漏洞，回滚 `BOSS自动打招呼.exe.bak_v2108_*`。
+
+## 五、构建与部署
+
+| 产物 | 大小 | SHA-256 |
+| --- | --- | --- |
+| `dist/BOSS自动打招呼.exe`（2.10.8.0） | 38,038,066 | `70D6465F1880612CA29412884C8FB2D50B226BA0B03F4322C3FDD0DB5ABC61F5` |
+| `installer/dist-installer/BOSS招聘助手-安装程序.exe` | 169,069,838 | `A7A88175D12902C30F1089CE2E252422C9335A9C8E6B0B67891A2D6005E553CE` |
+| `dist/BOSS自动打招呼-v2.10.8.zip` | 37,777,409 | `C4012AD94149406FA8D61EFE8FF241F2D9CDBE08B56C634C5B4ED7CBDA39B0FF` |
+
+- 安装包 `--selftest` → `SELFTEST OK`（problems = 无）。
+- 部署：桌面 exe 当时**没被占用**，`tools/deploy.py` 直接上，部署后 sha 一致（`70d6465f1880612c`），
+  桌面 `FileVersion` / `ProductVersion` 均为 **2.10.8.0**；`config.json` 一个字节没动
+  （词表仍是新的 53 条、`min_hits=5`、`ai_page=10`、`manual_mode=false`）。
+- 备份：`BOSS自动打招呼.exe.bak_v2108_1525`（= 2.10.7）、`使用说明.txt.bak_v2108_1525`、
+  `验收手册-v2.10.7.txt.bak_v2108_1525`。
+
+回滚一行命令（给用户手抄的那条）：
+
+```
+copy /Y "%USERPROFILE%\Desktop\BOSS自动打招呼\BOSS自动打招呼.exe.bak_v2108_1525" "%USERPROFILE%\Desktop\BOSS自动打招呼\BOSS自动打招呼.exe"
+```

@@ -1,0 +1,119 @@
+# -*- coding: utf-8 -*-
+"""ageanchor.py —— 清掉旧版（30 格）年龄锚点，避免 BOSS 改版后沿用错斜率（2026-12-07）。
+
+现场（本机 `filter_age_anchor.json`，13 条全中）
+------------------------------------------------
+    {"(1922, 1350, 144)": {"a": 1073.5, "b": 19.0},
+     "(1280, 808, 96)":  {"a": 897.5,  "b": 12.667}, ...}
+
+  · BOSS 2026-12-01 把年龄滑杆从 16~46（30 格）改成 16~60 + 「不限」（45 格）；
+  · 旧锚点的斜率是 30 格口径：96 DPI 12.667 px/岁、144 DPI 19.0 px/岁；
+  · 45 格口径应为：96 DPI 8.44 px/岁、144 DPI 12.67 px/岁 —— **旧值大 1.5 倍**；
+  · 这个文件的 key 只有 (窗口宽, 窗口高, DPI)，不含 BOSS 版本，而且
+    `updater.FORBID_FILES` 让它跨版本、跨机器一直带着走。
+
+结果：只要走到原始 `filter_ui.set_age_range`（agedrift 被关掉 / 没装上 / 某次
+异常回落），年龄就会按 1.5 倍斜率算，设 26-41 实际落到 33-51 这种区间 ——
+「年龄选择不准确」。
+
+本补丁做什么
+------------
+装补丁时（每次启动一次）读这个文件，**把斜率明显不是 45 格口径的条目删掉**：
+判据 `|b - 8.44*dpi/96| > 8.44*dpi/96 * 0.25` → 删。留下的是新口径的，不动。
+写回前备份 `filter_age_anchor.json.bak-YYYYMMDD-HHMMSS`；一条不剩就写 `{}`
+（文件留着，下次标定会自己写回去）。
+
+只动这一个缓存文件，不碰标定算法、不碰滑杆、不碰筛选方案。
+开关：`BOSS_AGEANCHOR=0` 不装；回滚：从 `bootstrap.PATCHES` 删 "ageanchor"。
+"""
+import io
+import json
+import os
+import time
+
+STATE = {"checked": 0, "dropped": 0, "kept": 0, "path": "", "backup": ""}
+
+PX_PER_YEAR_96 = 8.44      # 16~60 + 不限 = 45 格，96 DPI 下的每岁像素
+TOL = 0.25                 # 偏离 25% 以上判旧口径
+
+
+def _on():
+    v = str(os.environ.get("BOSS_AGEANCHOR", "1")).strip().lower()
+    return v not in ("0", "false", "off", "no")
+
+
+def _path():
+    d = os.environ.get("BOSS_APPDIR") or os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(d, "filter_age_anchor.json")
+
+
+def sanitize(path=None):
+    """返回 (删除条数, 保留条数, 备份路径)。文件不存在返回 (0,0,"")。"""
+    p = path or _path()
+    STATE["path"] = p
+    if not os.path.exists(p):
+        return 0, 0, ""
+    try:
+        raw = io.open(p, encoding="utf-8", errors="replace").read()
+        data = json.loads(raw) if raw.strip() else {}
+        if not isinstance(data, dict):
+            return 0, 0, ""
+    except Exception:
+        return 0, 0, ""
+    keep, drop = {}, []
+    for key, val in data.items():
+        STATE["checked"] += 1
+        try:
+            dpi = int(str(key).rstrip(")").split(",")[-1].strip())
+            b = float((val or {}).get("b") or 0)
+        except Exception:
+            drop.append(key)
+            continue
+        want = PX_PER_YEAR_96 * (dpi or 96) / 96.0
+        if b <= 0 or abs(b - want) > want * TOL:
+            drop.append(key)
+        else:
+            keep[key] = val
+    if not drop:
+        STATE["kept"] = len(keep)
+        return 0, len(keep), ""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    bak = "%s.bak-%s" % (p, stamp)
+    try:
+        io.open(bak, "w", encoding="utf-8").write(raw)
+        STATE["backup"] = bak
+    except Exception:
+        bak = ""
+    tmp = p + ".tmp"
+    io.open(tmp, "w", encoding="utf-8").write(
+        json.dumps(keep, ensure_ascii=False, indent=1))
+    os.replace(tmp, p)
+    STATE["dropped"] = len(drop)
+    STATE["kept"] = len(keep)
+    return len(drop), len(keep), bak
+
+
+def install(log=None):
+    if not _on():
+        if log:
+            log("[年龄锚点] BOSS_AGEANCHOR=0，不装")
+        return False
+    try:
+        n, kept, bak = sanitize()
+    except Exception as exc:
+        if log:
+            log("[年龄锚点] 清理失败（不影响跑批）：%r" % (exc,))
+        return False
+    if n:
+        msg = ("[年龄锚点] 删掉 %d 条旧口径锚点（BOSS 已改 16~60/45 格，旧值斜率大 1.5 倍），"
+               "保留 %d 条" % (n, kept))
+        if bak:
+            msg += "；原文件备份 %s" % os.path.basename(bak)
+        if log:
+            log(msg)
+    return True
+
+
+def report():
+    return dict(STATE)

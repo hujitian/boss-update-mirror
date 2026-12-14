@@ -1,0 +1,276 @@
+# -*- coding: utf-8 -*-
+"""revivefix.py —— 「岗中重启之后扶不回岗位」这条路的加固（2026-11-26）。
+
+真机证据（logs\\launcher.log，批次 005454-7734 / 010817-19cc 各停一次整批）
+--------------------------------------------------------------------------
+  01:19:51  白屏自救第 4 级成功：客户端已重开并读出界面
+  01:20:52  换新后 60 秒没等到岗位选择器（切岗时还会再试一次）
+  01:20:53  客户端刚重启过，回到岗位「」接着跑          ← 手里的岗位名/对象已经没了
+  01:21:09  重启后这一屏不是「」（读到 ''），重新选一次岗位
+  01:21:10  [切岗加固] 第一次没切到「」，抛 AttributeError：
+            'str' object has no attribute 'post_name'
+  01:21:20  停整批：[[STOP:OTHER]] 岗中重启后扶不回岗位「」，本批停手
+
+00:59 那次是同一个模子，只是抛的是 'NoneType' object has no attribute 'post_name'。
+
+字节码的问题出在三处（都已反汇编核对过，见 probe\\_dis_rehome*.out /
+_dis_selectpost.out / _dis_lightwatch.out）：
+  · `_rehome_after_revive(post)` 上手就 `getattr(post, "post_name", "")`，
+    接着 `select_post(post)` → `_switch_post(post)` → `post.post_name`；
+    传进来的只要是 str / None 就**必抛 AttributeError**，一步都做不了。
+  · `_restart_if_degraded` 在 `home = self._rehome_after_revive(post)` 为假时
+    直接 `_risk_abort("岗中重启后扶不回岗位…")` → **整批停手**。
+  · 于是「一只客户端重启后没站回岗位」被升级成「这一批全停」——用户看到的就是
+    「干着干着就不动了」。
+
+这个补丁做什么
+--------------
+只做三处类型/前置条件加固，判定口径、关键词、阈值、筛选、点击节奏一个字不碰：
+
+  ① `select_post`：拿到的不是岗位对象（str / None / 名字是空）时，先按名字
+     换回真的 `JobPost` 再切；换不出来就干净返回 False（不再抛 AttributeError）。
+     名字对照 `self.post_names` / `cfg.post_profiles`，绝不凭空造一个不认识的岗。
+  ② `_restart_if_degraded`：**手里没有能回得去的岗位就不重启**，返回 False
+     （= 现场仍可用，调用方按原路收工 → 只停这一岗）。重启完站不回岗位比不重启
+     更糟，这条把「整批停」降成「这一岗停」。
+  ③ `_rehome_after_revive`：传进来的 post 先归一化；原流程扶不回时，用 recover
+     那套**不换客户端**的阶梯再摆一次，并且必须 `_post_identity` 读到 "ok"
+     （顶部就是这一岗）才敢返回 True。读不到 / 对不上 → 照样 False。
+     「绝不在错页面上继续点人」这条闸门一点没松。
+
+回滚：bootstrap.PATCHES 里删掉 "revivefix"；文件留着。
+"""
+
+
+def _say(log, msg, *a):
+    try:
+        text = (msg % a) if a else msg
+    except Exception:
+        text = msg
+    for fn in (getattr(log, "info", None), log if callable(log) else None):
+        try:
+            if fn is not None:
+                fn(text)
+                return
+        except Exception:
+            continue
+
+
+def _getattr(obj, name, default=None):
+    try:
+        return getattr(obj, name, default)
+    except Exception:
+        return default
+
+
+def _name_of(post):
+    """岗位名：str 就是它自己；对象读 post_name；其余当没有名字。"""
+    if post is None or isinstance(post, (bytes, bytearray)):
+        return ""
+    if isinstance(post, str):
+        return post.strip()
+    try:
+        return str(getattr(post, "post_name", "") or "").strip()
+    except Exception:
+        return ""
+
+
+def _usable(post):
+    """能不能直接拿去切岗/回岗（真对象 + 有名字）。"""
+    if post is None or isinstance(post, (str, bytes, bytearray)):
+        return False
+    return bool(_name_of(post))
+
+
+def _describe(post):
+    if post is None:
+        return "None"
+    if isinstance(post, str):
+        return "岗位名 %r" % (post,)
+    name = _name_of(post)
+    return "%s（岗位名 %r）" % (type(post).__name__, name)
+
+
+def _known_names(self):
+    """这批认得的岗位名（self.post_names + cfg.post_profiles 的键）。"""
+    out = set()
+    val = _getattr(self, "post_names")
+    if isinstance(val, (list, tuple, set, dict)):
+        seq = val.keys() if isinstance(val, dict) else val
+        for x in seq:
+            if isinstance(x, str) and x.strip():
+                out.add(x.strip())
+    cfg = _getattr(self, "cfg")
+    val = _getattr(cfg, "post_names") if cfg is not None else None
+    if isinstance(val, (list, tuple, set, dict)):
+        seq = val.keys() if isinstance(val, dict) else val
+        for x in seq:
+            if isinstance(x, str) and x.strip():
+                out.add(x.strip())
+    profiles = _getattr(cfg, "post_profiles") if cfg is not None else None
+    if isinstance(profiles, dict):
+        for k in profiles.keys():
+            if isinstance(k, str) and k.strip():
+                out.add(k.strip())
+    return out
+
+
+def _find_post(self, post, boss_greet=None):
+    """把（可能已经变成 str / None 的）post 换回真岗位对象；换不出来返回 None。
+
+    只在失败路上调用。原则：**有名字就只按名字对，没名字只认 runner 自己记的
+    「当前岗」**，绝不从一批岗位里瞎挑一个出来。
+    """
+    if _usable(post):
+        return post
+    want = _name_of(post)
+
+    # ① runner 自己记的当前岗（单对象）
+    for attr in ("_cur_post", "current_post", "cur_post", "_post", "post"):
+        cand = _getattr(self, attr)
+        if _usable(cand) and (not want or _name_of(cand) == want):
+            return cand
+
+    if not want:
+        return None
+
+    # ② 这批岗位表里按名字找（同一只对象，post_code 等信息都还在）
+    for attr in ("posts", "post_list", "batch_posts", "plan_posts"):
+        val = _getattr(self, attr)
+        if isinstance(val, dict):
+            seq = list(val.values())
+        elif isinstance(val, (list, tuple, set)):
+            seq = list(val)
+        else:
+            continue
+        for cand in seq:
+            if _usable(cand) and _name_of(cand) == want:
+                return cand
+
+    # ③ 实在找不到对象，但名字确实是这批认得的岗 → 按名字造一只
+    #    （字节码里没人读 post_code，留空不影响切岗/筛选/判定）
+    if boss_greet is not None and want in _known_names(self):
+        try:
+            return boss_greet.JobPost(want, "")
+        except Exception:
+            return None
+    return None
+
+
+def _identity(self, post):
+    """(状态, 顶部读到的名字)。状态只有 ok / mismatch / unknown。"""
+    fn = _getattr(self, "_post_identity")
+    if not callable(fn):
+        return "unknown", ""
+    out = fn(post, 2)
+    if isinstance(out, (tuple, list)) and len(out) >= 2:
+        return str(out[0]), out[1]
+    return str(out), ""
+
+
+def install(log=print):
+    try:
+        from . import boss_greet
+    except Exception as exc:
+        _say(log, "[回岗] 装不上（不影响跑批）：%s", exc)
+        return False
+
+    cls = getattr(boss_greet, "GreetRunner", None)
+    if cls is None:
+        _say(log, "[回岗] 找不到 GreetRunner，跳过")
+        return False
+
+    if getattr(cls, "_revivefix", 0) >= 1:
+        return False
+
+    # ---- ① 切岗：不是岗位对象就先换回来，换不出来干净返回 False ----
+    orig_sp = _getattr(cls, "select_post")
+    if callable(orig_sp) and not getattr(orig_sp, "_revivefix_sp", False):
+        def select_post_revive(self, post=None, *a, **k):
+            if _usable(post):
+                return orig_sp(self, post, *a, **k)
+            p = _find_post(self, post, boss_greet)
+            if p is None:
+                _say(log, "[回岗] 切岗要的是 %s —— 手里没有这个岗位对象，"
+                          "不切、不抛错（原来是 AttributeError）", _describe(post))
+                try:
+                    self.summary.post_read = "读不到"
+                except Exception:
+                    pass
+                return False
+            _say(log, "[回岗] 切岗拿到的是 %s → 换成岗位对象「%s」再切",
+                 _describe(post), _name_of(p))
+            return orig_sp(self, p, *a, **k)
+
+        select_post_revive.__name__ = "select_post"
+        select_post_revive.__doc__ = getattr(orig_sp, "__doc__", None)
+        select_post_revive._revivefix_sp = True
+        cls.select_post = select_post_revive
+
+    # ---- ② 重启前必须有一个「回得去」的岗位 ----
+    orig_rs = _getattr(cls, "_restart_if_degraded")
+    if callable(orig_rs) and not getattr(orig_rs, "_revivefix_rs", False):
+        def restart_if_degraded_revive(self, post=None, *a, **k):
+            p = _find_post(self, post, boss_greet)
+            if p is None:
+                _say(log, "[回岗] 要整只重启，但手里没有能回得去的岗位（给的是 %s）—— "
+                          "这次不重启：重启完站不回岗位会把整批带停，按原路收工（只停这一岗）",
+                     _describe(post))
+                return False
+            return orig_rs(self, p, *a, **k)
+
+        restart_if_degraded_revive.__name__ = "_restart_if_degraded"
+        restart_if_degraded_revive.__doc__ = getattr(orig_rs, "__doc__", None)
+        restart_if_degraded_revive._revivefix_rs = True
+        cls._restart_if_degraded = restart_if_degraded_revive
+
+    # ---- ③ 回岗：先归一化；扶不回再摆一次，但必须核得上身份 ----
+    orig_rh = _getattr(cls, "_rehome_after_revive")
+    if callable(orig_rh) and not getattr(orig_rh, "_revivefix_rh", False):
+        def rehome_after_revive_fix(self, post=None, *a, **k):
+            p = _find_post(self, post, boss_greet)
+            if p is None:
+                _say(log, "[回岗] 回岗拿到的是 %s，手里也没有能核的岗位对象 —— "
+                          "按原路返回 False（原流程在这里会抛 AttributeError）",
+                     _describe(post))
+                return False
+            if not _usable(post):
+                _say(log, "[回岗] 回岗拿到的是 %s → 换成岗位对象「%s」再回",
+                     _describe(post), _name_of(p))
+            try:
+                ok = orig_rh(self, p, *a, **k)
+            except Exception as exc:
+                _say(log, "[回岗] 原回岗流程抛了 %s：%s —— 交给摆正阶梯",
+                     type(exc).__name__, exc)
+                ok = False
+            if ok:
+                return True
+
+            # 兜底：recover 那套（不换客户端）摆一次，核得上才算扶回来
+            try:
+                from . import recover
+                if not recover.may_act(self, boss_greet):
+                    return False
+                if not recover.recover_scene(self, p, 0, "重启后回不了岗",
+                                             log=log, boss_greet=boss_greet):
+                    return False
+                state, cur = _identity(self, p)
+                if state == "ok":
+                    _say(log, "[回岗] 原流程扶不回，摆正阶梯扶回来了（顶部=%r）", cur)
+                    return True
+                _say(log, "[回岗] 摆正之后核身份是 %s（顶部=%r）—— 不接着点人，按原路停",
+                     state, cur)
+            except Exception as exc:
+                _say(log, "[回岗] 摆正兜底出错：%s", exc)
+            return False
+
+        rehome_after_revive_fix.__name__ = "_rehome_after_revive"
+        rehome_after_revive_fix.__doc__ = getattr(orig_rh, "__doc__", None)
+        rehome_after_revive_fix._revivefix_rh = True
+        cls._rehome_after_revive = rehome_after_revive_fix
+
+    cls._revivefix = 1
+    _say(log, "[回岗] 已挂：重启前必须手里有能回得去的岗位（没有就不重启，只停这一岗）；"
+              "回岗拿到的是一串名字会先换成岗位对象；原流程扶不回时用摆正阶梯再试一次，"
+              "核不上身份仍然停")
+    return True

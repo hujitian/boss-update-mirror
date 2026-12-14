@@ -1,0 +1,128 @@
+# -*- coding: utf-8 -*-
+"""greetdiag.py —— 「点招呼打空」只读诊断（2026-11-25 07:4x）。
+
+现场（批次 070928-0e63，岗 2 品质工程师 IQC/PCBA）
+----------------------------------------------------
+    点击 21 次 ｜ 判「没点着」14 次 ｜ 真打上 12 个   → 成功率约六成
+    每次打空要等 11～31 秒才判失败，然后「先放过」这个人
+    邓桥 07:17:55→07:18:08（13 秒）、阮宇通 07:19:00→07:19:25（25 秒）、
+    梁华标 07:19:42→07:20:13（31 秒）、俞金城 07:36:57→07:37:09（12 秒）
+
+为什么要先诊断再改
+------------------
+`_click_greet` 只有 2 秒的验按钮窗口（`end = time.time() + 2.0`），但实测一次
+打空要 11～31 秒 —— 说明**那 2 秒里只跑了一两次 `btn.name`，每次卡住好几秒**。
+卡住的那一下，到底是「元素过期、rect 是 0×0」还是「点上了但读回来还是旧名字」，
+光看日志分不出来。而这两种原因对应的修法完全不同：
+
+    rect 是 0×0 / 窗口外  → 元素过期，点之前要按人名重找按钮（改了会动行为）
+    rect 正常但判失败      → 点击大概率打上了，只是验证读错（改了会影响计数）
+
+所以这个补丁**只读不改**：在 `_click_greet` 外面包一层，记耗时、结果，判失败/慢
+的时候才补读一次 rect。**正常点的那条路一次 UIA 都不多读**——原版自己读一次
+`btn.rect` 已经够贵了（树爆的时候一次 20 秒），诊断再加一次就是给病人放血查体。
+
+判读方式
+--------
+    [点诊] 张三 rect=138x48@(1177,287) 结果=False 耗时=12.3 秒
+    → rect 正常。点在按钮正中，说明是「点了但没验出来」这一类。
+    [点诊] 张三 rect=0x0@(0,0) 结果=False 耗时=0.0 秒
+    → 元素过期。这类才是真打空，点之前必须重找。
+
+回滚：从 `bootstrap.PATCHES` 里去掉 "greetdiag" 即可（文件留着）。
+"""
+import time
+
+STATE = {"n": 0, "fail": 0, "zero": 0, "slow": 0, "worst": 0.0, "spent": 0.0}
+
+
+def _fmt(rect):
+    try:
+        w = int(rect[2]) - int(rect[0])
+        h = int(rect[3]) - int(rect[1])
+        return "%dx%d@(%d,%d)" % (w, h, int(rect[0]), int(rect[1]))
+    except Exception:
+        return "?"
+
+
+def _bad_rect(rect):
+    try:
+        return (int(rect[2]) - int(rect[0])) <= 0 or (int(rect[3]) - int(rect[1])) <= 0
+    except Exception:
+        return True
+
+
+def report(log=print):
+    try:
+        log("[点诊] 累计：点了 %d 次、判失败 %d 次（其中 rect 是 0 尺寸 %d 次）、"
+            "慢于 3 秒 %d 次、最慢 %.1f 秒、点招呼总共 %.1f 秒"
+            % (STATE["n"], STATE["fail"], STATE["zero"], STATE["slow"],
+               STATE["worst"], STATE["spent"]))
+    except Exception:
+        pass
+
+
+def install(log=print):
+    try:
+        from . import boss_greet
+    except Exception as exc:
+        log("[点诊] 装不上（不影响跑批）：%s" % exc)
+        return False
+
+    cls = getattr(boss_greet, "GreetRunner", None)
+    if cls is None:
+        log("[点诊] 找不到 GreetRunner（版本对不上？）")
+        return False
+    orig = getattr(cls, "_click_greet", None)
+    if orig is None:
+        log("[点诊] GreetRunner 上没有 _click_greet")
+        return False
+    if getattr(orig, "_greetdiag", False):
+        return False
+
+    def _click_greet_diag(self, btn, want="", post=None):
+        # 2026-11-25 12:xx 自查：原版 _click_greet 自己第一件事就是读 btn.rect
+        # （字节码 offset 38），这里再读一次等于把同一次 UIA 读付两遍。树爆到
+        # 4936 个节点时一次读 20 秒，那 2 秒验证窗口就是这么被吃掉的 ——
+        # 诊断补丁不能给被诊断的路径加成本。所以改成：**正常点不读**，
+        # 只有判失败 / 慢于 3 秒、确定要写日志时，才补读一次 rect（日志本来就要）。
+        t0 = time.time()
+        res = None          # orig 抛异常时保持 None，异常照常往外抛
+        try:
+            res = orig(self, btn, want, post)
+        finally:
+            dt = time.time() - t0
+            STATE["n"] += 1
+            STATE["spent"] += dt
+            if dt > STATE["worst"]:
+                STATE["worst"] = dt
+            if not res:
+                STATE["fail"] += 1
+            if dt >= 3.0:
+                STATE["slow"] += 1
+            # 失败、慢才记一行；正常的点招呼不刷屏，也不多读一次 UIA
+            if (not res) or dt >= 3.0:
+                rect = None
+                try:
+                    rect = btn.rect
+                except Exception:
+                    rect = None
+                bad = rect is None or _bad_rect(rect)
+                if bad:
+                    STATE["zero"] += 1
+                try:
+                    log("[点诊] %s rect=%s 结果=%s 耗时=%.1f 秒"
+                        % (want or "?", _fmt(rect) if rect else "?",
+                           "ok" if res else "False", dt))
+                except Exception:
+                    pass
+        return res
+
+    _click_greet_diag.__name__ = "_click_greet"
+    _click_greet_diag._greetdiag = 1
+    _click_greet_diag._inner = orig
+    cls._click_greet = _click_greet_diag
+    cls._greetdiag = 1
+    log("[点诊] 已装：只计次数/耗时/结果，**正常点不读任何 UIA**；"
+        "失败或慢于 3 秒才补读一次 rect 并记一行")
+    return True

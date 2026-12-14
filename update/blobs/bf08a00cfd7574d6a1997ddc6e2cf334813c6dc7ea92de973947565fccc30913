@@ -1,0 +1,342 @@
+# -*- coding: utf-8 -*-
+"""filterrecover.py —— 筛选失败前的窗口/抽屉恢复（2026-12-13）。
+
+现场（app-20261213.log 19:05）：
+  · 客户端先被最小化，`[按钮可达] 加宽失败：窗口最小化了`
+  · 随后 hwnd 一度“没找到”，再出现时 `1922x1214 可见/被挡`
+  · 第 17 步心跳卡了 2 分 30 秒，名单 0；`_apply_filters` 两次都失败，
+    走到 `_filter_failed_go`，没人拍板 → 整批停在第 29 步。
+
+这不是年龄斜率/专业网格每次都算错；是筛选动作落在了一个不可用的窗口上。
+本补丁只做三件事，全部在 `filter_ui.apply_spec` 外面：
+
+  1. 调用前：窗口最小化/不可见 → `geokeep.repair` 或 SW_RESTORE + 抢前台；
+     还原不回来就按原逻辑失败，不在最小化窗口上盲点。
+  2. 失败后：只对**瞬态原因**（最小化/被挡/窗口/坐标/抽屉/浮层/读不到/超时）
+     做一次恢复：还原窗口 → 关抽屉 → 重开抽屉 → 再调一次 apply_spec。
+  3. 非瞬态失败（专业未设、两次没勾上等）不重试，原样返回，避免空转。
+
+不改：判定、关键词、阈值、次数、筛选内容、点击节奏、登录态。
+回滚：删 bootstrap.PATCHES 里的 "filterrecover"，或 BOSS_FILTERRECOVER=0。
+"""
+import time
+
+STATE = {
+    "calls": 0,
+    "pre_restore": 0,
+    "pre_front": 0,
+    "stale_hwnd": 0,
+    "retries": 0,
+    "recovered": 0,
+    "gave_up": 0,
+    "last": "",
+}
+_LOG = [None]
+_ORIG = [None]
+
+TRANSIENT = ("最小化", "被挡", "窗口", "坐标", "抽屉", "浮层", "读不到",
+             "超时", "几何", "前台", "遮挡", "没找到", "不可见",
+             "设不到", "复核没过", "滑杆")
+
+
+def _on():
+    import os
+    v = str(os.environ.get("BOSS_FILTERRECOVER", "1")).strip().lower()
+    return v not in ("0", "false", "off", "no")
+
+
+def _say(log, msg, *a):
+    try:
+        text = (msg % a) if a else msg
+    except Exception:
+        text = msg
+    sink = log or _LOG[0]
+    if sink is not None:
+        try:
+            sink(text)
+            return
+        except Exception:
+            pass
+    print(text)
+
+
+def _sink(log):
+    """统一成单参数回调，给 geokeep.repair 这类 log=print 的接口用。"""
+    if log is None:
+        return lambda m: _say(None, m)
+    return log
+
+
+def _alive(hwnd):
+    try:
+        import ctypes
+        return bool(hwnd) and bool(ctypes.windll.user32.IsWindow(int(hwnd)))
+    except Exception:
+        return False
+
+
+def _hwnd(main):
+    """传入句柄失效（客户端重建窗口）就重新找主窗，别拿死句柄点空气。"""
+    try:
+        h = int(main or 0)
+    except Exception:
+        h = 0
+    if h and _alive(h):
+        return h
+    try:
+        from . import filter_ui as fu
+        h2 = int(fu.find_main() or 0)
+        return h2 if _alive(h2) else 0
+    except Exception:
+        return 0
+
+
+def _is_fg(hwnd):
+    """窗口是不是前台（或被前台窗口的根窗）。读不到就放行。"""
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        u.GetForegroundWindow.restype = ctypes.c_void_p
+        u.GetAncestor.restype = ctypes.c_void_p
+        u.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        fg = int(u.GetForegroundWindow() or 0)
+        if not fg or fg == int(hwnd):
+            return True
+        return int(u.GetAncestor(ctypes.c_void_p(fg), 2) or 0) == int(hwnd)
+    except Exception:
+        return True
+
+
+def _maximize_if_needed(hwnd, log=None):
+    """最小化先还原，然后确保最大化。已经最大化的窗口绝不 SW_RESTORE。
+
+    2026-12-14 现场：`_bring_front` / `_restore` 原来无条件 ShowWindow(…, 9)。
+    SW_RESTORE 会把最大化窗口打回进入最大化前的普通尺寸（日志里
+    2582x1562 → 1923x1215），随后 UIA 只剩可视区、筛选/年龄一起失效。
+    """
+    try:
+        import ctypes
+        import ctypes.wintypes as w
+        u = ctypes.windll.user32
+        h = w.HWND(hwnd)
+        if u.IsIconic(h):
+            u.ShowWindow(h, 9)              # 只在最小化时还原
+            time.sleep(0.25)
+        if not u.IsZoomed(h):
+            u.ShowWindow(h, 3)              # SW_MAXIMIZE，保住基准坐标
+            time.sleep(0.3)
+        return True
+    except Exception as exc:
+        _say(log, "[筛选恢复] 最大化失败：%r", exc)
+        return False
+
+
+def _bring_front(hwnd, log=None):
+    """抢回前台。SetForegroundWindow 单独调会被系统拦，优先用 toollaunch 的 AttachThreadInput 版。"""
+    if not hwnd:
+        return False
+    try:
+        from . import toollaunch
+        toollaunch.force_front(hwnd)
+        time.sleep(0.25)
+        if _is_fg(hwnd):
+            return True
+    except Exception as exc:
+        _say(log, "[筛选恢复] toollaunch 抢前台失败（继续 Win32）：%r", exc)
+    try:
+        import ctypes
+        import ctypes.wintypes as w
+        u = ctypes.windll.user32
+        h = w.HWND(hwnd)
+        # 只有最小化才还原；还原后补最大化，绝不把最大化窗口降级
+        if u.IsIconic(h):
+            u.ShowWindow(h, 9)              # SW_RESTORE
+            time.sleep(0.25)
+            u.ShowWindow(h, 3)              # SW_MAXIMIZE
+            time.sleep(0.25)
+        u.SetForegroundWindow(h)
+        u.BringWindowToTop(h)
+        time.sleep(0.3)
+        return _is_fg(hwnd)
+    except Exception as exc:
+        _say(log, "[筛选恢复] Win32 抢前台失败：%r", exc)
+        return False
+
+
+def _window_ok(hwnd):
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        return bool(u.IsWindow(hwnd)) and bool(u.IsWindowVisible(hwnd)) \
+            and not bool(u.IsIconic(hwnd))
+    except Exception:
+        return False
+
+
+def _full_ok(hwnd):
+    """窗口是否铺满主屏（geokeep 同口径）。
+
+    2026-12-14 现场：1923x1215 的可见窗口 `_window_ok` 为真，旧逻辑不还原，
+    但 Chromium 只把可视区暴露进 UIA —— 工具栏「筛选」被挤出树，抽屉打不开。
+    铺满这一条必须在设筛选前检查。
+    """
+    try:
+        from . import geokeep
+        return bool(geokeep._ok(hwnd))
+    except Exception:
+        return True
+
+
+def _restore(hwnd, log=None):
+    """还原/最大化 + 抢前台。只用现成的 geokeep，失败再走 Win32 兜底。"""
+    if not hwnd:
+        return False
+    try:
+        from . import geokeep
+        if geokeep.repair(hwnd, _sink(log), wait=2.0):
+            # repair 只看「最大化/最小化」，不管遮挡；窗口可见但被 ZCode 之类压着
+            # 时它直接返回 True（19:06 现场 1922x1214 可见/被挡就是这么卡的）。
+            if not _is_fg(hwnd):
+                _bring_front(hwnd, log)
+            return _window_ok(hwnd)
+    except Exception as exc:
+        _say(log, "[筛选恢复] geokeep 还原失败（继续 Win32）：%r", exc)
+    try:
+        import ctypes
+        import ctypes.wintypes as w
+        u = ctypes.windll.user32
+        # 2026-12-14：这里原来无条件 SW_RESTORE，同样会把最大化窗口降级。
+        # geokeep 失败时才走到这里，按「最小化→还原→最大化」处理。
+        _maximize_if_needed(hwnd, log)
+        u.SetForegroundWindow(w.HWND(hwnd))
+        time.sleep(0.3)
+        return _window_ok(hwnd)
+    except Exception as exc:
+        _say(log, "[筛选恢复] Win32 还原失败：%r", exc)
+        return False
+
+
+def _reopen_drawer(hwnd, log=None):
+    if not hwnd:
+        return False
+    try:
+        from . import filter_ui as fu
+    except Exception:
+        return False
+    try:
+        if fu.drawer_open(hwnd):
+            fu.close_drawer(hwnd)
+            time.sleep(0.35)
+    except Exception:
+        pass
+    try:
+        ok = bool(fu.open_drawer(hwnd, timeout=6.0))
+        time.sleep(0.6)
+        return ok
+    except Exception as exc:
+        _say(log, "[筛选恢复] 重开抽屉失败：%r", exc)
+        return False
+
+
+def _transient(out):
+    text = ""
+    if isinstance(out, dict):
+        text = " ".join(str(out.get(k) or "") for k in ("why", "error"))
+    return any(t in text for t in TRANSIENT)
+
+
+def install(log=None):
+    _LOG[0] = log
+    if not _on():
+        _say(log, "[筛选恢复] BOSS_FILTERRECOVER=0，不装")
+        return False
+    try:
+        from . import filter_ui as fu
+    except Exception as exc:
+        _say(log, "[筛选恢复] filter_ui 导入失败，不装：%r", exc)
+        return False
+    orig = getattr(fu, "apply_spec", None)
+    if not callable(orig):
+        _say(log, "[筛选恢复] 找不到 apply_spec，不装")
+        return False
+    if getattr(orig, "_filterrecover", False):
+        return False
+    _ORIG[0] = orig
+
+    def apply_spec(spec, main=None, log=print, dry=False):
+        STATE["calls"] += 1
+        try:
+            raw = int(main or 0)
+        except Exception:
+            raw = 0
+        m = _hwnd(main)
+        if raw and not m:
+            STATE["stale_hwnd"] += 1
+            _say(log, "[筛选恢复] 句柄 %s 已失效（客户端重建过窗口）→ 重新找主窗" % raw)
+        if m and not _window_ok(m):
+            STATE["pre_restore"] += 1
+            _say(log, "[筛选恢复] 设筛选前窗口不可用（最小化/不可见）→ 先还原")
+            _restore(m, log)
+        elif m and not _full_ok(m):
+            STATE["pre_restore"] += 1
+            _say(log, "[筛选恢复] 设筛选前窗口没铺满（UIA 只暴露可视区）→ 先最大化")
+            _restore(m, log)
+        elif m and not _is_fg(m):
+            STATE["pre_front"] += 1
+            _say(log, "[筛选恢复] 设筛选前客户端不在前台（被别的窗口压着）→ 先抢回前台")
+            _bring_front(m, log)
+        try:
+            out = orig(spec, m, log, dry)
+        except Exception as exc:
+            out = {"ok": False, "picked": [], "missing": [],
+                   "why": "apply_spec 抛异常：%r" % (exc,)}
+        if isinstance(out, dict) and out.get("ok"):
+            return out
+        if not isinstance(out, dict):
+            STATE["last"] = "apply_spec 返回非字典：%r" % (out,)
+            return out
+        if not _transient(out):
+            STATE["last"] = str((out or {}).get("why") or "")
+            return out
+        why = str((out or {}).get("why") or (out or {}).get("error")
+                  or "瞬态筛选失败")
+        STATE["last"] = why
+        STATE["retries"] += 1
+        _say(log, "[筛选恢复] 第 1 次失败（%s）→ 还原窗口/重开抽屉后重试一次", why)
+        if m:
+            _restore(m, log)
+            _reopen_drawer(m, log)
+        time.sleep(0.8)
+        try:
+            out2 = orig(spec, m, log, dry)
+        except Exception as exc:
+            out2 = {"ok": False, "picked": [], "missing": [],
+                    "why": "重试抛异常：%r" % (exc,)}
+        if isinstance(out2, dict) and out2.get("ok"):
+            STATE["recovered"] += 1
+            _say(log, "[筛选恢复] 恢复后筛选成功")
+            return out2
+        if not isinstance(out2, dict):
+            out2 = {"ok": False, "picked": [], "missing": [],
+                    "why": "重试返回非字典：%r" % (out2,)}
+        STATE["gave_up"] += 1
+        _say(log, "[筛选恢复] 恢复后仍失败（%s），按原逻辑上报",
+             str((out2 or {}).get("why") or "")[:120])
+        return out2
+
+    apply_spec.__name__ = "apply_spec"
+    apply_spec.__doc__ = getattr(orig, "__doc__", None)
+    apply_spec._filterrecover = True
+    fu.apply_spec = apply_spec
+    _say(log, "[筛选恢复] 已装：瞬态窗口/抽屉失败重试一次；不改筛选内容/阈值")
+    return True
+
+
+def uninstall():
+    try:
+        from . import filter_ui as fu
+        if _ORIG[0] is not None:
+            fu.apply_spec = _ORIG[0]
+        return True
+    except Exception:
+        return False

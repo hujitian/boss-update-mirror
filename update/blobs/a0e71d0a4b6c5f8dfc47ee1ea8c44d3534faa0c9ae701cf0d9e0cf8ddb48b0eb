@@ -1,0 +1,508 @@
+# -*- coding: utf-8 -*-
+"""kwgate.py —— 关键词必要条件/最低分外层硬闸。
+
+冻结 keyword.judge 的 `min_score` 只参与提示文案，且 aijudge.split_must
+把必要词默认截到 2 个。这里不改词表、不替换用户词，只在外层恢复两个
+安全语义：必要词全量传递；Verdict 有缺必要词、排除词或最低分不足时永不
+放行。AI 不可用时的 keyword fallback 也不能绕过这道闸。
+
+必要词上限只对「用户词表」那一次 split_must 抬高（GreetRunner._reqs 的
+第一处调用）。_reqs 里第二处调用传的是 AI/学习计划自己写的必要项 ——
+冻结语义刻意把它截到 MUST_CAP=2、其余降成加分项（“降级不丢”），本补丁
+不再把这个上限也抬掉：实际日志 logs/ai_rules.json 里两条 AI 计划各有 5 个
+必要项，若全量升为硬闸，公用设备岗几乎无人能过，等于把岗打死。
+
+最终 AI 复核（_judge_scan / _verdict_detail）：冻结版在缺必要词但加分项
+命中 >= KW_RESCUE_HITS(3) 时会把候选人交给 AI，AI 说 fit 就直接放行；
+keyword_mode='all' 也走同一条 AI 放行口。本补丁在 AI 放行之后再过一道
+硬闸：命中排除词、或「用户词表」的必要词没有全中，就把 yes 改回 no。
+用户必要词取自 _reqs 第一处 split_must 的结果（在 _reqs 可能把 must 换成
+AI 计划 must 之前采集），因此这里只约束用户写的 keywords_must —— AI 计划
+自身 must 的 MUST_CAP=2 降级（2 条硬闸 + 其余转加分）保持冻结原样。
+_verdict_detail 只有卡片文本，也按同一套用户词表复核。
+
+回滚：从 bootstrap.PATCHES 删除 ``kwgate``，或设置 BOSS_KWGATE=0。
+"""
+import os
+import threading
+
+from . import patchutil as pu
+
+MARK = "[关键词硬闸]"
+STATE = {
+    "installed": False,
+    "judged": 0,
+    "blocked_min_score": 0,
+    "blocked_missing": 0,
+    "blocked_exclude": 0,
+    "must_uncapped": 0,
+    "fallback_blocked": 0,
+    "ai_blocked": 0,
+}
+
+# post_name -> (用户 keywords_must, 用户排除词)。由 _reqs 包在入口/出口采集，
+# 给「AI fit 也要过用户 must」的最终复核用。上限 128 个岗位，超了整表清空。
+_USER_MUST = {}
+_USER_CAP = 128
+
+# 「这一次 split_must 是用户词表」的线程内许可证。_reqs 进门发一张，
+# 第一处 split_must 用掉；第二处（AI 计划）拿不到，保持冻结的 MUST_CAP。
+# _reqs 包不上（版本对不上）时退回旧口径：整条 split_must 都抬上限 ——
+# 宁可对 AI 计划偏严，也不能让用户写的必要词被默默降级。
+_LOCAL = threading.local()
+_REQS_OK = {"v": False}
+
+
+def _uncap_take():
+    try:
+        left = int(getattr(_LOCAL, "uncap", 0) or 0)
+    except Exception:
+        left = 0
+    if left > 0:
+        _LOCAL.uncap = left - 1
+        return True
+    return False
+
+
+def _on():
+    return pu.env_on("BOSS_KWGATE", True)
+
+
+def _seq(v):
+    if v is None:
+        return []
+    if isinstance(v, str):
+        return [v] if v.strip() else []
+    try:
+        return [str(x).strip() for x in v if str(x).strip()]
+    except Exception:
+        return []
+
+
+def _num(v, default=0):
+    """解析最低分；非法的非空值返回 None，绝不按 0 放行。"""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        try:
+            return float(default)
+        except Exception:
+            return 0.0
+    try:
+        n = float(v)
+        if n != n or n in (float("inf"), float("-inf")) or n < 0:
+            return None
+        return n
+    except Exception:
+        return None
+
+
+def _why(v, text, req=0, got=None):
+    """只补原因，不写候选人文本，避免日志泄露卡片内容。
+
+    min_score 那一路必须留痕：否则日志只剩「加分 2/3」+ 跳过，正是 kwhy
+    想消灭的「评分够却莫名其妙跳过」假象。
+    """
+    try:
+        old = str(getattr(v, "why", "") or "")
+        tags = []
+        if getattr(v, "missing", None):
+            tags.append("缺必要条件(%d)" % len(_seq(v.missing)))
+        if getattr(v, "bad", None):
+            tags.append("命中排除词(%d)" % len(_seq(v.bad)))
+        if req:
+            if got is None:
+                tags.append("最低分不足(要求%s分)" % req)
+            else:
+                tags.append("最低分 %s<%s" % (got, req))
+        if tags and "关键词硬闸" not in old:
+            v.why = (old + "｜" if old else "") + "关键词硬闸：" + "、".join(tags)
+    except Exception:
+        pass
+
+
+def _post_key(post):
+    try:
+        n = str(getattr(post, "post_name", "") or "")
+    except Exception:
+        n = ""
+    if not n:
+        try:
+            n = str(post or "")
+        except Exception:
+            n = ""
+    return n
+
+
+def _ai_why(why):
+    """只看冻结 _judge_scan / _verdict_detail 给 AI 放行写的前缀。"""
+    w = str(why or "")[:12]
+    return w.startswith("AI 判") or w.startswith("AI 复核")
+
+
+def _must_reason(card, v, um, nots, kw):
+    """AI 放行前的硬闸复核。返回原因字符串 = 拦；空 = 放。
+
+    · v.bad（排除词）任何来源都拦；
+    · 采到用户 must 时，用同一 keyword.judge 按 need=0 复核，缺一条就拦；
+    · 没采到用户 must（_reqs 包不上）才退回 v.missing 兜底。
+    不碰 AI 计划自己 must 的冻结降级：um 只来自用户词表那一处 split_must。
+    """
+    bad = _seq(getattr(v, "bad", None)) if v is not None else []
+    if bad:
+        return "关键词硬闸：AI 放行但命中排除词(%s)" % "、".join(bad[:6])
+    if um is not None:
+        if not um and not nots:
+            return ""
+        if not card:
+            return "关键词硬闸：卡片为空，无法复核用户必要条件（fail-closed）"
+        try:
+            nv = kw.judge(card, list(um), (), list(nots), need=0,
+                          alias_auto=True, fuzzy=False, min_score=0)
+        except Exception:
+            return "关键词硬闸：用户必要条件复核失败（fail-closed）"
+        miss = _seq(getattr(nv, "missing", None))
+        bad2 = _seq(getattr(nv, "bad", None))
+        if miss:
+            return "关键词硬闸：AI 放行但用户必要条件未满足(%s)" % "、".join(miss[:6])
+        if bad2:
+            return "关键词硬闸：AI 放行但用户排除词命中(%s)" % "、".join(bad2[:6])
+        if not bool(getattr(nv, "ok", False)):
+            return "关键词硬闸：用户必要条件未全中"
+        return ""
+    miss = _seq(getattr(v, "missing", None)) if v is not None else []
+    if miss:
+        return "关键词硬闸：AI 放行但缺必要条件(%s)" % "、".join(miss[:6])
+    return ""
+
+
+def _user_must(post):
+    """取该岗采集到的用户 must/排除词。返回 (um, nots, missing)。
+
+    missing=True 表示 _reqs 已包上、但这个岗没采到（fail-closed 用）；
+    _reqs 没包上时返回 missing=False，退回 _must_reason 的 v.missing 兜底。
+    """
+    key = _post_key(post)
+    if key in _USER_MUST:
+        um, nots = _USER_MUST.get(key)
+        return um, nots, False
+    return None, (), bool(_REQS_OK["v"])
+
+
+def _wrap_scan(kw, log):
+    """包 _judge_scan：AI 放行（why 以「AI 判/复核」开头）的，再过一道硬闸。"""
+    try:
+        from . import boss_greet as bg
+    except Exception:
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    orig = getattr(cls, "_judge_scan", None) if cls is not None else None
+    if not callable(orig) or getattr(orig, "_kwgate_scan", False):
+        return False
+
+    def judge_scan(self, post, seen, *a, **k):
+        out = orig(self, post, seen, *a, **k)
+        try:
+            if isinstance(out, dict):
+                um, nots, missing = _user_must(post)
+                for ck, val in list(out.items()):
+                    if not (isinstance(val, (tuple, list)) and len(val) >= 2):
+                        continue
+                    if not bool(val[0]):
+                        continue
+                    why = str(val[1] or "")
+                    if not _ai_why(why):
+                        continue
+                    ent = seen.get(ck) if isinstance(seen, dict) else None
+                    card = ""
+                    v = None
+                    if isinstance(ent, dict):
+                        card = str(ent.get("card") or ent.get("text") or "")
+                        v = ent.get("kw")
+                    if missing:
+                        reason = "关键词硬闸：用户必要条件采集缺失（fail-closed）"
+                    else:
+                        reason = _must_reason(card, v, um, nots, kw)
+                    if reason:
+                        out[ck] = (False, why + "｜" + reason)
+                        STATE["ai_blocked"] += 1
+        except Exception:
+            pass
+        return out
+
+    judge_scan.__name__ = "_judge_scan"
+    judge_scan.__doc__ = getattr(orig, "__doc__", None)
+    judge_scan._kwgate_scan = True
+    judge_scan._inner = orig
+    cls._judge_scan = judge_scan
+    return True
+
+
+def _wrap_detail(kw, log):
+    """包 _verdict_detail（单卡复核）：AI 放行的 4 元组同样过滤。"""
+    try:
+        from . import boss_greet as bg
+    except Exception:
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    orig = getattr(cls, "_verdict_detail", None) if cls is not None else None
+    if not callable(orig) or getattr(orig, "_kwgate_detail", False):
+        return False
+
+    def verdict_detail(self, card, post, *a, **k):
+        res = orig(self, card, post, *a, **k)
+        try:
+            if (isinstance(res, (tuple, list)) and len(res) >= 2 and bool(res[0])
+                    and _ai_why(res[1])):
+                um, nots, missing = _user_must(post)
+                if missing:
+                    reason = "关键词硬闸：用户必要条件采集缺失（fail-closed）"
+                else:
+                    # 冻结 _verdict_detail 判的是 card + "\n" + extra（正文）；
+                    # 只拿 card 复核会把在线简历里已满足的必要词误判成缺。
+                    extra = a[0] if a else k.get("extra")
+                    body = (str(card or "") + "\n" + str(extra)) if extra \
+                        else str(card or "")
+                    reason = _must_reason(body, None, um, nots, kw)
+                if reason:
+                    new = list(res)
+                    new[0] = False
+                    new[1] = str(new[1] or "") + "｜" + reason
+                    STATE["ai_blocked"] += 1
+                    return tuple(new)
+        except Exception:
+            pass
+        return res
+
+    verdict_detail.__name__ = "_verdict_detail"
+    verdict_detail.__doc__ = getattr(orig, "__doc__", None)
+    verdict_detail._kwgate_detail = True
+    verdict_detail._inner = orig
+    cls._verdict_detail = verdict_detail
+    return True
+
+
+def _wrap_judge(kw, log):
+    orig = getattr(kw, "judge", None)
+    if not callable(orig) or getattr(orig, "_kwgate", False):
+        return False
+
+    def judge(text, must=(), bonus=(), exclude_keywords=(), need=0,
+              alias_auto=True, fuzzy=False, min_score=0):
+        v = orig(text, must, bonus, exclude_keywords, need=need,
+                 alias_auto=alias_auto, fuzzy=fuzzy, min_score=min_score)
+        STATE["judged"] += 1
+        missing = _seq(getattr(v, "missing", None))
+        bad = _seq(getattr(v, "bad", None))
+        if missing:
+            STATE["blocked_missing"] += 1
+            try:
+                v.ok = False
+            except Exception:
+                pass
+        if bad:
+            STATE["blocked_exclude"] += 1
+            try:
+                v.ok = False
+            except Exception:
+                pass
+        req = _num(min_score)
+        if req is None:
+            # 非空但非法的阈值不能静默变成 0；配置损坏时 fail-closed。
+            STATE["blocked_min_score"] += 1
+            try:
+                v.ok = False
+                old = str(getattr(v, "why", "") or "")
+                v.why = (old + "｜" if old else "") + "关键词硬闸：最低分配置非法"
+            except Exception:
+                pass
+        elif req:
+            # flatscore 将 wscore 收敛为命中条数；没有该字段时退到 points，
+            # 但绝不把缺字段当作通过。
+            score = getattr(v, "wscore", None)
+            if score is None:
+                score = getattr(v, "points", None)
+            try:
+                enough = score is not None and float(score) >= req
+            except Exception:
+                enough = False
+            if not enough:
+                STATE["blocked_min_score"] += 1
+                try:
+                    v.ok = False
+                except Exception:
+                    pass
+                _why(v, text, req=req, got=score)
+        return v
+
+    judge.__name__ = "judge"
+    judge.__doc__ = getattr(orig, "__doc__", None)
+    judge._kwgate = True
+    judge._inner = orig
+    kw.judge = judge
+    return True
+
+
+def _wrap_reqs(log):
+    """给 _reqs 发「用户词表」许可证：只让第一处 split_must 抬高上限。
+
+    冻结 _reqs 先 split_must(用户 must, 用户加分)，后 split_must(AI 计划 must, ())。
+    许可证按线程存，并发/缓存命中都不会串；_reqs 退出时一定还回去。
+    """
+    try:
+        from . import boss_greet as bg
+    except Exception:
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        return False
+    orig = getattr(cls, "_reqs", None)
+    if not callable(orig) or getattr(orig, "_kwgate", False):
+        return False
+
+    def reqs(self, *a, **k):
+        prev = getattr(_LOCAL, "uncap", 0)
+        prev_um = getattr(_LOCAL, "user_must", None)
+        _LOCAL.uncap = 1
+        _LOCAL.user_must = None
+        try:
+            res = orig(self, *a, **k)
+        finally:
+            um = getattr(_LOCAL, "user_must", None)
+            _LOCAL.uncap = prev
+            _LOCAL.user_must = prev_um
+        # 冻结 _reqs 返回 (must, bonus, nots, need, alias, mode)，其中 must
+        # 可能已被替换成 AI 计划 must 或被清空；用户 must 以 split_must 时
+        # 采到的为准，包不上时才退回首元素。
+        if um is None and isinstance(res, (tuple, list)) and res:
+            um = _seq(res[0])
+        nots = res[2] if isinstance(res, (tuple, list)) and len(res) >= 3 else ()
+        try:
+            post = a[0] if a else k.get("post")
+            _USER_MUST[_post_key(post)] = (tuple(um) if um is not None else None,
+                                           tuple(_seq(nots)))
+            if len(_USER_MUST) > _USER_CAP:
+                _USER_MUST.clear()
+        except Exception:
+            pass
+        return res
+
+    reqs.__name__ = "_reqs"
+    reqs.__doc__ = getattr(orig, "__doc__", None)
+    reqs._kwgate = True
+    reqs._inner = orig
+    cls._reqs = reqs
+    _REQS_OK["v"] = True
+    return True
+
+
+def _wrap_split_must(log):
+    try:
+        from . import aijudge
+    except Exception:
+        return False
+    orig = getattr(aijudge, "split_must", None)
+    if not callable(orig) or getattr(orig, "_kwgate", False):
+        return False
+
+    def split_must_full(must, bonus, cap=None, bonus_cap=None):
+        words = _seq(must)
+        # 调用方没给 cap 时沿用冻结默认（MUST_CAP=2），不能把 None 漏给原函数
+        if cap is None:
+            try:
+                cap = int(getattr(aijudge, "MUST_CAP", 2))
+            except Exception:
+                cap = 2
+        # 只抬高必要词上限到本次输入长度；bonus cap 和调用方其他口径不动。
+        n = max(0, len(words))
+        taken = bool((not _REQS_OK["v"]) or _uncap_take())
+        try:
+            if taken:
+                old = cap
+                try:
+                    if int(cap) < n:
+                        cap = n
+                except Exception:
+                    cap = n
+                if n and cap != old:
+                    STATE["must_uncapped"] += 1
+            if bonus_cap is None:
+                res = orig(must, bonus, cap)
+            else:
+                res = orig(must, bonus, cap, bonus_cap)
+        except TypeError:
+            res = orig(must, bonus, cap)
+        # 用户词表这一次 split 的结果才是真·用户 must；AI 计划那次拿不到
+        # 许可证，不覆盖。_reqs 在入口把 user_must 置 None，出口取走。
+        if taken and hasattr(_LOCAL, "user_must"):
+            try:
+                _LOCAL.user_must = _seq(res[0])
+            except Exception:
+                _LOCAL.user_must = []
+        return res
+
+    split_must_full.__name__ = "split_must"
+    split_must_full.__doc__ = getattr(orig, "__doc__", None)
+    split_must_full._kwgate = True
+    split_must_full._inner = orig
+    aijudge.split_must = split_must_full
+    return True
+
+
+def _wrap_fallback(log):
+    try:
+        from . import boss_greet as bg
+    except Exception:
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        return False
+    orig = getattr(cls, "_kw_fallback_ok", None)
+    if not callable(orig) or getattr(orig, "_kwgate", False):
+        return False
+
+    def fallback(self, v, *a, **k):
+        try:
+            out = bool(orig(self, v, *a, **k))
+        except Exception:
+            out = False
+        # AI/桥接失败的回退只能使用已经满足用户硬闸的 keyword Verdict。
+        if _seq(getattr(v, "missing", None)) or _seq(getattr(v, "bad", None)) \
+                or not bool(getattr(v, "ok", False)):
+            if out:
+                STATE["fallback_blocked"] += 1
+            return False
+        return out
+
+    fallback.__name__ = "_kw_fallback_ok"
+    fallback.__doc__ = getattr(orig, "__doc__", None)
+    fallback._kwgate = True
+    fallback._inner = orig
+    cls._kw_fallback_ok = fallback
+    return True
+
+
+def install(log=print):
+    if not _on():
+        pu.say(log, "%s BOSS_KWGATE=0，不装" % MARK)
+        return False
+    try:
+        from . import keyword as kw
+    except Exception as exc:
+        pu.say(log, "%s 找不到 keyword：%s" % (MARK, exc))
+        return False
+    done = []
+    if _wrap_reqs(log):
+        done.append("用户词表许可证")
+    if _wrap_split_must(log):
+        done.append("必要词全量(仅用户词表)")
+    if _wrap_judge(kw, log):
+        done.append("排除/最低分硬闸")
+    if _wrap_fallback(log):
+        done.append("AI fallback复核")
+    if _wrap_scan(kw, log):
+        done.append("AI 最终判定复核(_judge_scan)")
+    if _wrap_detail(kw, log):
+        done.append("AI 最终判定复核(_verdict_detail)")
+    STATE["installed"] = bool(done)
+    pu.say(log, "%s 已装：%s（不改词表；BOSS_KWGATE=0 可回滚）",
+           MARK, "、".join(done) if done else "已有同层包装")
+    return bool(done)

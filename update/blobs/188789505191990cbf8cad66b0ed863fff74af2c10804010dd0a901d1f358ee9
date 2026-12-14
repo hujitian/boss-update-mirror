@@ -1,0 +1,306 @@
+# -*- coding: utf-8 -*-
+"""postpick.py —— 岗位下拉点不开时的硬通路（2026-11-24）。
+
+用户原话：「这岗位条件里面为什么点不了？我也读取了岗位。」（截图：岗位设置页
+① 章，岗位框里显示着「计划工程师（PMC）— 深圳 _ 深圳 10-15K」，下面「已保存
+16 个岗位方案」正常，就是下拉点了不展 / 是空的。）
+
+静态核对（pyc 全量反编译）已经排除的：
+· 没有一处 `cb_fp_post.configure(state="disabled")` —— 52 处 disabled 常量
+  逐条看过，打到的都是按钮/勾选框；
+· `_build_filter_tab` 建完就 `cb["values"] = self._fp_post_choices()`；
+  `_fp_refresh_have` 里还有一次同样的回填，而 fpui 的包装是先调原函数再重排
+  「已保存」，所以回填跑得到；
+· `_fp_post_choices()` = `_post_choices()`（post_names + job_codes + 方案表键）
+  再补一个 var_post。config.json 的 post_names 实测 16 条；
+· launcher.log 里 0 条 Traceback。
+
+也就是说候选本该有 16 条、也没有代码把它关掉，剩下的只能是 ttk 自己那层弹层
+没弹出来（DPI 96→144 之后这台机器上章节钮也出过同类毛病，fpui 就是为那个写的
+兜底）。这里不再猜 ttk，给两条路：
+
+① 「选岗位…」按钮：自己弹一个列表（可搜索、✓ 标已存方案、双击选中），选中后
+   `var_fp_post.set(名字)` 再调原版 `_fp_load_post()` —— 走原生载入链路，和从
+   下拉里选一模一样，不碰客户端、不写 config。
+② 诊断：在真正的下拉上挂一层只读日志。下次再点一次，app-*.log 里会有
+   `[选岗位] 点下拉：state=… values=N` 和 `[选岗位] 弹层：mapped=… 行数=…`，
+   ttk 卡在哪一眼就能看出来。点的时候若 values 还是 0，顺手回填一次再记一条。
+"""
+import sys
+import tkinter as tk
+from tkinter import ttk
+
+# 诊断只在点拨时记几条，别把日志刷满
+STATE = {"clicks": 0}
+
+
+def install(log=print):
+    from rpa_replica import ui_theme
+
+    if getattr(ui_theme, "_postpick_wrapped", False):
+        return False
+    orig = ui_theme.apply
+
+    def apply2(root, scale=1.0, *a, **k):
+        out = orig(root, scale, *a, **k)
+        try:
+            mod = sys.modules.get("__main__")
+            cls = getattr(mod, "BossGreetApp", None) if mod is not None else None
+            if cls is None:
+                return out
+            if not getattr(cls, "_postpick", False):
+                base = getattr(cls, "_sync_nav", None)
+                if base is not None:
+                    def sync_nav(self, *a2, **k2):
+                        res = base(self, *a2, **k2)
+                        try:
+                            _arm(self, scale or 1.5, log)
+                        except Exception as exc:
+                            try:
+                                log("[选岗位] 入口没装上（不影响别的）：%s" % exc)
+                            except Exception:
+                                pass
+                        return res
+
+                    cls._sync_nav = sync_nav
+                cls._postpick = True
+                log("[选岗位] 已挂：岗位下拉旁加「选岗位…」；下拉只在点拨时记一条诊断")
+        except Exception as exc:
+            try:
+                log("[选岗位] 挂载失败（不影响主程序）：%s" % exc)
+            except Exception:
+                pass
+        return out
+
+    ui_theme.apply = apply2
+    ui_theme._postpick_wrapped = True
+    return True
+
+
+# ---------------------------------------------------------------- 安装小件
+def _arm(app, scale, log):
+    """幂等：按钮只加一次，诊断只挂一次。"""
+    cb = getattr(app, "cb_fp_post", None)
+    if cb is None:
+        return
+    if not getattr(app, "_postpick_armed", False):
+        app._postpick_armed = True
+        try:
+            line1 = cb.master
+            btn = ttk.Button(line1, text="选岗位…", width=10,
+                             command=lambda: _open(app, scale, log))
+            # 2026-11-25 12:xx：原来只 side="left" 追加到行尾，那一行早被
+            # 「载入方案/设为本次要跑/读取岗位/管理岗位」占满，按钮被挤到框外，
+            # 实际看不见。改成插在 combobox 前面，一定在视线里。
+            try:
+                btn.pack(side="left", padx=(4, 0), before=cb)
+            except Exception:
+                btn.pack(side="left", padx=(4, 0))
+            log("[选岗位] 岗位下拉旁已装「选岗位…」按钮（在框左边）")
+        except Exception as exc:
+            log("[选岗位] 「选岗位…」按钮没装上：%s" % exc)
+        _diag(cb, app, log)
+        _refill(cb, app, log, why="装上时")
+    else:
+        _diag(cb, app, log)
+
+
+def _refill(cb, app, log, why=""):
+    """候选是 0 条就按原版口径重算一遍并回填。返回当前候选列表。"""
+    try:
+        vals = [str(x) for x in cb.cget("values")]
+    except Exception:
+        vals = []
+    if vals:
+        return vals
+    try:
+        vals = [str(x) for x in app._fp_post_choices()]
+    except Exception as exc:
+        log("[选岗位] %s：算候选出错 %s" % (why, exc))
+        return []
+    if vals:
+        try:
+            cb["values"] = vals
+            log("[选岗位] %s：候选是空的，已回填 %d 个（%s…）"
+                % (why, len(vals), vals[0][:24]))
+        except Exception as exc:
+            log("[选岗位] 回填候选失败：%s" % exc)
+    else:
+        log("[选岗位] %s：候选 0 个 —— config.json 的 greet.post_names 是空的？" % why)
+    return vals
+
+
+def _diag(cb, app, log):
+    """只读诊断：点下拉时记 state/候选数；400ms 后再问 ttk 弹层到底有没有上屏。"""
+    if getattr(cb, "_postpick_diag", False):
+        return
+    cb._postpick_diag = True
+
+    def on_click(_e):
+        STATE["clicks"] += 1
+        if STATE["clicks"] > 8:
+            return
+        try:
+            vals = _refill(cb, app, log, why="点下拉时")
+            st = str(cb.cget("state"))
+            # 2026-11-25 12:xx：多记一个 var。11:2x 那次「框里空的」分不清是
+            # var 被清了、还是只是显示漂了 —— 下一次直接看这行，别再猜。
+            try:
+                v = repr(str(app.var_fp_post.get() or ""))
+            except Exception:
+                v = "?"
+            log("[选岗位] 点下拉：state=%s values=%d 框里=%r var=%s"
+                % (st, len(vals), str(cb.get())[:40], v[:46]))
+        except Exception as exc:
+            log("[选岗位] 点下拉读状态出错：%s" % exc)
+        try:
+            cb.after(400, lambda: _pop_state(cb, log))
+        except Exception:
+            pass
+
+    def on_sel(_e):
+        try:
+            log("[选岗位] 下拉选中：%r" % (str(cb.get())[:60],))
+        except Exception:
+            pass
+
+    try:
+        cb.bind("<Button-1>", on_click, add="+")
+        cb.bind("<<ComboboxSelected>>", on_sel, add="+")
+    except Exception:
+        pass
+
+
+def _pop_state(cb, log):
+    """问 ttk：弹层建了没、上屏了没、里面几行。"""
+    try:
+        pop = str(cb.tk.call("ttk::combobox::PopdownWindow", cb._w) or "")
+    except Exception as exc:
+        log("[选岗位] 弹层查询失败：%s" % exc)
+        return
+    if not pop:
+        log("[选岗位] 弹层：ttk 还没建（PopdownWindow 返回空）")
+        return
+    try:
+        mapped = int(cb.tk.call("winfo", "ismapped", pop))
+        geo = str(cb.tk.call("winfo", "geometry", pop))
+        try:
+            n = int(cb.tk.call(pop + ".f.l", "size"))
+        except Exception:
+            n = -1
+        log("[选岗位] 弹层：mapped=%d geometry=%s 行数=%d" % (mapped, geo, n))
+    except Exception as exc:
+        log("[选岗位] 弹层读状态失败：%s" % exc)
+
+
+# ---------------------------------------------------------------- 选岗位窗
+def _open(app, scale, log):
+    names = []
+    try:
+        names = [str(x) for x in app._fp_post_choices()]
+    except Exception:
+        try:
+            names = [str(x) for x in app._post_choices()]
+        except Exception:
+            names = []
+    names = [n for n in names if n.strip()]
+    if not names:
+        try:
+            app._fp_msg("本地名单是空的：先在「管理岗位」里加，或读一次岗位", "#b42318")
+        except Exception:
+            pass
+        log("[选岗位] 名单是空的，没东西可选")
+        return
+    have = set()
+    try:
+        have = set(str(x) for x in app._fp_all_keys())
+    except Exception:
+        pass
+    cur = ""
+    try:
+        cur = str(app.var_fp_post.get() or "").strip()
+    except Exception:
+        pass
+
+    s = scale or 1.5
+    win = tk.Toplevel(app.root)
+    win.title("选岗位（本地方案名单）")
+    win.transient(app.root)
+    win.geometry("%dx%d" % (int(560 * s), int(460 * s)))
+    win.configure(bg="#f6f8fc")
+
+    top = tk.Frame(win, bg="#f6f8fc")
+    top.pack(fill="x", padx=10, pady=(10, 4))
+    tk.Label(top, text="搜：", bg="#f6f8fc",
+             font=("Microsoft YaHei UI", 10)).pack(side="left")
+    var_q = tk.StringVar()
+    ent = ttk.Entry(top, textvariable=var_q, font=("Microsoft YaHei UI", 11))
+    ent.pack(side="left", fill="x", expand=True, padx=(2, 4))
+
+    body = tk.Frame(win, bg="#f6f8fc")
+    body.pack(fill="both", expand=True, padx=10, pady=4)
+    lst = tk.Listbox(body, font=("Microsoft YaHei UI", 11),
+                     activestyle="none",
+                     selectbackground="#dbeafe", selectforeground="#1e3a8a")
+    vsb = ttk.Scrollbar(body, orient="vertical", command=lst.yview)
+    lst.configure(yscrollcommand=vsb.set)
+    lst.pack(side="left", fill="both", expand=True)
+    vsb.pack(side="right", fill="y")
+
+    shown = []
+
+    def refill(*_a):
+        q = var_q.get().strip().lower()
+        shown.clear()
+        lst.delete(0, "end")
+        for n in names:
+            if q and q not in n.lower():
+                continue
+            shown.append(n)
+            lst.insert("end", ("✓ " if n in have else "   ") + n)
+        for i, n in enumerate(shown):
+            if n == cur:
+                lst.selection_clear(0, "end")
+                lst.selection_set(i)
+                lst.see(i)
+                break
+
+    def take():
+        sel = list(lst.curselection())
+        if not sel:
+            return
+        name = shown[sel[0]]
+        try:
+            app.var_fp_post.set(name)
+        except Exception:
+            pass
+        log("[选岗位] 选中「%s」→ 调原生 _fp_load_post()" % name)
+        try:
+            app._fp_load_post()
+        except Exception as exc:
+            log("[选岗位] 载入方案出错：%s" % exc)
+        win.destroy()
+
+    try:
+        var_q.trace_add("write", refill)
+    except Exception:
+        try:
+            var_q.trace("w", refill)
+        except Exception:
+            pass
+    lst.bind("<Double-Button-1>", lambda _e: take())
+    lst.bind("<Return>", lambda _e: take())
+
+    bottom = tk.Frame(win, bg="#f6f8fc")
+    bottom.pack(fill="x", padx=10, pady=(4, 10))
+    ttk.Button(bottom, text="载入这个岗位的方案",
+               command=take).pack(side="left")
+    ttk.Button(bottom, text="关闭", command=win.destroy).pack(side="right")
+    tk.Label(bottom, text="✓ = 已经存过方案", bg="#f6f8fc",
+             fg="#6b7280", font=("Microsoft YaHei UI", 9)).pack(side="right", padx=10)
+
+    refill()
+    try:
+        ent.focus_set()
+    except Exception:
+        pass

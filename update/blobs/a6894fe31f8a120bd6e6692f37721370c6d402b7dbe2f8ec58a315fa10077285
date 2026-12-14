@@ -1,0 +1,524 @@
+# -*- coding: utf-8 -*-
+"""vtable.py —— Canvas 虚拟表格（替代 ttk.Treeview）。
+
+为什么
+----
+符合度排名窗口原来用 ttk.Treeview。Treeview 每行都是一个真实 item，
+数据一多（一天几百条、多天几千条）就：建行慢、滚动卡、排序整表重建更卡。
+Canvas 虚拟表格只画「看得见的那几十行」—— 2000 行和 200 行一样快。
+
+怎么用
+------
+本类**照抄 ttk.Treeview 里本窗口实际用到的那几个方法**，签名和返回格式都一样，
+所以原来 `self.tree.xxx(...)` 的调用点一行都不用改：
+
+    heading(key, text=..., command=...)   设列名/排序回调
+    heading(key)                          -> {"text": ..., "command": ...}
+    column(key, width=..., anchor=..., stretch=...)
+    insert(parent, index, iid=..., values=..., tags=...)
+    item(iid, values=..., tags=...)
+    delete(*iids)
+    get_children()                        -> (iid, ...)
+    selection()                           -> (iid, ...)
+    selection_set(iid)
+    focus(iid)
+    see(iid)
+    identify_row(y)                       -> iid 或 ""
+    yview()                               -> (first, last) 0~1
+    yview_moveto(frac)
+    yview_scroll(n, "units")
+    tag_configure(tag, background=..., foreground=...)
+    configure(yscrollcommand=cb)          滚动条回读
+    flush()                               立刻重绘
+    winfo_width() / pack() / bind()       都是标准 Tk
+
+行为对齐
+--------
+· 表头是画上去的（Canvas 没有真表头）：标题 + 排序箭头 + 点表头排序。
+· 行高/字号跟原来的 Rank.Treeview 样式一致（字号用磅，随 tk-scaling 自适应）。
+· 斑马纹/高亮/已处理/已回复 的配色沿用原来的 tag 语义。
+· 选中行 = ACCENT_SOFT 底 + #1e3a8a 字。
+· 单击行 = 选中（并触发 <<TreeviewSelect>>），双击/回车/Ctrl+C = 复制。
+· 键盘上下/翻页/Home/End 能走行（原来 Treeview 自带的）。
+· 表头区域点击 identify_row 返回 ""（跟 Treeview 一样，点表头不会误选行）。
+
+重绘策略
+--------
+所有改动只标脏，真正的重绘推到 after_idle —— 一次整表刷新（比如排序后逐行
+item()）只画一遍，不会画 N 遍。
+"""
+import tkinter as tk
+import tkinter.font as tkfont
+
+# 视觉常量跟 ui_modern / 符合度排名 原样式一致
+CARD = "#ffffff"
+INK = "#0f172a"
+MUTED = "#94a3b8"          # 表头字色
+BORDER = "#e6eaf2"
+ACCENT = "#2563eb"
+ACCENT_SOFT = "#eef2ff"
+SEL_FG = "#1e3a8a"
+GREEN = "#059669"
+FONT = "Microsoft YaHei UI"
+
+HEAD_BG = CARD
+ROW_H = 32                # 96dpi 基准行高
+HEAD_H = 30               # 96dpi 基准表头高
+CELL_PAD = 6              # 96dpi 基准单元格左右留白（像素）
+
+
+class VirtualTable(tk.Canvas):
+    """只画可见行的表格。列宽单位是像素（由调用方按 scale 算好传进来）。"""
+
+    def __init__(self, master, columns=None, row_h=None, head_h=None,
+                 font=(FONT, 10), head_font=(FONT, 9), bg=CARD, fg=INK,
+                 scale=1.0, **kw):
+        tk.Canvas.__init__(self, master, bg=bg, highlightthickness=0,
+                           bd=0, takefocus=True, **kw)
+        self._bg = bg
+        self._fg = fg
+        self._scale = float(scale or 1.0)
+        self._row_h = int(row_h or (ROW_H * self._scale))
+        self._head_h = int(head_h or (HEAD_H * self._scale))
+        self._pad = max(3, int(CELL_PAD * self._scale))
+
+        # 列定义：key -> {"text","width","anchor","command"}
+        self._cols = {}
+        self._col_order = []
+        for c in (columns or ()):
+            key, title, width = c[0], c[1], c[2]
+            self._cols[key] = {"text": title, "width": int(width),
+                               "anchor": "w", "command": None}
+            self._col_order.append(key)
+
+        # 行数据：[{"iid","values","tags"}]
+        self._rows = []
+        self._index = {}             # iid -> 行号
+        self._tags = {}              # tag -> {"background","foreground"}
+        self._sel = set()
+        self._focus_iid = None
+        self._top = 0                # 最上面可见的行号
+        self._scroll_cb = None
+        self._dirty = False
+        self._dirty_job = None
+
+        self._font = tkfont.Font(family=font[0], size=font[1])
+        self._head_font = tkfont.Font(family=head_font[0], size=head_font[1])
+
+        # 注意：Configure 用 add="+"。应用层还要绑自己的 <Configure>（改列宽），
+        # 不加 "+" 会把彼此的绑定顶掉。
+        self.bind("<Configure>", self._on_configure, add="+")
+        self.bind("<Button-1>", self._on_button1)
+        self.bind("<Button-3>", self._on_button3)
+        self.bind("<Up>", lambda e: self._move(-1))
+        self.bind("<Down>", lambda e: self._move(1))
+        self.bind("<Prior>", lambda e: self._move(-self._vis_rows()))
+        self.bind("<Next>", lambda e: self._move(self._vis_rows()))
+        self.bind("<Home>", lambda e: self._move_to(0))
+        self.bind("<End>", lambda e: self._move_to(len(self._rows) - 1))
+
+    # ------------------------------------------------------------ 脏标记
+    def _mark(self):
+        """标脏并预约一次重绘（after_idle）。"""
+        self._dirty = True
+        if self._dirty_job is None:
+            try:
+                self._dirty_job = self.after_idle(self._flush_job)
+            except Exception:
+                self._dirty_job = None
+
+    def _flush_job(self):
+        self._dirty_job = None
+        self._redraw()
+
+    # ------------------------------------------------------------ 列
+    def heading(self, key, text=None, command=None):
+        c = self._cols.get(key)
+        if c is None:
+            return {}
+        if text is None and command is None:
+            return {"text": c["text"], "command": c["command"]}
+        if text is not None:
+            c["text"] = text
+        if command is not None:
+            c["command"] = command
+        self._mark()
+        return {}
+
+    def column(self, key, width=None, anchor=None, stretch=None, **kw):
+        c = self._cols.get(key)
+        if c is None:
+            return {}
+        if width is not None:
+            c["width"] = int(width)
+        if anchor is not None:
+            c["anchor"] = anchor
+        self._mark()
+        return {}
+
+    # ------------------------------------------------------------ 行
+    def insert_row(self, parent="", index="end", iid=None, text=None,
+                   values=(), tags=()):
+        """插一行。
+
+        叫 insert_row 不叫 insert：tk.Canvas 原生就有 insert(index, text)
+        （往画出来的文本图元里插字），同名会盖掉它。本窗口不建文本图元，
+        但留着这个雷没好处。
+        """
+        if iid is None:
+            iid = str(len(self._rows) + 1)
+        row = {"iid": iid, "values": tuple(values), "tags": tuple(tags or ())}
+        self._rows.append(row)
+        self._index[iid] = len(self._rows) - 1
+        self._mark()
+        return iid
+
+    def item(self, iid, **kw):
+        i = self._index.get(iid)
+        if i is None:
+            return {}
+        row = self._rows[i]
+        if kw.get("values") is not None:
+            row["values"] = tuple(kw["values"])
+        if "tags" in kw and kw["tags"] is not None:
+            row["tags"] = tuple(kw["tags"])
+        self._mark()
+        return {}
+
+    def delete_rows(self, *iids):
+        """删数据行。
+
+        注意：**不能叫 delete**。tk.Canvas 本身就有 delete(*items)（删画出来的
+        图元），同名会把它盖掉 —— 画的时候 self.delete("all") 就变成「删数据行
+        + 标脏 + 再排一次重绘」，after_idle 无限循环，窗口直接卡死。
+        """
+        if len(iids) == 1 and isinstance(iids[0], (list, tuple)):
+            iids = tuple(iids[0])
+        kill = set(iids)
+        if not kill:
+            return
+        # 一次过滤，别一行一行删（2000 行时前者 O(n)、后者 O(n²)）
+        self._rows = [r for r in self._rows if r["iid"] not in kill]
+        self._index = {r["iid"]: i for i, r in enumerate(self._rows)}
+        self._sel -= kill
+        self._top = min(self._top, max(0, len(self._rows) - 1))
+        self._mark()
+
+    def get_children(self):
+        return tuple(r["iid"] for r in self._rows)
+
+    def tag_configure(self, tag, background=None, foreground=None, **kw):
+        d = self._tags.setdefault(tag, {})
+        if background is not None:
+            d["background"] = background
+        if foreground is not None:
+            d["foreground"] = foreground
+        self._mark()
+
+    # ------------------------------------------------------------ 选择
+    def selection(self):
+        return tuple(self._sel)
+
+    def selection_set(self, iid):
+        if iid not in self._index:
+            return
+        self._sel = {iid}
+        self._mark()
+        self.event_generate("<<TreeviewSelect>>")
+
+    def selection_remove(self, iid):
+        if iid in self._sel:
+            self._sel.discard(iid)
+            self._mark()
+            self.event_generate("<<TreeviewSelect>>")
+
+    def set_focus(self, iid=None):
+        """记住键盘焦点行。
+
+        叫 set_focus 不叫 focus：tk.Canvas 原生 focus(item) 是「把焦点给某个
+        图元」，语义不一样。
+        """
+        if iid is None:
+            return self._focus_iid
+        self._focus_iid = iid
+        return iid
+
+    def see(self, iid):
+        i = self._index.get(iid)
+        if i is None:
+            return
+        vis = self._vis_rows()
+        if i < self._top:
+            self._top = i
+        elif i >= self._top + vis:
+            self._top = i - vis + 1
+        self._top = max(0, min(self._top, max(0, len(self._rows) - vis)))
+        self._mark()
+
+    def identify_row(self, y):
+        """y 是相对本 Canvas 的纵坐标。表头区域返回 ""（跟 Treeview 一致）。"""
+        try:
+            y = int(y)
+        except Exception:
+            return ""
+        if y < self._head_h:
+            return ""
+        idx = self._top + (y - self._head_h) // self._row_h
+        if 0 <= idx < len(self._rows):
+            return self._rows[idx]["iid"]
+        return ""
+
+    def identify_column(self, x):
+        for key, x0, x1 in self._col_boxes():
+            if x0 <= x < x1:
+                return key
+        return ""
+
+    # ------------------------------------------------------------ 滚动
+    def yview(self, first=None, last=None):
+        total = len(self._rows)
+        vis = self._vis_rows()
+        if first is None:
+            if total <= 0 or total <= vis:
+                return (0.0, 1.0)
+            return (min(1.0, self._top / float(total)),
+                    min(1.0, (self._top + vis) / float(total)))
+        # 滚动条拖动：给的是可见区起止比例（ttk.Scrollbar 的 command 约定）
+        try:
+            top = int(round(float(first) * total))
+        except Exception:
+            top = self._top
+        self._top = max(0, min(top, max(0, total - vis)))
+        self._mark()
+        return (0.0, 1.0)
+
+    def yview_moveto(self, frac):
+        total = len(self._rows)
+        vis = self._vis_rows()
+        try:
+            frac = float(frac)
+        except Exception:
+            return
+        top = int(round(frac * total))
+        self._top = max(0, min(top, max(0, total - vis)))
+        self._mark()
+
+    def yview_scroll(self, n, what="units"):
+        try:
+            n = int(n)
+        except Exception:
+            return
+        if what == "pages":
+            n = n * self._vis_rows()
+        vis = self._vis_rows()
+        self._top = max(0, min(self._top + n, max(0, len(self._rows) - vis)))
+        self._mark()
+
+    # ------------------------------------------------------------ 事件
+    def _on_configure(self, _e=None):
+        self._mark()
+
+    def _on_button1(self, event):
+        """单击：表头 = 排序，表身 = 选中。
+
+        这里**不能 return "break"**：应用层在同一个 <Button-1> 上还绑了自己的
+        处理（单击复制姓名），return break 会把它顶掉。
+        """
+        try:
+            self.focus_set()
+        except Exception:
+            pass
+        y = self._canvas_y(event)
+        if y < self._head_h:
+            key = self.identify_column(event.x)
+            if key:
+                cmd = self._cols.get(key, {}).get("command")
+                if callable(cmd):
+                    cmd()
+            return
+        iid = self.identify_row(y)
+        if iid:
+            self.selection_set(iid)
+
+    def _on_button3(self, event):
+        iid = self.identify_row(self._canvas_y(event))
+        if iid:
+            self.selection_set(iid)
+
+    def _canvas_y(self, event):
+        try:
+            return int(event.y)
+        except Exception:
+            return 0
+
+    def _move(self, delta):
+        if not self._rows:
+            return "break"
+        cur = None
+        if self._sel:
+            cur = self._index.get(list(self._sel)[0])
+        nxt = 0 if cur is None else max(0, min(len(self._rows) - 1,
+                                               cur + delta))
+        self.selection_set(self._rows[nxt]["iid"])
+        self.see(self._rows[nxt]["iid"])
+        return "break"
+
+    def _move_to(self, idx):
+        if not self._rows:
+            return "break"
+        idx = max(0, min(len(self._rows) - 1, idx))
+        self.selection_set(self._rows[idx]["iid"])
+        self.see(self._rows[idx]["iid"])
+        return "break"
+
+    # ------------------------------------------------------------ 绘制
+    def set_yscrollcommand(self, cb):
+        """接滚动条回读。
+
+        **不劫持 configure**：Canvas 内部到处调 self.configure（改高亮、改字体
+        都走它），劫持容易出怪事。这里单开一个口子。
+        """
+        self._scroll_cb = cb
+        self._mark()
+
+    def flush(self):
+        """立刻重绘（取消待办的脏标记重绘）。"""
+        self._dirty_job = None
+        self._redraw()
+
+    def _vis_rows(self):
+        h = self.winfo_height()
+        if h <= 1:
+            h = self._row_h * 10
+        return max(1, (h - self._head_h) // self._row_h)
+
+    def _col_boxes(self):
+        """-> [(key, x0, x1)]，列宽合计就是表宽。"""
+        out = []
+        x = 0
+        for key in self._col_order:
+            w = self._cols[key]["width"]
+            out.append((key, x, x + w))
+            x += w
+        return out
+
+    def _fit(self, text, maxw, font):
+        """按像素宽截断，超了就加省略号。"""
+        if not text:
+            return ""
+        s = str(text)
+        if maxw <= 8:
+            return ""
+        if font.measure(s) <= maxw:
+            return s
+        lo, hi = 0, len(s)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if font.measure(s[:mid] + "…") <= maxw:
+                lo = mid
+            else:
+                hi = mid - 1
+        return (s[:lo] + "…") if lo > 0 else ""
+
+    def _row_colors(self, row):
+        """-> (底色, 字色, 字色是否被 tag 定过)
+
+        选中行只改底色，字色保留 tag 定的那层 —— 跟 Treeview 一致：
+        「已回复」那行选中后仍然是蓝字，不是深蓝。
+        """
+        bg, fg = self._bg, self._fg
+        fg_set = False
+        for tag in row["tags"]:
+            cfg = self._tags.get(tag)
+            if not cfg:
+                continue
+            if cfg.get("background"):
+                bg = cfg["background"]
+            if cfg.get("foreground"):
+                fg = cfg["foreground"]
+                fg_set = True
+        return bg, fg, fg_set
+
+    def _redraw(self):
+        self._dirty = False
+        # 明确调 Canvas 原生 delete（删画出来的图元），别碰 delete_rows
+        tk.Canvas.delete(self, "all")
+        w = self.winfo_width()
+        h = self.winfo_height()
+        if w <= 1 or h <= 1:
+            return
+
+        boxes = self._col_boxes()
+        total_w = boxes[-1][1] if boxes else w
+
+        # 表头
+        self.create_rectangle(0, 0, w, self._head_h, fill=HEAD_BG, outline="")
+        for key, x0, x1 in boxes:
+            c = self._cols[key]
+            anchor = c.get("anchor", "w")
+            if anchor == "center":
+                tx, a = (x0 + x1) // 2, "center"
+            else:
+                tx, a = x0 + self._pad, "w"
+            self.create_text(tx, self._head_h // 2, text=c["text"],
+                             fill=MUTED, font=self._head_font,
+                             anchor=a, tags=("head", key))
+        self.create_line(0, self._head_h, w, self._head_h, fill=BORDER)
+
+        # 正文：只画看得见的那些行
+        top = self._top
+        vis = self._vis_rows()
+        rh = self._row_h
+        for k in range(vis):
+            i = top + k
+            if i >= len(self._rows):
+                break
+            row = self._rows[i]
+            bg, fg, fg_set = self._row_colors(row)
+            if row["iid"] in self._sel:
+                bg = ACCENT_SOFT
+                if not fg_set:
+                    fg = SEL_FG
+            y0 = self._head_h + k * rh
+            self.create_rectangle(0, y0, total_w, y0 + rh, fill=bg,
+                                  outline="")
+            vals = row["values"]
+            for ci, (key, x0, x1) in enumerate(boxes):
+                if ci >= len(vals):
+                    break
+                c = self._cols[key]
+                anchor = c.get("anchor", "w")
+                txt = vals[ci]
+                if txt is None or txt == "":
+                    continue
+                txt = self._fit(txt, (x1 - x0) - 2 * self._pad, self._font)
+                if not txt:
+                    continue
+                if anchor == "center":
+                    tx, a = (x0 + x1) // 2, "center"
+                else:
+                    tx, a = x0 + self._pad, "w"
+                self.create_text(tx, y0 + rh // 2, text=txt, fill=fg,
+                                 font=self._font, anchor=a)
+
+        # 滚动条回读
+        if self._scroll_cb is not None:
+            total = len(self._rows)
+            if total <= 0 or total <= vis:
+                self._scroll_cb(0.0, 1.0)
+            else:
+                self._scroll_cb(min(1.0, top / float(total)),
+                                min(1.0, (top + vis) / float(total)))
+
+
+def demo():
+    root = tk.Tk()
+    t = VirtualTable(root, columns=[("a", "甲", 120), ("b", "乙", 200)])
+    for i in range(500):
+        t.insert("", "end", iid=str(i + 1), values=("行%d" % i, "内容%d" % i))
+    t.pack(fill="both", expand=True)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    demo()

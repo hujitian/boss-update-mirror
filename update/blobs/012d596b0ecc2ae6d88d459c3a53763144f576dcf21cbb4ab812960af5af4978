@@ -1,0 +1,213 @@
+# -*- coding: utf-8 -*-
+"""clickxy —— BOSS 筛选的屏幕坐标/分辨率适配（2026-12-03，v2）。
+
+用户原话：「不是程序是 boss 啊，不同电脑全屏分辨率也不一样，影响筛选条件里面的
+点击还有各种坐标，尤其是专业，现在根本选不上去，也无法选择其他专业……还有年龄
+滑条，什么年龄都要一次划到位置来」。
+
+真机定位（2026-12-03，BOSS 窗口 1920×1350 @(427,172)，DPI 144；对照 (0,0) 1920×1080）
+--------------------------------------------------------------------------------
+1) `filter_ui.click(x, y)` 把 UIA 给的**屏幕坐标**直接当渲染窗**客户区坐标**发给
+   Chromium。窗口不在 (0,0) 时每个点击都偏掉「窗口左上角」那么多：
+   点「筛选」发 (2214,262)，实际该点 (1787,90)，抽屉纹丝不动。
+2) `filter_ui.parse` 裁抽屉用的是写死的屏幕坐标：
+       r[1] < 95（DRAWER_TOP） → 丢；  r[0] < 740 → 丢
+   740 只对 2K 大窗成立。1920 宽全屏（或窗口靠左/更小的机器）抽屉标签在 x≈600，
+   整条抽屉被裁光，parse 反而把右侧岗位卡上的「不限 / 刚刚活跃 / 985」当成筛选节 ——
+   于是「专业」找不到，「修改筛选专业」进不去，什么专业都选不上。
+3) `filter_ui.close_drawer` 只认 y<100 的「筛选」按钮：窗口一往下挪就点不到，
+   抽屉收不起来。
+
+做法（全部在补丁层，不动冻结 pyc、不动词表/阈值判定）
+----------------------------------------------------
+- click：屏幕坐标 → ScreenToClient(渲染窗) 再交给原函数；
+- parse：以抽屉标题「筛选条件」为锚做裁剪，其它逻辑与原函数逐行一致；
+- close_drawer：按「窗口顶端工具栏里的筛选」找按钮，窗口位置无关。
+
+回滚：删 "clickxy"，或 BOSS_CLICKXY=0。
+"""
+import ctypes
+import os
+import re
+from collections import OrderedDict
+from ctypes import wintypes
+
+_OFF = ("0", "off", "no", "false")
+
+
+def _off():
+    return str(os.environ.get("BOSS_CLICKXY", "1")).strip().lower() in _OFF
+
+
+def _win_rect(main):
+    """主窗屏幕矩形 (l, t, r, b)；读不到返回 None。"""
+    try:
+        r = wintypes.RECT()
+        if ctypes.windll.user32.GetWindowRect(int(main), ctypes.byref(r)):
+            return (int(r.left), int(r.top), int(r.right), int(r.bottom))
+    except Exception:
+        pass
+    return None
+
+
+def _install_click(fu, log, user32=None):
+    if getattr(fu, "_clickxy_wrapped", False):
+        return False
+    user32 = user32 or ctypes.windll.user32
+    orig = fu.click
+
+    def click(x, y, hwnd=None, delay=0.045):
+        """屏幕坐标 → 目标窗口客户区坐标；转不了就按原样交给原函数。"""
+        try:
+            h = int(hwnd) if hwnd else int(fu.renderer(None))
+            pt = wintypes.POINT(int(round(float(x))), int(round(float(y))))
+            if h and user32.ScreenToClient(wintypes.HWND(h), ctypes.byref(pt)):
+                return orig(pt.x, pt.y, hwnd=h, delay=delay)
+        except Exception:
+            pass
+        return orig(x, y, hwnd=hwnd, delay=delay)
+
+    click.__name__ = "click"
+    click.__doc__ = "屏幕坐标入参；内部 ScreenToClient 后 PostMessage（clickxy）。"
+    fu.click = click
+    fu._clickxy_wrapped = True
+    log("[clickxy] click：屏幕坐标 → 渲染窗客户区（窗口位置/分辨率无关）")
+    return True
+
+
+def _install_parse(fu, log):
+    if getattr(fu, "_clickxy_parse", False):
+        return False
+    orig = fu.parse
+
+    def parse(main=None, singles=None):
+        """与原 parse 同逻辑，只把「抽屉裁剪」改成以「筛选条件」标题为锚。"""
+        d = fu.doc(main)
+        if d is None:
+            raise RuntimeError("读不到「推荐牛人」页面（客户端没停在推荐牛人页）")
+        kids = list(getattr(d, "children", None) or [])
+        x_min = y_min = None
+        for c in kids:
+            try:
+                if (c.control_type == "Text"
+                        and (c.name or "").strip() == "筛选条件"):
+                    r = c.rect
+                    x_min, y_min = float(r[0]) - 40.0, float(r[1]) - 30.0
+                    break
+            except Exception:
+                continue
+        if x_min is None:
+            w = _win_rect(main if main is not None else fu.find_main())
+            if w:
+                x_min, y_min = w[0] + 60.0, w[1] + 100.0
+        if x_min is None:
+            return orig(main, singles)     # 锚和窗口都读不到，交给原函数
+        entries = []
+        for c in kids:
+            try:
+                if c.control_type != "Text":
+                    continue
+                nm = (c.name or "").strip()
+                r = c.rect
+            except Exception:
+                continue
+            if not nm or r[2] <= r[0] or r[3] <= r[1]:
+                continue
+            if r[1] < y_min or r[0] < x_min:
+                continue
+            if fu._is_glyph(nm) or nm in fu.SKIP_NAMES or nm.startswith("*"):
+                continue
+            entries.append((nm, r))
+        if not entries:
+            return OrderedDict()
+        row_min = {}
+        for _nm, r in entries:
+            band = r[1] // 8
+            row_min[band] = min(row_min.get(band, r[0]), r[0])
+        left = max(set(row_min.values()),
+                   key=lambda x: sum(1 for v in row_min.values() if v == x))
+        label_max = left + fu.LABEL_COL_W
+        entries = [(nm, r) for nm, r in entries if r[0] >= left - 4]
+        labels = [i for i, (_nm, r) in enumerate(entries) if r[0] <= label_max]
+        out = OrderedDict()
+        for k, idx in enumerate(labels):
+            name = entries[idx][0]
+            if singles is not None and "[单选]" in name:
+                singles.add(re.sub(r"\[.*?\]\s*$", "", name).strip())
+            name = re.sub(r"\[.*?\]\s*$", "", name).strip()
+            opts = OrderedDict()
+            for j in range(idx + 1, len(entries)):
+                if j in labels:
+                    break
+                nm, r = entries[j]
+                if r[0] <= label_max:
+                    continue
+                opts[nm] = r
+            out[name] = opts
+        return out
+
+    parse.__name__ = "parse"
+    parse.__doc__ = "抽屉解析：以「筛选条件」标题为锚裁剪（clickxy）。"
+    fu.parse = parse
+    fu._clickxy_parse = True
+    fu._clickxy_parse_orig = orig
+    log("[clickxy] parse：抽屉裁剪跟着「筛选条件」走（1920/1280 宽也能读出全部小节）")
+    return True
+
+
+def _install_close(fu, log):
+    if getattr(fu, "_clickxy_close", False):
+        return False
+    orig = fu.close_drawer
+
+    def close_drawer(main=None):
+        """点窗口顶端工具栏的「筛选」收起抽屉；不认绝对 y<100。"""
+        try:
+            main = main if main is not None else fu.find_main()
+            if not fu.drawer_open(main):
+                return True
+            w = _win_rect(main)
+            top = w[1] if w else 0
+            cand = []
+            for name, rect in fu._all_texts(main):
+                s = (name or "").strip()
+                if not s.startswith("筛选") or s == "筛选条件":
+                    continue
+                if float(rect[1]) < top + 140:      # 工具栏那一排
+                    cand.append((float(rect[1]), float(rect[0]), rect))
+            if cand:
+                cand.sort()
+                x, y = fu._center(cand[0][2])
+                fu.click(x, y)
+                for _ in range(6):
+                    if not fu.drawer_open(main):
+                        return True
+                    __import__("time").sleep(0.25)
+                return not fu.drawer_open(main)
+        except Exception:
+            pass
+        return orig(main)
+
+    close_drawer.__name__ = "close_drawer"
+    close_drawer.__doc__ = "不保存地收起抽屉（点顶端「筛选」，窗口位置无关）。"
+    fu.close_drawer = close_drawer
+    fu._clickxy_close = True
+    log("[clickxy] close_drawer：按窗口顶端找「筛选」，抽屉在哪都能收")
+    return True
+
+
+def install(log=print):
+    if _off():
+        log("[clickxy] BOSS_CLICKXY=0，跳过")
+        return False
+    from rpa_replica import filter_ui as fu
+
+    done = False
+    for fn in (_install_click, _install_parse, _install_close):
+        try:
+            done = fn(fu, log) or done
+        except Exception as exc:
+            log("[clickxy] %s 失败：%r" % (fn.__name__, exc))
+    if done:
+        log("[clickxy] 已装：点击换算 + 抽屉解析锚定 + 抽屉收起")
+    return done

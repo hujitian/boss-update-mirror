@@ -1,0 +1,660 @@
+# -*- coding: utf-8 -*-
+"""riskwall.py —— 分清真墙 / 假墙（2026-11-24 04:0x 重写，v2）。
+
+为什么重写
+----------
+v1 只有一条判据：「扫到风控短语就算撞墙，停整批」。今天两个方向都翻车过：
+
+  假墙（误停）：板卡那岗 35/35 打满、判 278 人，跑得好好的；驱动用裸子串
+      「停整批」匹配日志，把安装横幅里的「命中就停整批等人」当成了撞墙，整条
+      链被掐断。（同一个坑的另一半：`_risk_abort` 对三种完全不同的情况都写
+      「停整批」，下游根本分不出是验证页、切岗失败还是界面卡死。）
+
+  漏墙（空烧）：真验证页上全页只有 3 条 Text、没有「打招呼」按钮，程序却照
+      每岗试 2 次、等 3 分钟，12 个岗空烧 51 分钟。
+
+所以判定必须带证据、必须两条独立信号互证，并且**每一种情况用自己的标记**，
+谁看日志都能一眼分清，驱动也能按标记做不同处理。
+
+信号（都只读，一个字都不点）
+----------------------------
+  S1 文案：`_wall_text(max_len=40)` 命中的短句。
+     强针（验证页专属）：「安全验证」「请完成验证」「点击按钮进行验证」
+         「拖动滑块」「滑块验证」「完成验证后」
+     弱针（可能出现在正常页面）：RISK_TEXT_NEEDLES 里剩下的那些，
+         例如「账号安全」「异常流量」「操作过于频繁」
+  S2 结构：`loc.text_count()`。正常推荐页 150~170 条 Text，真验证页只有 3 条。
+     少于 20 条 = 页面整体被换掉/树大面积没画（COLLAPSE）。
+  S3 缺件：`loc.greet_buttons()` 为空。真验证页没有任何「打招呼」按钮；
+     但滚到列表底部时也可能为空，所以它只能当旁证，不能单独判真。
+  S4 稳定：隔 0.5 秒复扫一次文案，还在才算数（防一闪而过的浮层/加载态）。
+
+判定表
+------
+  强针 + (S2 或 (S3 且 S4))                    → REAL     停批，等人过验证
+  弱针 + S2 + S4                                → REAL     同上
+  只命中文案，结构正常                          → SUSPECT  记日志，**不停**
+  没文案但 S2 塌陷                              → TREE-DEAD 树死了，不是墙；
+                                                 交给白屏/复活阶梯，不停批
+  什么都没有                                    → NONE
+
+日志标记（唯一真相，别的模块只许认这几个）
+------------------------------------------
+  [[WALL:REAL]]    真验证页，停批
+  [[WALL:SUSPECT]] 可疑但结构正常，不停批
+  [[WALL:NONE]]    扫过，没有
+  [[WALL:ARMED]]   安装横幅（绝不含上面三个词，避免被自己的横幅骗到）
+  [[STALL:UIA]]    读界面连续超时（卡死，不是验证页）
+  [[STOP:OFFLINE]] 掉线/没登录（要人扫码重新登录）
+  [[STOP:LIMIT]]   今日主动沟通数到上限/加油包（明天再来）
+  [[STOP:LOCKED]]  锁屏
+  [[STOP:OTHER]]   其它停批
+  [[NO-WALL:...]]  明确不是墙的停批原因：select_post / paywall / overlay
+
+只由人过验证：不点、不猜、不重启。
+"""
+import os
+import time
+
+# ---- 标记 ----
+TAG_REAL = "[[WALL:REAL]]"
+TAG_SUSPECT = "[[WALL:SUSPECT]]"
+TAG_NONE = "[[WALL:NONE]]"
+TAG_ARMED = "[[WALL:ARMED]]"
+TAG_STALL = "[[STALL:UIA]]"
+TAG_NO_WALL = "[[NO-WALL:%s]]"
+TAG_STOP = "[[STOP:%s]]"   # 其它该停的情况照样停，只是说清是什么
+
+# 停批原因分类（`_risk_abort` 的 why 里出现这些词就这么标）
+STOP_RULES = (
+    # LIMIT 放 OFFLINE 前面（2026-11-29）：paywall 文案可能同时带「加油包」
+    # 这类限额字样和「扫码/登录」字样（旧 quota 文案的尾缀就写过「不扫码」），
+    # 先扫 OFFLINE 会把 paywall 停批误标成 [[STOP:OFFLINE]]（当天 16:58 实锤）。
+    ("LIMIT", ("上限", "加油包", "付费", "用完", "用尽", "已满", "额度")),
+    ("OFFLINE", ("登录", "扫码", "掉线")),
+    ("LOCKED", ("锁屏",)),
+)
+
+# ---- 判据 ----
+STRONG = ("安全验证", "请完成验证", "点击按钮进行验证", "拖动滑块",
+          "滑块验证", "完成验证后")
+WEAK = ("异常流量", "操作过于频繁", "账号存在风险", "账号异常",
+        "异常访问行为", "账户安全", "账号安全")
+COLLAPSE = 20        # Text 节点少于这个 = 页面被换掉
+GAP = 20.0           # `_risk_check` 补扫最小间隔（秒）
+TWICE_WAIT = 0.5     # 复扫间隔（秒）
+HANG_WINDOW = 600.0  # 读界面超时归并窗口（秒）
+HANG_LIMIT = 3       # 窗口内超时几次就停批
+
+STATE = {"last": 0.0, "real": 0, "suspect": 0, "tree_dead": 0, "last_diag": ""}
+HANGS = []
+
+# ---- 卡死前置探针（2026-11-28 加） ----
+# 13:31:58 那次 82 分钟静默，dis 出来的顺序是这样的（`_greet_paged` 循环头
+# offset 180 起）：`_wait_resume` → `_stop_gate` → `_post_timeout` → `_risk_check`
+# → `_light_watch` → `loc.list_fingerprint` → `_scan_cards`（`loc.screen_cards`）
+# → `_scroll_cards`。也就是说**读风控树排在滚动之前**，而 `loc.login_state` 里
+# 是 `window.find_all`（跨进程 UIA FindAll，客户端侧没有超时）——客户端的 UI
+# 线程一旦堵住，这一读永远不返回，后面 `_hung_gate` 的自愈、`scrollgate` 的
+# 20 秒止损**都没机会执行**。
+#
+# 所以进 UIA 之前先问一句「窗口还应答吗」：`SendMessageTimeoutW(WM_NULL)` 带
+# SMTO_BLOCK|SMTO_ABORTIFHUNG，默认 400 ms 上限，正常时亚毫秒返回。不应答就
+# 这一轮不读树（返回 True = 没有风控证据），把结论交给紧接着的 `_light_watch`
+# / `_hung_gate` 那套「耐心等 → 救 → 停」的既有策略 —— 不改任何停批阈值，
+# 不点、不重启、不写 config。
+PRE_HUNG = str(os.environ.get("BOSS_RISK_HUNGPRE", "1")).strip().lower() not in (
+    "0", "false", "off", "no")
+PRE_HUNG_MS = 400
+
+
+def _client_hwnd(runner):
+    for name in ("hwnd", "_hwnd_int"):
+        try:
+            v = getattr(runner, name)
+            v = v() if callable(v) else v
+            if v:
+                return int(v)
+        except Exception:
+            continue
+    return 0
+
+
+def hung_pre_skip(runner, log=None):
+    """客户端当前不应答 WM_NULL 就返回 True（这一轮别读 UIA）。只读系统状态。"""
+    if not PRE_HUNG:
+        return False
+    hwnd = _client_hwnd(runner)
+    if not hwnd:
+        return False
+    try:
+        w = _win32_mod()
+        fn = getattr(w, "not_responding", None)
+        if fn is None:
+            return False
+        if not fn(hwnd, PRE_HUNG_MS):
+            return False
+    except Exception:
+        return False
+    _say_once("prehang", "[卡死前置] 客户端 %d ms 内不应答 WM_NULL（hwnd=%s）—— "
+                         "这一轮不读风控树，交给未响应检测/自愈处理；不点、不停批"
+               % (PRE_HUNG_MS, hwnd), log)
+    return True
+
+
+# ---------------- 采集 ----------------
+def _wall_line(runner, mod, max_len=None):
+    """扫一屏风控文案，返回命中的那句（空串 = 没有）。只读。"""
+    try:
+        fn = getattr(runner, "_wall_text", None)
+        if fn is None:
+            return ""
+        if max_len is None:
+            max_len = getattr(mod, "RISK_WALL_MAX_LEN", 40)
+        try:
+            return (fn(max_len=max_len) or "").strip()
+        except TypeError:
+            return (fn() or "").strip()
+    except Exception:
+        return ""
+
+
+def _text_count(runner):
+    loc = getattr(runner, "loc", None)
+    fn = getattr(loc, "text_count", None)
+    if fn is None:
+        return None
+    try:
+        return int(fn())
+    except Exception:
+        return None
+
+
+def _btn_count(runner):
+    loc = getattr(runner, "loc", None)
+    fn = getattr(loc, "greet_buttons", None)
+    if fn is None:
+        return None
+    try:
+        return len(fn() or [])
+    except Exception:
+        return None
+
+
+def _paywall(runner):
+    loc = getattr(runner, "loc", None)
+    fn = getattr(loc, "limit_text", None)
+    if fn is None:
+        return ""
+    try:
+        return (fn() or "").strip()
+    except Exception:
+        return ""
+
+
+# ---------------- 判定 ----------------
+def classify(runner, mod, log=None, twice=True):
+    """返回 {verdict, line, strong, weak, nodes, btns, evid}。只读，不点。"""
+    line = _wall_line(runner, mod)
+    nodes = _text_count(runner)
+    strong = [w for w in STRONG if line and w in line]
+    weak = [w for w in WEAK if line and w in line]
+    used_max = None          # None = 用默认短句上限；0 = 这次是靠放宽上限捞到的
+
+    # 文案被 40 字上限滤掉了、但树塌了：放宽上限再捞一次
+    if not line and nodes is not None and nodes < COLLAPSE:
+        full = _wall_line(runner, mod, 0)
+        if full:
+            line = full
+            used_max = 0
+            strong = [w for w in STRONG if w in full]
+            weak = [w for w in WEAK if w in full]
+
+    stable = False
+    if (strong or weak) and twice:
+        time.sleep(TWICE_WAIT)
+        # 复扫必须用同一条上限，否则放宽捞到的长句在复扫时被 40 字挡掉，
+        # 结果恒为「没了」，弱针真墙永远判不成 REAL。
+        stable = bool(_wall_line(runner, mod, used_max))
+
+    btns = None
+    if (strong or weak) and not (nodes is not None and nodes < COLLAPSE):
+        btns = _btn_count(runner)
+
+    if strong:
+        if (nodes is not None and nodes < COLLAPSE) or (btns == 0 and stable):
+            verdict = "REAL"
+        else:
+            verdict = "SUSPECT"
+    elif weak:
+        verdict = "REAL" if ((nodes is not None and nodes < COLLAPSE) and stable) else "SUSPECT"
+    elif nodes is not None and nodes < COLLAPSE:
+        verdict = "TREE-DEAD"
+    else:
+        verdict = "NONE"
+
+    evid = "文案=%s 节点=%s 按钮=%s 复扫=%s" % (
+        (line[:24] + "…") if len(line) > 24 else (line or "无"),
+        "?" if nodes is None else nodes,
+        "?" if btns is None else btns,
+        "在" if stable else ("-" if not (strong or weak) else "没了"),
+    )
+    res = {"verdict": verdict, "line": line, "strong": strong, "weak": weak,
+           "nodes": nodes, "btns": btns, "evid": evid}
+    if log is not None:
+        try:
+            tag = {"REAL": TAG_REAL, "SUSPECT": TAG_SUSPECT,
+                   "TREE-DEAD": "[[WALL:NO:TREE-DEAD]]", "NONE": TAG_NONE}[verdict]
+            log("[风控墙] 判定=%s %s %s" % (verdict, tag, evid))
+        except Exception:
+            pass
+    return res
+
+
+# ---------------- 画面判定的脏数据过滤（2026-11-25 加） ----------------
+# 08:18 那次「遮罩」是自己人干的，现场证据（logs/app-20261125.log）：
+#   08:18:20.676  boss_greet_app | 前台被切走，已弹出提醒并把 BOSS 拉回最前（第 4 次）
+#   08:18:21.168  riskguard      | 风控哨兵记录暂停：…画面像被压了一层遮罩
+#                                （边框亮度 -44，中心 -3，基线 196/245 → 现在 151/243）
+# 中间只隔 0.49 秒。那条提醒浮窗是右下角的深色小条（#2b1d0e，-topmost），正好
+# 落在 riskguard.metrics 的「边框」统计带里，中心碰不到 —— 所以边框掉 44、中心
+# 只掉 3。判定没错，是喂进去的画面被我们自己盖了。后果很贵：一次假风控停批
+# 600 秒，GUI 也在 5 分钟后退出。
+#
+# 判据不是「有没有自家窗口」（HUD 常驻，基线帧里本来就有），而是「自家窗口的
+# 布局跟基线帧一不一样」：
+#   · 取基线时把「自家窗口压在客户区上的那块」记成签名（格子坐标 + 覆盖率）；
+#   · 之后每帧先算同一个签名，签名一致 → 两张图的可比性没被我们破坏，照判；
+#   · 签名不一致（新浮窗冒出来 / 浮窗挪了/改宽了）→ 这一帧返回 None。
+# 返回 None 的后果都是安全的：visual_reason(base, None) 给空串（riskguard.pyc
+# 第 113 行先判 cur 假）→ screen_reason 不给画面理由 → judge 落到
+# new_window_reason（只扫客户端 pid 的窗口，我们的窗不算）→ take_baseline 返回
+# False（基线不被脏帧污染）→ recovered() 拿到 None 按已恢复处理（第 367 行）。
+# 真风控仍然拦得住：文字强针、节点塌陷、无招呼按钮这几条一个字都没动。
+# 绝不改 state、不点、不还原窗口、不碰客户端。
+WIN32 = None                 # 测试可替换；运行时第一次用时导入 rpa_replica.win32
+OWN_MIN_W = 60               # 比这更窄/更扁的那条不算「压着」（贴边窗口不算）
+OWN_MIN_H = 20
+GRID = 24                    # 签名用的格子（像素），吸收浮窗 1-2 px 的抖动
+SAY_GAP = 60.0               # 同类脏帧 60 秒最多说一次
+SELF_BASE = {}               # 客户端 hwnd -> (签名, 总覆盖率) 取基线那一刻的
+
+
+def _win32_mod():
+    global WIN32
+    if WIN32 is None:
+        from . import win32 as _w
+        WIN32 = _w
+    return WIN32
+
+
+def _say_once(key, msg, log=None):
+    now = time.time()
+    if now - float(STATE.get("say_" + key) or 0.0) < SAY_GAP:
+        return
+    STATE["say_" + key] = now
+    try:
+        if log is not None:
+            log(msg)
+    except Exception:
+        pass
+
+
+def own_sig(rect, best=False):
+    """自家可见顶层窗口压在 rect 上的布局签名。
+
+    返回 (签名元组, 总覆盖率[, 最大那块])。签名是 (格子坐标…) 的排序元组；
+    覆盖率是所有相交面积之和 / rect 面积（自家窗之间即使重叠也照加，只当权重）。
+    toast / HUD / 主界面都算 —— 它们对我们是「工具」，对像素判定是「脏数据」。
+    toast 是点击穿透的（WS_EX_TRANSPARENT），但穿透只影响鼠标，不影响截屏。
+    """
+    try:
+        w = _win32_mod()
+        l, t, r, b = [int(v) for v in rect]
+        area = float(max(1, (r - l) * (b - t)))
+        mine = w.enum_windows(pid=os.getpid(), visible_only=True)
+    except Exception:
+        return (), 0.0, None
+    cells = []
+    total = 0.0
+    top = None
+    for item in mine or ():
+        try:
+            hwnd, _pid, cls, title = item
+            hwnd = int(hwnd)
+            x1, y1, x2, y2 = [int(v) for v in w.window_rect(hwnd)]
+            iw = min(r, x2) - max(l, x1)
+            ih = min(b, y2) - max(t, y1)
+            if iw < OWN_MIN_W or ih < OWN_MIN_H:
+                continue
+            cov = (iw * ih) / area
+            cells.append((x1 // GRID, y1 // GRID, x2 // GRID, y2 // GRID))
+            total += cov
+            if top is None or cov > top[2]:
+                top = (hwnd, "%s [%s] %dx%d" % ((title or "无标题")[:24], cls,
+                                                iw, ih), cov)
+        except Exception:
+            continue
+    sig = tuple(sorted(cells))
+    if best:
+        return sig, total, top
+    return sig, total
+
+
+def _rect_of(self):
+    hwnd = int(getattr(self, "hwnd", 0) or 0)
+    if not hwnd:
+        return 0, None
+    try:
+        return hwnd, _win32_mod().window_rect(hwnd)
+    except Exception:
+        return hwnd, None
+
+
+def _dirty_reason(self):
+    """(dirty, 一句话证据)。只看两种情况：窗口没了，或自家窗口布局跟基线不一样。"""
+    hwnd, rect = _rect_of(self)
+    if not hwnd or rect is None:
+        return False, ""
+    try:
+        w = _win32_mod()
+        if not w.is_window_visible(hwnd):
+            return True, "客户端窗口不可见（hwnd=%s，IsWindowVisible=0）" % hwnd
+        if w.window_is_minimized(hwnd):
+            return True, "客户端最小化（hwnd=%s）" % hwnd
+    except Exception:
+        return False, ""
+    base = SELF_BASE.get(hwnd)
+    if base is None:
+        return False, ""          # 还没取过基线：screen_reason 本来就不会判
+    sig, cov, top = own_sig(rect, best=True)
+    if sig == base[0]:
+        return False, ""
+    what = ("自家窗口压着客户区：%s 盖住 %.1f%%" % (top[1], top[2] * 100.0)
+            if top else "自家窗口从客户区上消失了")
+    return True, "自家窗口布局和基线帧不一样（%s，块数 %d→%d）" % (
+        what, len(base[0]), len(sig))
+
+
+def _install_visual_filter(log):
+    """包 RiskGuard.grab_frame / take_baseline：脏帧不要，基线记签名。"""
+    try:
+        from . import riskguard
+    except Exception as exc:
+        log("[风控墙] 画面过滤没装上（不影响文字判定）：%s" % exc)
+        return False
+    cls = getattr(riskguard, "RiskGuard", None)
+    if cls is None:
+        log("[风控墙] 画面过滤：riskguard.RiskGuard 找不到（版本对不上？）")
+        return False
+    orig = getattr(cls, "grab_frame", None)
+    orig_tb = getattr(cls, "take_baseline", None)
+    if orig is None or orig_tb is None:
+        log("[风控墙] 画面过滤：RiskGuard 少了 grab_frame/take_baseline")
+        return False
+    if getattr(orig, "_riskwall_vis", 0) or getattr(orig_tb, "_riskwall_vis", 0):
+        return False
+
+    def grab_frame_clean(self, *a, **k):
+        hwnd, rect = _rect_of(self)
+        # 取基线的那一帧不拦 —— 它就是「基准」，拦了基线永远建不起来
+        if hwnd and STATE.get("arm") == hwnd:
+            try:
+                w = _win32_mod()
+                if not w.is_window_visible(hwnd) or w.window_is_minimized(hwnd):
+                    _say_once("dirty", "[风控墙] 这一帧不判画面（客户端不可见/最小化，"
+                                       "hwnd=%s）" % hwnd, log)
+                    return None
+            except Exception:
+                pass
+            return orig(self, *a, **k)
+        dirty, why = _dirty_reason(self)
+        if dirty:
+            _say_once("dirty", "[风控墙] 这一帧不判画面（%s）—— 遮罩/弹层结论只在"
+                               "跟基线同布局的帧上成立，文字与结构信号不受影响"
+                      % why, log)
+            return None
+        return orig(self, *a, **k)
+
+    def take_baseline_clean(self):
+        hwnd, _rect = _rect_of(self)
+        STATE["arm"] = hwnd
+        try:
+            res = orig_tb(self)
+        finally:
+            STATE["arm"] = 0
+        try:
+            if res and hwnd:
+                _h, rect = _rect_of(self)
+                if rect is not None:
+                    SELF_BASE[hwnd] = own_sig(rect)
+        except Exception:
+            pass
+        return res
+
+    grab_frame_clean.__name__ = "grab_frame"
+    grab_frame_clean.__doc__ = getattr(orig, "__doc__", None)
+    grab_frame_clean._riskwall_vis = 1
+    take_baseline_clean.__name__ = "take_baseline"
+    take_baseline_clean.__doc__ = getattr(orig_tb, "__doc__", None)
+    take_baseline_clean._riskwall_vis = 1
+    cls.grab_frame = grab_frame_clean
+    cls.take_baseline = take_baseline_clean
+    log("[风控墙] 已装：画面判定只比「自家窗口布局跟基线一致」的帧"
+        "（新浮窗/挪位/客户端不可见 → 这帧不判遮罩，文字与结构信号照旧）")
+    return True
+
+
+
+# ---------------- 动作 ----------------
+def _stop_real(runner, res, log):
+    STATE["real"] += 1
+    STATE["last_diag"] = res["evid"]
+    try:
+        log("[风控墙] 真验证页，停批等人过验证 —— %s" % res["evid"])
+    except Exception:
+        pass
+    try:
+        runner._risk_abort("%s 界面出现「%s」（%s），验证只由人来过"
+                           % (TAG_REAL, (res["line"] or "")[:40], res["evid"]))
+    except Exception as exc:
+        try:
+            log("[风控墙] 停批调用失败：%s" % exc)
+        except Exception:
+            pass
+
+
+def _endorse(why):
+    """给一次停批标上类别；已经带标记的原样放行（不重复贴）。"""
+    t = str(why or "")
+    if t.startswith("[["):
+        return "", t
+    for name, words in STOP_RULES:
+        if any(w in t for w in words):
+            return name, TAG_STOP % name + " " + t
+    return "OTHER", TAG_STOP % "OTHER" + " " + t
+
+
+def install(log=print):
+    try:
+        from . import boss_greet
+    except Exception as exc:
+        log("[风控墙] 装不上（不影响跑批）：%s" % exc)
+        return False
+
+    cls = getattr(boss_greet, "GreetRunner", None)
+    if cls is None:
+        log("[风控墙] 找不到 GreetRunner（版本对不上？）")
+        return False
+
+    # ---- 0) 画面判定先过滤脏帧：自己弹的浮窗/客户窗口不可见时，别拿它当遮罩 ----
+    # 放最前面且不看 _riskwall 标记：它包的是另一个模块（riskguard.pyc）的类，
+    # 自带 _riskwall_vis 幂等标记，重复装也不会叠层。
+    _install_visual_filter(log)
+
+    if getattr(cls, "_riskwall", 0) >= 2:
+        return False
+
+    # ---- 1) _risk_check 补扫：只有 REAL 才停 ----
+    orig_rc = getattr(cls, "_risk_check", None)
+    if orig_rc is not None and not getattr(orig_rc, "_riskwall", 0):
+        def _risk_check_wall(self, where=""):
+            # 客户端此刻要是压根不应答，`orig_rc` 里的 find_all 会把整批挂死
+            # （13:31:58 那次 82 分钟）。这一轮直接放行，交给 `_hung_gate`。
+            if hung_pre_skip(self, log):
+                return True
+            ok = orig_rc(self, where)
+            if not ok:
+                return ok
+            now = time.time()
+            if now - STATE["last"] < GAP:
+                return ok
+            STATE["last"] = now
+            res = classify(self, boss_greet, log)
+            if res["verdict"] == "REAL":
+                _stop_real(self, res, log)
+                return False
+            if res["verdict"] == "SUSPECT":
+                STATE["suspect"] += 1
+            elif res["verdict"] == "TREE-DEAD":
+                STATE["tree_dead"] += 1
+                # 树塌但没验证文案：不是墙。白屏/复活阶梯自己会处理，
+                # 这里只把证据留下，方便事后看清是「真墙」还是「树死了」。
+                # 60 秒说一次就够 —— 树死会持续好几分钟，20 秒一条会刷屏。
+                if now - float(STATE.get("tree_dead_at") or 0.0) >= 60.0:
+                    STATE["tree_dead_at"] = now
+                    try:
+                        log("[风控墙] Text 节点只剩 %s 条但页面上没有验证文案 —— "
+                            "是树没画/白屏，不是验证页，不停批" % res["nodes"])
+                    except Exception:
+                        pass
+            return ok
+
+        _risk_check_wall.__name__ = "_risk_check"
+        _risk_check_wall.__doc__ = getattr(orig_rc, "__doc__", None)
+        _risk_check_wall._riskwall = 1
+        cls._risk_check = _risk_check_wall
+
+    # ---- 2) 切岗失败：分清「验证页」和「下拉/渲染坏了」 ----
+    orig_sp = getattr(cls, "select_post", None)
+    if orig_sp is not None and not getattr(orig_sp, "_riskwall_sp", 0):
+        def select_post_wall(self, post, *a, **k):
+            ok = orig_sp(self, post, *a, **k)
+            if ok:
+                return ok
+            res = classify(self, boss_greet, log)
+            if res["verdict"] == "REAL":
+                _stop_real(self, res, log)
+                return ok
+            # 不是验证页：这是假墙。付费墙单独标出来，其余记「切岗失败」。
+            pay = _paywall(self)
+            why = "paywall" if pay else "select_post"
+            try:
+                log("[风控墙] %s 切岗失败但不是验证页（%s）%s"
+                    % (TAG_NO_WALL % why, res["evid"], ("：%s" % pay) if pay else ""))
+            except Exception:
+                pass
+            return ok
+
+        select_post_wall.__name__ = "select_post"
+        select_post_wall.__doc__ = getattr(orig_sp, "__doc__", None)
+        select_post_wall._riskwall_sp = 1
+        cls.select_post = select_post_wall
+
+    # ---- 3) 读界面连续超时：这是卡死，不是墙 ----
+    orig_hang = getattr(cls, "_note_uia_hang", None)
+    if orig_hang is not None and not getattr(orig_hang, "_riskwall_hang", 0):
+        def _note_uia_hang_watch(self, post, what):
+            now = time.time()
+            HANGS.append(now)
+            while HANGS and now - HANGS[0] > HANG_WINDOW:
+                HANGS.pop(0)
+            if len(HANGS) >= HANG_LIMIT:
+                n = len(HANGS)
+                del HANGS[:]
+                # 这里**绝不**再去读一次树（classify 要 find_all，树已经卡死了，
+                # 那一读又是一次 30 秒超时，正是这 49 分钟空烧的样子）。
+                # 三次读不回来这个事实本身就是证据：是卡死，不是验证页。
+                try:
+                    log("[风控墙] %s 读界面连续 %d 次超时（最后一次：%s）—— 是卡死不是验证页"
+                        % (TAG_STALL, n, what))
+                    self._risk_abort("%s 客户端读界面连续 %d 次超时（%s），需要人工看一眼"
+                                     % (TAG_STALL, n, what))
+                except Exception as exc:
+                    log("[风控墙] 停批调用失败：%s" % exc)
+                return
+            return orig_hang(self, post, what)
+
+        _note_uia_hang_watch.__name__ = "_note_uia_hang"
+        _note_uia_hang_watch.__doc__ = getattr(orig_hang, "__doc__", None)
+        _note_uia_hang_watch._riskwall_hang = 1
+        cls._note_uia_hang = _note_uia_hang_watch
+
+    # ---- 4) 其它停批（掉线/上限/锁屏/未知）也要自证身份 ----
+    # 原版「发现掉线或风控拦截」也只写一句「停整批：…」，跟验证页、卡死混在一起，
+    # 下游根本分不出该等人过验证、该重新登录、还是该明天再来。
+    orig_ab = getattr(cls, "_risk_abort", None)
+    if orig_ab is not None and not getattr(orig_ab, "_riskwall_ab", 0):
+        def _risk_abort_tag(self, why):
+            kind, tagged = _endorse(why)
+            if kind:
+                try:
+                    log("[风控墙] 停批分类=%s %s" % (kind, str(why or "")[:70]))
+                except Exception:
+                    pass
+            return orig_ab(self, tagged)
+
+        _risk_abort_tag.__name__ = "_risk_abort"
+        _risk_abort_tag.__doc__ = getattr(orig_ab, "__doc__", None)
+        _risk_abort_tag._riskwall_ab = 1
+        cls._risk_abort = _risk_abort_tag
+
+    # ---- 5) 停批原因别再说成「按了停止」（2026-11-29）----
+    # 现场（批次 204416-77ca 20:56:38）：paywall 停批（今日主动沟通数已达上限），
+    # 日志最后却是「已按停止中断：按了停止」，progress.json 的 stop_reason 也写
+    # 「按了停止」—— 跟用户真按了停止完全分不清，下游/人都读不出发生了什么。
+    # 根因：_risk_abort 只置 summary.aborted，真正抛的是 _stop_gate 里的无参
+    # `Aborted()`；run() 里 `str(exc)` 为空就退回默认文案「按了停止」。
+    # 修法：_risk_abort 把原因记在 runner 上；_stop_gate 抛的时候带上它。
+    orig_ab_rec = getattr(cls, "_risk_abort", None)
+    if orig_ab_rec is not None and not getattr(orig_ab_rec, "_riskwall_why", 0):
+        def _risk_abort_record(self, why):
+            try:
+                self._risk_abort_why = str(why or "").strip()[:300]
+            except Exception:
+                pass
+            return orig_ab_rec(self, why)
+
+        _risk_abort_record.__name__ = "_risk_abort"
+        _risk_abort_record.__doc__ = getattr(orig_ab_rec, "__doc__", None)
+        _risk_abort_record._riskwall_why = 1
+        cls._risk_abort = _risk_abort_record
+
+    orig_gate = getattr(cls, "_stop_gate", None)
+    Aborted = getattr(boss_greet, "Aborted", None)
+    if orig_gate is not None and Aborted is not None and \
+            not getattr(orig_gate, "_riskwall_gate", 0):
+        def _stop_gate_reason(self, *a, **k):
+            try:
+                return orig_gate(self, *a, **k)
+            except Aborted as exc:
+                why = str(exc or "").strip()
+                if not why:
+                    why = str(getattr(self, "_risk_abort_why", "") or "").strip()
+                if why:
+                    raise Aborted(why) from None
+                raise
+
+        _stop_gate_reason.__name__ = "_stop_gate"
+        _stop_gate_reason.__doc__ = getattr(orig_gate, "__doc__", None)
+        _stop_gate_reason._riskwall_gate = 1
+        cls._stop_gate = _stop_gate_reason
+
+    cls._riskwall = 2
+    log("[风控墙] 已装 %s 真墙要两条独立证据（文案+节点<%d 或 无招呼按钮且复扫还在）；"
+        "只命中文案但结构正常只记「可疑」、不停批；读界面 %d 次超时按卡死处理；"
+        "读树前先探窗口 %d ms 是否应答（%s）；"
+        "画面判定先排除自家浮窗与不可见窗口"
+        % (TAG_ARMED, COLLAPSE, HANG_LIMIT, PRE_HUNG_MS,
+           "开" if PRE_HUNG else "关"))
+    return True

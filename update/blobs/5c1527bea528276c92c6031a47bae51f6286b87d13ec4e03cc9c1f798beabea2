@@ -1,0 +1,538 @@
+# -*- coding: utf-8 -*-
+"""singlewin.py —— 每次跑批只留一只「正确的」BOSS 窗口（2026-11-21）。
+
+用户原话：
+    「我每次打的话，我不想出现两个窗口，只能有一个正确的窗口出来。
+      第二个就是如果有重复的话，一定要强制关，这个逻辑一定是要正确的。」
+
+为什么单开一层
+--------------
+之前有三处各管一半，谁都不负责「只剩一只」：
+
+  · `boss_greet.dismiss_boss_ghost_windows()`：只收**同一个进程**里、
+    class 恰好是 `Chrome_WidgetWin_0`、没有渲染子窗的空壳；两只都带标题、
+    或第二只是**另一个进程实例**时，它什么都不做。
+  · `winfix.sweep_ghosts()`：只藏「无标题 + 没渲染子窗 + 没文本」的窗，
+    要 6 秒观察期，而且同样不处理第二实例。
+  · `scene.tick()`：认出 multi_window 之后也只是调一次 sweep_ghosts。
+
+结果就是用户看到的那一幕：重启后「一只空白 + 一只正常」，或者「两只都正常」。
+
+判定规则（写完就是硬规矩）
+--------------------------
+1. **先认健康的真窗**：可见、没最小化/没跑出屏幕、UIA 读得出字（≥8 条）。
+   两只都健康时：调用方正在用的那只（prefer_hwnd）优先；否则比文本数、面积。
+2. **只有健康真窗确定之后才清理**；没有健康窗时只做「有真窗在旁边才藏空壳」
+   的保守清扫，绝不杀进程。
+3. 重复窗按归属分两种处置：
+   · **另一个进程实例**（pid 不同）→ `taskkill /PID <pid> /T /F` 整只强制结束；
+     动手前先停 `boss-zhipin-daemon.exe`，否则它会把被杀的那只再拉回来。
+   · **同一进程里的第二只窗** → 发 `WM_CLOSE`；1.2 秒不消失再 `SW_HIDE`。
+     绝不杀本进程 —— 那会把正在用的真窗一起带走。
+     只动「空白标题」或「和主窗同标题」的；标题不同的（在线简历/聊天弹窗）
+     可能是正常弹窗，一律不碰，只在返回值和日志里记一笔。
+4. 客户端刚启动（`boss_greet.boss_client_young()` 为真）时**只关窗不杀进程**，
+   避免冷启动那几秒把还没画完的窗口当成重复杀掉。
+5. 只认 `boss-zhipin.exe` 的进程；`process_exe` 对不上的一律不碰。
+
+调用点（全部在补丁层，不改原版 pyc）
+------------------------------------
+  · winfix 的 `ensure_client_ready` 之后（拉起客户端立刻收）
+  · winfix 的 `_hard_restart` 之后（岗中重启后收）
+  · 后台盯窗每 3 秒一次（`enforce` 自带 4 秒节流）
+  · 开跑前体检 `preflight.check_client(sweep=True)`
+  · `boss_greet.dismiss_boss_ghost_windows` 换成带缓存的轻量版
+    （原版每个「人」都要枚举一遍窗口，这里 1.5 秒内只跑一次）
+
+命令行自检（只读，不动窗口）：
+    python -m rpa_replica.singlewin
+"""
+import ctypes
+import os
+import subprocess
+import time
+import weakref
+
+CLIENT_EXE = "boss-zhipin.exe"
+DAEMON = "boss-zhipin-daemon.exe"
+WM_CLOSE = 0x0010
+SW_HIDE = 0
+CREATE_NO_WINDOW = 0x08000000
+
+HEALTH_TEXTS = 8           # 读得出这么多条文本才算「真页面」
+PROBE_MAX = 4              # 最多给几只窗口数文本（正常 1~2 只，多开时也够比）
+ENFORCE_GAP = 4.0          # 两次全量清理之间至少隔这么久
+SWEEP_GAP = 1.5            # dismiss 兼容钩子的缓存时间
+DAEMON_GAP = 30.0          # 停 daemon 的冷却
+
+_STATE = {"enforce_at": 0.0, "sweep_at": 0.0, "daemon_at": 0.0,
+          "prefer": 0, "last": None}
+
+
+# ------------------------------------------------------------------ 基础设施
+def _is_window(hwnd):
+    """hwnd 还在不在。查不了就当还在（绝不因为探测失败去杀进程）。"""
+    try:
+        return bool(ctypes.windll.user32.IsWindow(int(hwnd)))
+    except Exception:
+        return True
+
+
+def _log_default(msg):
+    try:
+        print(msg)
+    except Exception:
+        pass
+
+
+def _sys():
+    try:
+        from . import win32
+        return win32
+    except Exception:
+        return None
+
+
+def _client_windows():
+    """[(hwnd, pid, title)] —— 复用 winfix 的进程过滤（只认 boss-zhipin.exe）。"""
+    try:
+        from . import winfix
+        return list(winfix._client_windows())
+    except Exception:
+        return []
+
+
+def _exe_is_client(pid):
+    w = _sys()
+    if w is None or not pid:
+        return False
+    try:
+        exe = (w.process_exe(int(pid)) or "").lower()
+    except Exception:
+        return False
+    return exe.endswith(CLIENT_EXE)
+
+
+def _texts(hwnd, limit=60):
+    """数这只窗口的 UIA 文本（最多 limit 条）。读不出记 0，不抛。"""
+    try:
+        from . import uia as _uia
+        try:
+            _uia.ensure_dpi_aware()
+        except Exception:
+            pass
+        root = _uia.automation().element_from_handle(int(hwnd))
+        n = 0
+        for _el in root.find_all(control_type="Text", scope="descendants"):
+            n += 1
+            if n >= limit:
+                break
+        return n
+    except Exception:
+        return 0
+
+
+def _info(hwnd, pid, title):
+    from . import winfix
+    try:
+        vis = winfix._visible(hwnd)
+    except Exception:
+        vis = None
+    iconic = False
+    try:
+        iconic = bool(ctypes.windll.user32.IsIconic(int(hwnd)))
+    except Exception:
+        pass
+    parked = False
+    try:
+        r = winfix._rect(hwnd)
+        parked = bool(r) and (r[2] <= 0 or r[3] <= 0
+                              or r[0] < -10000 or r[1] < -10000)
+    except Exception:
+        parked = False
+    try:
+        area = winfix._area(hwnd)
+    except Exception:
+        area = 0
+    return {"hwnd": int(hwnd), "pid": int(pid or 0), "title": title or "",
+            "visible": vis, "iconic": iconic, "parked": parked,
+            "area": area, "texts": -1}
+
+
+def _healthy(i):
+    return (i["visible"] is not False and not i["iconic"] and not i["parked"]
+            and i["texts"] >= HEALTH_TEXTS)
+
+
+def _score(i):
+    return (1 if i["texts"] >= HEALTH_TEXTS else 0,
+            1 if (i["title"] or "").strip() else 0,
+            i["texts"], i["area"])
+
+
+def _brief(infos):
+    return [{"hwnd": i["hwnd"], "pid": i["pid"], "title": i["title"][:20],
+             "texts": i["texts"], "iconic": i["iconic"],
+             "visible": i["visible"]} for i in infos]
+
+
+def _client_young():
+    """客户端刚起来？是的话只关窗、不杀进程。"""
+    try:
+        from . import boss_greet
+        fn = getattr(boss_greet, "boss_client_young", None)
+        if callable(fn):
+            return bool(fn())
+    except Exception:
+        pass
+    return False
+
+
+# ------------------------------------------------------------------ 动作
+def _invalidate():
+    try:
+        from . import winfix
+        winfix.invalidate_pids()
+    except Exception:
+        pass
+
+
+def _kill_tree(pid, log):
+    """taskkill /PID pid /T /F —— 整只第二实例连渲染子进程一起结束。"""
+    try:
+        subprocess.run(["taskkill", "/PID", str(int(pid)), "/T", "/F"],
+                       capture_output=True, timeout=12,
+                       creationflags=CREATE_NO_WINDOW)
+    except Exception as exc:
+        log("[单窗] 结束 pid=%s 失败：%s" % (pid, exc))
+        return False
+    w = _sys()
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        try:
+            if w is not None and not w.pid_alive(int(pid)):
+                return True
+        except Exception:
+            pass
+        time.sleep(0.2)
+    alive = True
+    try:
+        alive = bool(w.pid_alive(int(pid))) if w is not None else True
+    except Exception:
+        alive = True
+    if alive:
+        log("[单窗] pid=%s 没杀干净（还在）" % pid)
+        return False
+    return True
+
+
+def _stop_daemon(log):
+    """停守护进程：它会用无参数命令行把刚杀掉的那只再拉回来（白屏第二只）。"""
+    now = time.time()
+    if now - float(_STATE.get("daemon_at") or 0) < DAEMON_GAP:
+        return False
+    w = _sys()
+    try:
+        pids = list(w.list_pids(DAEMON) or []) if w is not None else []
+    except Exception:
+        pids = []
+    if not pids:
+        return False
+    _STATE["daemon_at"] = now
+    try:
+        subprocess.run(["taskkill", "/IM", DAEMON, "/F"],
+                       capture_output=True, timeout=10,
+                       creationflags=CREATE_NO_WINDOW)
+        log("[单窗] 先停守护进程 %s（%d 个）：否则它会把关掉的那只再拉回来"
+            % (DAEMON, len(pids)))
+        return True
+    except Exception as exc:
+        log("[单窗] 停守护进程失败（继续）：%s" % exc)
+        return False
+
+
+def _close_window(hwnd, log):
+    """同进程的第二只窗：WM_CLOSE；1.2 秒不消失再 SW_HIDE。返回 closed/hidden/fail。"""
+    u = ctypes.windll.user32
+    hwnd = int(hwnd)
+    try:
+        u.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+    except Exception:
+        return "fail"
+    deadline = time.time() + 1.2
+    while time.time() < deadline:
+        if not u.IsWindow(hwnd):
+            return "closed"
+        time.sleep(0.12)
+    try:
+        u.ShowWindow(hwnd, SW_HIDE)
+        return "hidden"
+    except Exception:
+        return "fail"
+
+
+def _hide(hwnd):
+    try:
+        ctypes.windll.user32.ShowWindow(int(hwnd), SW_HIDE)
+        return True
+    except Exception:
+        return False
+
+
+def _same_identity(a, b):
+    """两只窗是不是「同一只主窗的副本」：空白标题，或标题一样（忽略大小写）。"""
+    ta = (a.get("title") or "").strip().lower()
+    tb = (b.get("title") or "").strip().lower()
+    if not ta or not tb:
+        return not ta          # 空白标题的一律算副本；有标题的绝不按空白处理
+    return ta == tb
+
+
+def _probe_order(infos, prefer):
+    pref = int(prefer or 0)
+
+    def key(i):
+        return (1 if pref and i["hwnd"] == pref else 0,
+                1 if (i["title"] or "").strip() else 0,
+                1 if i["visible"] is not False else 0,
+                1 if not i["iconic"] else 0,
+                i["area"])
+    return sorted(infos, key=key, reverse=True)
+
+
+# ------------------------------------------------------------------ 对外
+def set_preferred(hwnd):
+    """调用方正在用的窗口（runner.hwnd）。死窗/id=0 会自动被忽略。"""
+    try:
+        h = int(hwnd or 0)
+    except Exception:
+        h = 0
+    _STATE["prefer"] = h if h > 0 else 0
+    return _STATE["prefer"]
+
+
+def bind_runner(runner):
+    """把正在跑的 GreetRunner 挂进来（弱引用）：盯窗线程始终优先它当前的 hwnd，
+    不会被「上一轮留下的 prefer」把真在用的窗口当成重复关掉。"""
+    try:
+        _STATE["runner"] = weakref.ref(runner)
+    except Exception:
+        _STATE["runner"] = None
+
+
+def active_hwnd():
+    ref = _STATE.get("runner")
+    if ref is None:
+        return 0
+    try:
+        obj = ref()
+        if obj is not None:
+            return int(getattr(obj, "hwnd", 0) or 0)
+    except Exception:
+        pass
+    return 0
+
+
+def enforce(log=None, prefer_hwnd=0, allow_kill=True, force=False,
+            min_interval=ENFORCE_GAP):
+    """只留一只正确的客户端窗口。返回 dict：
+
+        action: none / throttled / wait / clean / enforce
+        keeper: 留下的 hwnd（0 = 这次没定）
+        killed: 被强制结束的 pid 列表（第二实例）
+        closed/hidden: 被 WM_CLOSE / SW_HIDE 的 hwnd 列表
+    """
+    log = log or _log_default
+    now = time.time()
+    if not force and now - float(_STATE["enforce_at"] or 0) < min_interval:
+        return {"action": "throttled"}
+
+    rows = _client_windows()
+    if not rows:
+        _STATE["enforce_at"] = now
+        return {"action": "none", "reason": "没有客户端窗口"}
+
+    infos = []
+    for row in rows:
+        try:
+            hwnd, pid, title = int(row[0]), int(row[1] or 0), row[2] or ""
+        except Exception:
+            continue
+        try:
+            infos.append(_info(hwnd, pid, title))
+        except Exception:
+            continue
+    if not infos:
+        _STATE["enforce_at"] = now
+        return {"action": "none", "reason": "窗口信息读不出来"}
+
+    # 快路（正常情况就走这里）：只有一只窗、有标题、可见、没最小化 —— 没得可清，
+    # 也不用读 UIA。后台盯窗每 3 秒一次，这条快路把常规开销压到只剩窗口枚举。
+    if len(infos) == 1:
+        one = infos[0]
+        if (one["title"] or "").strip() and one["visible"] is not False \
+                and not one["iconic"] and not one["parked"]:
+            _STATE["enforce_at"] = now
+            _STATE["prefer"] = one["hwnd"]
+            return {"action": "clean", "keeper": one["hwnd"],
+                    "keeper_pid": one["pid"], "killed": [], "closed": [],
+                    "hidden": [], "skipped": [], "young": False, "fast": True}
+
+    # 当前「正在用」的窗口：显式传入 > runner.hwnd > 上一轮的 prefer
+    want = int(prefer_hwnd or active_hwnd() or _STATE.get("prefer") or 0)
+
+    # 给最像真窗的那几只数文本：最多 4 只、凑够 3 只健康就停。
+    # 不能「找到一只健康就停」—— 两只都像真窗时必须把两只都量了才能比。
+    order = _probe_order(infos, want)
+    probed = 0
+    healthy_n = 0
+    for i in order:
+        if probed >= PROBE_MAX or healthy_n >= 3:
+            break
+        i["texts"] = _texts(i["hwnd"])
+        probed += 1
+        if _healthy(i):
+            healthy_n += 1
+
+    healthy = [i for i in infos if _healthy(i)]
+    if not healthy:
+        _STATE["enforce_at"] = now
+        # 没有可认的主窗：只做保守清扫（有真窗在旁边才藏空壳）
+        hidden = []
+        try:
+            from . import winfix
+            hidden = list(winfix.sweep_ghosts(log=None) or [])
+        except Exception:
+            pass
+        if hidden:
+            log("[单窗] 主窗还没读出来，先藏空壳 %s（不杀进程）" % hidden)
+        return {"action": "wait", "keeper": 0, "hidden": hidden,
+                "reason": "还没有健康可读的主窗", "windows": _brief(infos)}
+
+    pref = want
+    keeper = next((i for i in healthy if i["hwnd"] == pref), None)
+    if keeper is None:
+        keeper = max(healthy, key=_score)
+    keeper_hwnd, keeper_pid = keeper["hwnd"], keeper["pid"]
+    _STATE["prefer"] = keeper_hwnd
+
+    dups = [i for i in infos if i["hwnd"] != keeper_hwnd]
+    killed, closed, hidden, skipped = [], [], [], []
+    young = _client_young()
+
+    # 动手前再确认一次主窗还活着：它刚死的话，这一轮什么都不做（下一轮重选）
+    if not _is_window(keeper_hwnd):
+        _STATE["enforce_at"] = now
+        return {"action": "wait", "keeper": 0,
+                "reason": "主窗刚消失，等下一轮", "windows": _brief(infos)}
+
+    # ① 第二实例（不同 pid）：整只强杀。冷启动期只关窗，不动进程。
+    if dups and allow_kill and not young:
+        for pid in sorted({i["pid"] for i in dups
+                           if i["pid"] and i["pid"] != keeper_pid}):
+            if not _exe_is_client(pid):
+                skipped.append(pid)
+                continue
+            _stop_daemon(log)
+            if _kill_tree(pid, log):
+                killed.append(pid)
+        if killed:
+            _invalidate()
+
+    # ② 同一进程里的第二只窗：WM_CLOSE，退不掉再藏。冷启动期只藏不关。
+    #    其它进程的窗在冷启动期同样先藏起来（可逆），保证界面上只剩一只。
+    #    只动「空白标题」或「和主窗同标题」的；标题不一样的（在线简历/聊天弹窗）
+    #    可能是正常弹窗，一律不碰，只记一笔。
+    for i in dups:
+        if i["pid"] != keeper_pid:
+            if young and _hide(i["hwnd"]):
+                hidden.append(i["hwnd"])
+            continue
+        if not _same_identity(i, keeper):
+            skipped.append(i["hwnd"])
+            continue
+        if young:
+            if _hide(i["hwnd"]):
+                hidden.append(i["hwnd"])
+            continue
+        how = _close_window(i["hwnd"], log)
+        if how == "closed":
+            closed.append(i["hwnd"])
+        elif how == "hidden":
+            hidden.append(i["hwnd"])
+
+    _STATE["enforce_at"] = now
+    did = bool(killed or closed or hidden)
+    out = {"action": "enforce" if did else "clean", "keeper": keeper_hwnd,
+           "keeper_pid": keeper_pid, "killed": killed, "closed": closed,
+           "hidden": hidden, "skipped": skipped, "young": young,
+           "windows": _brief(infos)}
+    _STATE["last"] = out
+    if did:
+        log("[单窗] 只留 hwnd=%s（pid=%s，文本 %d 条）；结束进程 %s / 关窗 %s / 藏窗 %s"
+            % (keeper_hwnd, keeper_pid, keeper["texts"],
+               killed or "-", closed or "-", hidden or "-"))
+    return out
+
+
+def sweep_quick(log=None, min_interval=SWEEP_GAP):
+    """dismiss_boss_ghost_windows 的轻量替身：1.5 秒内只扫一次，只藏不杀。"""
+    now = time.time()
+    if now - float(_STATE["sweep_at"] or 0) < min_interval:
+        return []
+    _STATE["sweep_at"] = now
+    try:
+        from . import winfix
+        return list(winfix.sweep_ghosts(log=None) or [])
+    except Exception:
+        return []
+
+
+def install(log=print):
+    """把 `dismiss_boss_ghost_windows` 换成带缓存+强判据的版本。幂等。"""
+    try:
+        from . import boss_greet
+    except Exception:
+        return False
+    orig = getattr(boss_greet, "dismiss_boss_ghost_windows", None)
+    if orig is None or getattr(orig, "_singlewin", False):
+        return False
+
+    def _dismiss():
+        hidden = sweep_quick(log=log)
+        if hidden:
+            log("[单窗] 收掉空壳窗 %s（只藏不杀；真页面不动）" % hidden)
+        return hidden
+
+    _dismiss._singlewin = True
+    _dismiss.__wrapped__ = orig
+    _dismiss.__doc__ = getattr(orig, "__doc__", None)
+    _dismiss.__name__ = getattr(orig, "__name__", "dismiss_boss_ghost_windows")
+    boss_greet.dismiss_boss_ghost_windows = _dismiss
+    log("[单窗] 已装：dismiss_boss_ghost_windows 带 1.5 秒缓存（每人不再枚举全桌窗口）")
+    return True
+
+
+def status():
+    """只读快照（命令行自检用）。"""
+    rows = _client_windows()
+    infos = []
+    for row in rows:
+        try:
+            i = _info(int(row[0]), int(row[1] or 0), row[2] or "")
+        except Exception:
+            continue
+        i["texts"] = _texts(i["hwnd"])
+        infos.append(i)
+    for i in infos:
+        print("hwnd=%-9s pid=%-7s texts=%-3d area=%-7d iconic=%s vis=%s title=%r"
+              % (i["hwnd"], i["pid"], i["texts"], i["area"],
+                 i["iconic"], i["visible"], i["title"]))
+    print("窗口 %d 只，健康 %d 只" % (len(infos),
+                                   len([i for i in infos if _healthy(i)])))
+    return infos
+
+
+if __name__ == "__main__":
+    os.environ.setdefault("BOSS_APPDIR", os.getcwd())
+    status()

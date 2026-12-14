@@ -1,0 +1,507 @@
+# -*- coding: utf-8 -*-
+"""quota.py —— 每日主动沟通上限：认出来就整批停（2026-11-25）。
+
+用户原话：「你这打招呼都打完了，打到上限了，你都没识别出来吗？这个也给我加进去吧，
+你看到这个界面你就知道它已经达到上限了。」
+
+现场（2026-11-24 23:47-23:49，批次 234724-6054）：打了 10 个之后 BOSS 弹出
+「今日主动沟通数已达上限，需付费购买」+「聊天加油包 ￥30 扫码支付」，程序还在
+继续点「打招呼」，最后是**用户自己按了停止**（app 日志：「停止请求 5.1 秒后
+worker 仍未返回」→ 批次结果 状态=中止 本次确认=10）。
+
+已经查清的（别重复怀疑）：
+· 原版**有**这道闸：`GreetRunner._risk_check` 里调 `loc.limit_text()`，命中就
+  `_risk_abort("[stop] 今日主动沟通数已达上限（界面提示「%s」）…本批到此为止")`
+  （boss_greet.pyc 第 9613 行）。常量表也够用：
+  LIMIT_TIME_HINTS=今日/今天/明天/当日、LIMIT_REACH_HINTS=上限/已达/用完/用尽/已满、
+  LIMIT_PAYWALL_HINTS=需付费购买/聊天加油包/主动沟通数。
+· 但同一时刻 launcher.log 是 `[风控墙] 判定=NONE 节点=1264`：`_risk_check` 确实
+  跑了（树里 1264 个节点），`limit_text` 却返回空 —— 这个弹窗的文字没有被暴露成
+  `control_type="Text"` 且 Name 非空的元素，所以「只按 Text 的 Name 扫」永远扫不到。
+· 现有的 `scene.tick` 走 OCR 时能认出来，可那条分支只写日志 + 告警文件，
+  **没有任何动作**（`[场景] 今日沟通上限：… —— 今天不会再恢复，停批` 后面其实
+  什么都没停）。
+
+所以这里补三层，任何一层命中就硬停（都是只读识别，不点、不买、不扫码）：
+  ① 原版 `limit_text` 留着（万一哪天它真能扫到）；
+  ② 每次 `_risk_check`（约 20~30 秒一次）额外做一次**全控件类型**的名字扫描
+     （不只看 Text）；1264 个元素约 0.3 秒，25 秒内最多付一次；
+  ③ ②还扫不到，就 OCR 整窗（约 1 秒，25 秒内最多一次）比对那几句话。
+命中 → 写 `logs\\今日上限-YYYYMMDD.txt` 留痕 + `_risk_abort(...)`（riskwall 会把
+原因标成 [[STOP:LIMIT]]）+ 本进程内 `_risk_check` 直接返回 False，不再点任何招呼。
+下次启动时若发现今天的留痕文件，只提醒一句「今天已经撞过上限，买了加油包可以照跑」，
+不拦人。
+
+不要它就删 bootstrap.PATCHES 里的 "quota"。
+"""
+import io
+import os
+import re
+import time
+
+# ---- 判定三层（2026-11-29 修「剩余额度提示条误停批」：16:58 把
+# 「还可沟通3人，沟通到达上限可升级聊天加油包」这条信息条当成了真墙）----
+# 第一层：无歧义阻断短语，任一出现 = 真弹窗，**无视 N 直接到顶**
+#（防「真弹窗 + 提示条同屏」时被 N>=1 漏放）。
+# 2026-11-30：加「查看人数」两句 —— 影刀 4.0.2 工程里有「今日查看人数已达上限」
+# 这道墙，我们原来只认「主动沟通数」，撞查看上限时不会停批（实测 classify 返回 none）。
+BLOCK = ("主动沟通数已达上限", "需付费购买", "主动沟通数已用完",
+         "查看人数已达上限", "查看人数已用完")
+# 第二层：剩余额度提示条「（今日）还可沟通 N 人 / 剩余可沟通 N 人」。
+# N >= 1 是平台明说的正常额度 —— 不算墙，继续跑；N == 0 才算到顶。
+RE_MAIN = re.compile(r"(?:今日)?(?:还可沟通|剩余可沟通)\s*(\d+)\s*人")
+_FW = str.maketrans("０１２３４５６７８９", "0123456789")
+
+# 第三层兜底（抓不到 N 时保守照旧停）：硬命中任一条即弹窗；
+STRONG = ("主动沟通数已达上限", "需付费购买", "聊天加油包",
+          "主动沟通数已用完", "购买聊天加油包",
+          "查看人数已达上限", "查看人数已用完")
+# 软命中：两条同时出现才算（OCR 会把「沟通」认花，所以口径放宽到组合）。
+# 注意别加裸「查看」：正常页面同时有「查看简历」和「主动沟通」，两条一凑就误停。
+SOFT = ("主动沟通", "加油包", "付费", "已达上限", "用完", "用尽",
+        "查看人数")
+
+GAP = 25.0          # 节流：同一条链上最多 25 秒付一次扫描
+MAX_ELEMS = 6000    # 名字扫描最多看多少个元素
+
+STATE = {"last": 0.0, "scan": 0, "uia_hit": 0, "ocr": 0, "ocr_hit": 0,
+         "aborted": 0, "trip_at": 0.0, "trip_ev": "", "trip_why": "",
+         "last_n": None}
+
+# 停批原因两类（2026-11-29 拆开；旧文案尾缀「不扫码」里的「扫码」二字会被
+# riskwall.STOP_RULES 的 OFFLINE 组抢标成 [[STOP:OFFLINE]]，所以新文案
+# 一个 OFFLINE 字眼都不带，归因让 riskwall 自己贴 LIMIT）。
+# 真阻断弹窗（无 N 或 BLOCK 短语命中）：
+REASON_FMT = ("[paywall] %s：平台阻断弹窗，今日主动沟通数已达上限、今日剩余 0 —— "
+              "本批到此为止。红线不变：不代购加油包、不代过验证")
+# 查看上限（2026-11-30）：「今日查看人数已达上限」是另一道墙，文案别混成沟通数
+REASON_VIEW_FMT = ("[paywall] %s：平台阻断弹窗，今日查看人数已达上限、今日剩余 0 —— "
+                   "本批到此为止。红线不变：不代购加油包、不代过验证")
+# 额度条 N=0（平台自己说剩余 0 人）：
+REASON_ZERO_FMT = ("[paywall] %s：平台额度条显示剩余可沟通 0 人，今日额度用尽、"
+                   "今日剩余 0 —— 本批到此为止。红线不变：不代购加油包、不代过验证")
+
+
+# ---------------------------------------------------------------- 留痕
+def _log_dir():
+    base = os.environ.get("BOSS_APPDIR") or os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__)))
+    d = os.path.join(base, "logs")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+
+def _marker_path(day=None):
+    # 2026-11-30 多账号分账（定版）：留痕按登录人分开 —— A 打满上限不能把 B 也标成
+    # 「已到顶」（平台额度是按账号算的）。落点也挪进账号目录：
+    #     logs/accounts/<账号>/quota_YYYYMMDD.txt
+    # 认不出登录人时退回全机一份（老行为），兼容读旧路径。
+    day = day or time.strftime("%Y%m%d")
+    try:
+        from . import acctscope
+        acct = acctscope.current()
+        if acct:
+            return acctscope.quota_lock_path(acct, day)
+    except Exception:
+        pass
+    return os.path.join(_logs_root(), "今日上限-%s.txt" % day)
+
+
+def _logs_root():
+    """日志根目录：认 acctscope（测试会改它的 LOGS），否则按 APP_DIR。"""
+    try:
+        from . import acctscope
+        if getattr(acctscope, "LOGS", ""):
+            return acctscope.LOGS
+    except Exception:
+        pass
+    return _log_dir()
+
+
+def _legacy_marker_paths(day=None):
+    """升级前的老留痕（logs/今日上限-YYYYMMDD-<账号>.txt 与全机一份）。"""
+    day = day or time.strftime("%Y%m%d")
+    root = _logs_root()
+    out = [os.path.join(root, "今日上限-%s.txt" % day)]
+    try:
+        from . import acctscope
+        acct = acctscope.current()
+    except Exception:
+        acct = ""
+    if acct:
+        out.append(os.path.join(root, "今日上限-%s-%s.txt" % (day, acct)))
+    return out
+
+
+def _marker_today():
+    """今天的留痕在不在？返回里面的第一行时间（没有就空串）。新路径优先。"""
+    for p in [_marker_path()] + _legacy_marker_paths():
+        if not os.path.exists(p):
+            continue
+        try:
+            with io.open(p, encoding="utf-8", errors="replace") as fh:
+                return (fh.readline() or "").strip()
+        except Exception:
+            return "?"
+    return ""
+
+
+def _write_marker(ev):
+    p = _marker_path()
+    if not p:
+        return
+    try:
+        d = os.path.dirname(p)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        with io.open(p, "a", encoding="utf-8") as fh:
+            fh.write("%s  %s\n"
+                     % (time.strftime("%Y-%m-%d %H:%M:%S"), ev))
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- 匹配
+def classify(text):
+    """三层判定（顺序不可颠倒）。返回 (verdict, detail)：
+    "trip"  真到顶（阻断弹窗 / BLOCK 短语 / N=0 / 兜底关键词），detail 是证据；
+    "info"  平台提示还可沟通 N 人（N>=1）—— 未到顶，继续跑；
+    "none"  什么都没有。
+    """
+    if not text:
+        return ("none", "")
+    t = str(text).translate(_FW)
+    # 第一层：无歧义阻断短语，无视 N
+    for p in BLOCK:
+        if p in t:
+            return ("trip", p)
+    # 第二层：剩余额度门
+    m = RE_MAIN.search(t)
+    if m:
+        try:
+            n = int(m.group(1))
+        except Exception:
+            n = -1
+        if n >= 1:
+            return ("info", "平台提示还可沟通 %d 人 —— 未到顶，继续跑" % n)
+        if n == 0:
+            return ("trip", "剩余可沟通0人（N=0，额度条归零）")
+        # N 被认花（<0）：掉到第三层保守判
+    # 第三层：原 STRONG/SOFT（抓不到 N 时宁可保守停，方向安全）
+    for p in STRONG:
+        if p in t:
+            return ("trip", p)
+    soft = [p for p in SOFT if p in t]
+    if len(soft) >= 2:
+        return ("trip", "+".join(soft[:3]))
+    return ("none", "")
+
+
+def match(text):
+    """兼容旧接口：真到顶返回命中描述，否则空串（额度条 N>=1 也是空串）。"""
+    v, d = classify(text)
+    return d if v == "trip" else ""
+
+
+# ---------------------------------------------------------------- 扫描
+def _uia_text(runner):
+    """把整窗所有控件名字拼成一段（所有控件类型，不只 Text）。
+    2026-12-02：抽出来给「打招呼前快速识别付费墙」复用（paywall.py）。"""
+    loc = getattr(runner, "loc", None)
+    win = None
+    try:
+        win = loc.window() if loc is not None else None
+    except Exception:
+        win = None
+    if win is None:
+        return ""
+    try:
+        els = win.find_all()
+    except Exception:
+        return ""
+    buf = []
+    n = 0
+    for el in els or []:
+        n += 1
+        if n > MAX_ELEMS:
+            break
+        try:
+            nm = (el.name or "").strip()
+        except Exception:
+            continue
+        if nm:
+            buf.append(nm[:120])
+    return "\n".join(buf)
+
+
+def _uia_scan(runner):
+    """全控件类型的名字扫描（不只看 Text）。所有名字拼一起判一次 ——
+    「还可沟通 N 人」和「聊天加油包」字样可能拆在两个控件里，逐个判会
+    看不到 N（2026-11-29 前逐个判的写法就是这么被提示条骗停的）。"""
+    txt = _uia_text(runner)
+    if not txt:
+        return ("none", "")
+    v, d = classify(txt)
+    if v == "trip":
+        STATE["uia_hit"] += 1
+    return (v, d)
+
+
+def _ocr_text(runner):
+    """整窗 OCR 的原始文字（缓存关掉、强制现拍）。拿不到返回空串。"""
+    hwnd = 0
+    try:
+        hwnd = int(getattr(runner, "hwnd", 0) or 0)
+    except Exception:
+        hwnd = 0
+    if not hwnd:
+        try:
+            loc = getattr(runner, "loc", None)
+            hwnd = int(getattr(loc, "hwnd", 0) or 0)
+        except Exception:
+            hwnd = 0
+    if not hwnd:
+        return ""
+    try:
+        from . import scene
+        vis = scene._vision(hwnd, max_age=0.0)
+    except Exception:
+        return ""
+    return (vis or {}).get("text") or ""
+
+
+def _ocr_scan(runner):
+    """整窗 OCR 兜底（scene._vision 已经在用同一套，缓存关掉强制现拍）。"""
+    text = _ocr_text(runner)
+    if not text:
+        return ("none", "")
+    v, d = classify(text)
+    if v == "trip":
+        STATE["ocr_hit"] += 1
+        return _pick_ocr_line(text, d)
+    return (v, d)
+
+
+def _pick_ocr_line(text, d):
+    """从整页 OCR 文本里捞出命中的那一行（日志里好认）。
+    N=0 的归零标记必须原样透传 —— 下游靠「N=0」字样选「额度用尽」文案
+    （R2 复审 [P2]：丢了标记会把 N=0 说成阻断弹窗）。"""
+    if "N=0" in d:
+        return ("trip", d)
+    for line in text.splitlines():
+        v2, d2 = classify(line)
+        if v2 == "trip" and d2:
+            return ("trip", line.strip()[:80])
+    return ("trip", text.strip()[:80])
+
+
+def probe(runner, log=print):
+    """扫描一次（UIA 名字 → OCR）。返回 (verdict, detail)：
+    "trip" 真到顶 / "info" 还可沟通 N 人（N>=1，按 N 变化节流记日志）/ "none"。"""
+    STATE["scan"] += 1
+    t0 = time.time()
+    verdict, detail = _uia_scan(runner)
+    how = "界面文字"
+    if verdict == "none":
+        STATE["ocr"] += 1
+        verdict, detail = _ocr_scan(runner)
+        how = "画面 OCR"
+    cost = time.time() - t0
+    if verdict == "trip":
+        _say(log, "info", "[上限] %s命中「%s」（扫描耗时 %.2f 秒）"
+             % (how, detail[:50], cost))
+        return ("trip", "%s命中「%s」" % (how, detail[:50]))
+    if verdict == "info":
+        # 额度条：同一 N 只说一次，N 变了再说（不刷屏）
+        try:
+            n = int(RE_MAIN.search(detail).group(1))
+        except Exception:
+            n = None
+        if n is not None and STATE.get("last_n") != n:
+            STATE["last_n"] = n
+            _say(log, "info", "[上限] %s" % detail)
+    return (verdict, detail)
+
+
+# ---------------------------------------------------------------- 打招呼前快速识别
+# 2026-12-02 现场：付费墙弹窗（今日主动沟通数已达上限 + 聊天加油包 / 商品需付 /
+# 扫码支付）开着，程序还在同一步反复重试「打招呼」。原三层扫描挂在
+# _risk_check 上（约 25 秒一次，而且重试循环不一定经过它），来不及。
+# 这里给 paywall.py 一个「点之前先看一眼」的快速口子：只认无歧义组合，
+# 不碰数量、不设上限。
+STRICT_BLOCK = ("主动沟通数已达上限", "需付费购买", "主动沟通数已用完",
+                "查看人数已达上限", "查看人数已用完", "商品需付")
+STRICT_WITH_PACK = ("聊天加油包",)
+STRICT_PACK_WORDS = ("扫码支付", "商品需付", "购买", "付费", "￥", "¥")
+# OCR 更容易把营销横幅读成「聊天加油包 立即购买」；OCR 那条只用支付动作词，
+# 不用泛化的「购买/付费/￥」，避免右上角广告把正常批次误停。
+STRICT_PACK_WORDS_TIGHT = ("扫码支付", "商品需付", "去支付", "立即支付",
+                           "微信支付", "支付宝")
+
+
+def strict(text, tight=False):
+    """付费墙弹窗的严格判定（防误伤正常页的「可升级聊天加油包」提示条）。
+    返回命中的证据，空串 = 不是。tight=True 用于 OCR：只认支付动作词。"""
+    if not text:
+        return ""
+    t = str(text).translate(_FW)
+    for p in STRICT_BLOCK:
+        if p in t:
+            return p
+    if any(p in t for p in STRICT_WITH_PACK):
+        words = STRICT_PACK_WORDS_TIGHT if tight else STRICT_PACK_WORDS
+        for w in words:
+            if w in t:
+                return "%s+%s" % (STRICT_WITH_PACK[0], w)
+    return ""
+
+
+def quick(runner, log=None, gap=3.0, ocr_gap=8.0):
+    """打招呼前快速看一眼：付费墙在不在？在 → 留痕并返回 True。
+
+    节流：界面名字扫描 gap 秒一次；OCR 更贵，ocr_gap 秒一次。
+    已经 trip 过就直接返回 True（不再扫），调用方只管停。
+    """
+    if STATE["trip_at"]:
+        return True
+    now = time.time()
+    ev = ""
+    if now - float(STATE.get("q_uia_at") or 0) >= float(gap):
+        STATE["q_uia_at"] = now
+        ev = strict(_uia_text(runner))
+        if ev:
+            STATE["quick_hit"] = int(STATE.get("quick_hit") or 0) + 1
+            trip_only("界面文字「%s」" % ev, log, zero=False)
+            return True
+    if now - float(STATE.get("q_ocr_at") or 0) >= float(ocr_gap):
+        STATE["q_ocr_at"] = now
+        ev = strict(_ocr_text(runner), tight=True)
+        if ev:
+            STATE["quick_hit"] = int(STATE.get("quick_hit") or 0) + 1
+            trip_only("画面 OCR「%s」" % ev, log, zero=False)
+            return True
+    return False
+
+
+# ---------------------------------------------------------------- 停批
+def trip_only(ev, log=None, zero=False):
+    """只记留痕 + 打标记（给 scene.tick 那种拿不到 runner 的路径用）。
+
+    zero=True：平台额度条「剩余可沟通 0 人」到顶（原因文案按「额度用尽」说）；
+    默认（False）：阻断弹窗到顶。
+    真正停批发生在下一次 `_risk_check`：看到标记就直接 `_risk_abort`，不再点。
+    """
+    if STATE["trip_at"]:
+        return False
+    STATE["trip_at"] = time.time()
+    STATE["trip_ev"] = str(ev or "")[:80]
+    # 查看上限 / 沟通上限分开归因（两道墙都在，原因文案别串）
+    if zero:
+        fmt = REASON_ZERO_FMT
+    elif "查看" in STATE["trip_ev"]:
+        fmt = REASON_VIEW_FMT
+    else:
+        fmt = REASON_FMT
+    STATE["trip_why"] = fmt % STATE["trip_ev"]
+    _write_marker(STATE["trip_ev"])
+    if zero:
+        _say(log, "warning",
+             "[上限] 平台额度条显示剩余可沟通 0 人（%s）—— 今天额度用尽；"
+             "这批不再点招呼，明天 0 点后再跑。"
+             "买了加油包想马上接着打：重启一次程序就行（本进程内已标记到上限）"
+             % STATE["trip_ev"])
+    elif "查看" in STATE["trip_ev"]:
+        _say(log, "warning",
+             "[上限] 今日查看人数已达上限（%s）—— 今天不会再恢复；这批不再点招呼，"
+             "要接着看只能买查看次数（不自动买），或者明天 0 点后再跑。"
+             "买了次数想马上接着跑：重启一次程序就行（本进程内已标记到上限）"
+             % STATE["trip_ev"])
+    else:
+        _say(log, "warning",
+             "[上限] 今日主动沟通数已达上限（%s）—— 今天不会再恢复；这批不再点招呼，"
+             "要接着打只能买加油包（不自动买），或者明天 0 点后再跑。"
+             "买了加油包想马上接着打：重启一次程序就行（本进程内已标记到上限）"
+             % STATE["trip_ev"])
+    return True
+
+
+def _say(log, level, msg):
+    """事件要进 app-*.log；只 print 会落到 launcher.log 里没人看。"""
+    try:
+        fn = getattr(log, level, None) or getattr(log, "info", None)
+        if fn is not None:
+            fn(msg)
+            return
+    except Exception:
+        pass
+    try:
+        log(msg)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- 装配
+def install(log=print):
+    from . import boss_greet as bg
+
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        return False
+    if getattr(cls, "_quota", 0) >= 1:
+        return False
+    orig = getattr(cls, "_risk_check", None)
+    if orig is None:
+        return False
+
+    def _risk_check_quota(self, where="", *a, **k):
+        # 已经撞过上限：不再点，直接把批停掉（abort 只调一次）
+        if STATE["trip_at"]:
+            if not STATE["aborted"]:
+                STATE["aborted"] += 1
+                try:
+                    self._risk_abort(STATE["trip_why"])
+                except Exception as exc:
+                    _say(log, "debug", "[上限] 停批调用失败：%s" % exc)
+            return False
+        res = orig(self, where, *a, **k)
+        if res is False:
+            return res          # 原版/风控墙已经判了，不再付扫描的钱
+        now = time.time()
+        if now - STATE["last"] >= GAP:
+            STATE["last"] = now
+            try:
+                verdict, detail = probe(self, log)
+            except Exception as exc:
+                verdict, detail = "none", ""
+                _say(log, "debug", "[上限] 扫描出错（不影响跑批）：%s" % exc)
+            if verdict == "trip":
+                trip_only(detail, log, zero="N=0" in str(detail))
+                STATE["aborted"] += 1
+                try:
+                    self._risk_abort(STATE["trip_why"])
+                except Exception as exc:
+                    _say(log, "debug", "[上限] 停批调用失败：%s" % exc)
+                return False
+        return res
+
+    _risk_check_quota.__name__ = "_risk_check"
+    _risk_check_quota.__doc__ = getattr(orig, "__doc__", None)
+    _risk_check_quota._quota = 1
+    _risk_check_quota._inner = orig      # 审计用：外层的下一层是谁
+    cls._risk_check = _risk_check_quota
+    cls._quota = 1
+
+    _say(log, "info",
+         "[上限] 已装：每日沟通/查看上限三层识别（原版 limit_text → 全控件名字扫描 → "
+         "整窗 OCR，25 秒最多付一次）+ 剩余额度门（「还可沟通 N 人」N>=1 不停批，"
+         "只按 N 变化记日志；N=0 或真阻断弹窗才停并留痕）")
+    old = _marker_today()
+    if old:
+        _say(log, "warning",
+             "[上限] 今天已经撞过每日沟通上限（%s）—— 开批前预检会拦下不跑；"
+             "确实买了加油包要接着打：设 BOSS_LIMIT_OVERRIDE=1 再开，"
+             "或删掉当天留痕（%s）" % (old[:40], _marker_path()))
+    return True

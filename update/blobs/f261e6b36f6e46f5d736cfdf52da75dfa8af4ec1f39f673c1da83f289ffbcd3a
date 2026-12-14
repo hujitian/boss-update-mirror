@@ -1,0 +1,132 @@
+# -*- coding: utf-8 -*-
+"""批次级岗位零增益持久闭锁。
+
+闭锁只记录岗位名、批次键、原因和最小证据，不记录候选人资料；写入采用
+临时文件替换。它是防止重启后同一岗位再次空转的独立事实源。
+"""
+from __future__ import absolute_import
+
+import io
+import json
+import os
+import threading
+import time
+
+_LOCK = threading.RLock()
+_FILE = "zero_locks.json"
+
+
+def _appdir():
+    return os.environ.get("BOSS_APPDIR") or os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__)))
+
+
+def _path():
+    return os.path.join(_appdir(), "logs", _FILE)
+
+
+def _read():
+    try:
+        with io.open(_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {"locks": {}}
+    except Exception:
+        return {"locks": {}}
+
+
+def _key(batch, post):
+    batch = str(batch or "").strip()
+    post = str(post or "").strip()
+    return "%s\x1f%s" % (batch, post) if batch and post else ""
+
+
+def _write(data):
+    path = _path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp_%d" % os.getpid()
+    with io.open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, sort_keys=True, indent=1)
+    os.replace(tmp, path)
+
+
+def lock_post(runner, name, reason, evidence=None):
+    """持久化当前批次岗位闭锁；没有明确 batch key 时拒绝写幽灵锁。"""
+    batch = getattr(runner, "batch_id", "") or ""
+    if not batch:
+        try:
+            data = getattr(getattr(runner, "progress", None), "data", None) or {}
+            batch = data.get("signature") or data.get("batch") or ""
+        except Exception:
+            batch = ""
+    key = _key(batch, name)
+    if not key:
+        return False
+    row = {
+        "batch": str(batch), "post": str(name),
+        "reason": str(reason or "zero_gain"),
+        "evidence": dict(evidence) if isinstance(evidence, dict) else {},
+        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    with _LOCK:
+        data = _read()
+        locks = data.setdefault("locks", {})
+        old = locks.get(key)
+        if isinstance(old, dict):
+            return True
+        locks[key] = row
+        _write(data)
+    return True
+
+
+def is_locked(runner, name):
+    batch = getattr(runner, "batch_id", "") or ""
+    if not batch:
+        try:
+            data = getattr(getattr(runner, "progress", None), "data", None) or {}
+            batch = data.get("signature") or data.get("batch") or ""
+        except Exception:
+            batch = ""
+    key = _key(batch, name)
+    if not key:
+        return False
+    with _LOCK:
+        return key in (_read().get("locks") or {})
+
+
+def locked_names(runner):
+    batch = getattr(runner, "batch_id", "") or ""
+    if not batch:
+        try:
+            data = getattr(getattr(runner, "progress", None), "data", None) or {}
+            batch = data.get("signature") or data.get("batch") or ""
+        except Exception:
+            batch = ""
+    if not batch:
+        return set()
+    with _LOCK:
+        out = set()
+        for row in (_read().get("locks") or {}).values():
+            if isinstance(row, dict) and str(row.get("batch") or "") == str(batch):
+                if row.get("post"):
+                    out.add(str(row["post"]))
+        return out
+
+
+def clear_batch(batch):
+    """仅供离线清理/批次归档使用；不在跑批路径调用。"""
+    batch = str(batch or "").strip()
+    if not batch:
+        return 0
+    with _LOCK:
+        data = _read()
+        locks = data.get("locks") or {}
+        keys = [k for k, v in locks.items()
+                if isinstance(v, dict) and str(v.get("batch") or "") == batch]
+        for key in keys:
+            locks.pop(key, None)
+        if keys:
+            _write(data)
+        return len(keys)
+
+
+__all__ = ["clear_batch", "is_locked", "lock_post", "locked_names"]

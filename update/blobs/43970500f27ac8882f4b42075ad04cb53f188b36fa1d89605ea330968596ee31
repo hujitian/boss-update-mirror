@@ -1,0 +1,331 @@
+# -*- coding: utf-8 -*-
+"""tuning.py —— 越刷越慢的阈值调优（2026-11-19 日志实测出来的）。
+
+问题
+----
+BOSS 的推荐列表每翻一屏就往 DOM 里堆节点，节点一多，UIA 树就大，
+读一个「打招呼」按钮要扫的节点就多 —— 于是**越刷越慢**。
+
+2026-11-19 日志实测（采购项目代表那一批，健康账）：
+
+    节点    读按钮 p50    客户端内存
+      613      0.55 秒      2104 MB
+     1214      0.61 秒      1900 MB
+     3514      1.38 秒      1987 MB
+     5885      1.60 秒      2461 MB
+     9714      2.89 秒      3067 MB
+
+节点涨 16 倍 → 每次读按钮慢 5.2 倍。**不是玄学，是 DOM 变大。**
+
+字节码本来就有两条自救路：重建列表（便宜）、整只重启（贵）。
+但两条的触发都太晚：
+
+  · 重建：滚够 `rebuild_after_scrolls` 屏 **或** 节点 ≥ REBUILD_DANGER_NODES(3000)，
+    外加一道护栏 `nodes < REBUILD_MIN_NODES(2000) → 不重建`。
+    实测「滚了 53 屏」「滚了 138 屏」才重建 —— 健康账 20 人才采样一次，
+    采样到的节点数长期停在低位，护栏一直拦着。
+  · 重启：节点 ≥ 6000 **或** 读按钮 p50 ≥ 2.5 秒 **或** 内存 ≥ 2500MB，
+    还要过频率闸（每岗几次 / 隔多久）。等到 p50 到 2.89 秒时其实已经很难受了。
+
+实测重建的效果（2026-11-19 日志）：
+    「树长到 9714 个节点」→ 重建 17.8 秒 → **节点打回 6**，筛选条件原样保留（16→16 条）
+
+所以结论：**重建比重启便宜一个数量级（10~18 秒 vs 30~120 秒），
+而且不换客户端、不掉登录、不用重新扶岗位** —— 应该让重建多干、重启少干。
+
+2026-11-19 17:xx 补一刀（今天的日志实测）：
+    15:53 那岗 16 屏重建一次（2606 节点，p50 1.05 秒），
+    下一次却拖到 37 屏（4905 节点，p50 2.09 秒）才重建。
+    原因不是滚动次数判据（12 屏）不灵，而是 `REBUILD_MIN_GAP` 还是 60 秒：
+    重建完 12 屏只要 15~18 秒，60 秒的闸把第二次重建硬生生拖到 30~40 屏，
+    树又长回 5000+。所以这里再把间隔闸从 60 秒压到 25 秒（重建本身 7~11 秒，
+    不会形成"重建风暴"）。
+
+2026-11-21 补第三条（用户拍板「大于 3G 就重启」）：
+    内存硬线 3000MB。过了这条线，`_restart_if_degraded` 允许突破
+    「每岗 2 次 / 每批 3 次 / 隔 420 秒」三道频率闸，立刻整只重启。
+    硬线自己带 180 秒冷却，避免重启完内存没降下来时形成重启风暴。
+    实测依据：>3GB 的样本读按钮 p50 3.30 秒（<1.5GB 是 1.23 秒），
+    11 个样本里 8 个出现未响应。
+
+这里改的全是阈值，不碰任何判定逻辑，也不碰用户的词/次数/节奏。
+"""
+
+import time
+
+from . import bootstrap  # noqa: F401  (保持与其它补丁同目录，方便一起打包)
+
+# 同一岗重建连续失败几次就不许再试。
+#
+# 字节码的 `_rebuilds_this_post` 只在重建**成功**后 +1，`REBUILD_MAX_PER_POST`
+# 就挂在这条路上 —— 一旦重建稳定失败（现场：找不到『筛选』按钮），那道
+# 「每岗最多 20 次」的上限等于不存在，`REBUILD_MIN_GAP` 一到就无限重试。
+# 2026-11-25 12:39~12:56 的批次 123345-a940 第 1 岗就这样连试 27 次、
+# 白拖 17 分钟只打出 16 个招呼。3 次够判断「这一屏就是没有筛选按钮」。
+REBUILD_FAIL_CAP = 3
+REBUILD_FAIL_GIVE = {"post": None, "fails": 0}
+# 每岗允许借一次 F5 重载（见下面 ②c）
+REBUILD_F5_ONCE = {"post": None, "used": False}
+
+# 内存硬线：≥3000MB 直接重启，不受每岗/每批/间隔闸限制。
+RSS_HARD_MB = 3000
+RSS_HARD_COOLDOWN = 180.0
+_rss_hard_state = {"last": 0.0}
+
+# 客户端换新年龄阈值（2026-11-23 用户拍板：20 分钟 → 90 分钟）。
+#
+# 为什么 20 分钟太低 —— 日志实测：
+#   · 每次换新耗 128~1123 秒（2~19 分钟），平均 ~7 分钟；
+#   · 11-21 22:32→22:52→23:08→23:28→23:46→23:52，每 10~20 分钟换一次；
+#   · 11-22 16:10 那次换新**失败**（内存 2847MB），要人手动重开 + 扫码；
+#   · 11-23 07:56 的日志写着「客户端该换新了（跑了 **269 分钟**、阈值 20），
+#     但这是这一批第一个岗位：窗口读得出 **479 条字**」—— 它完全健康，
+#     是 20 分钟这条线逼着它重开。
+# 换新不是免费的：重开客户端 = 丢读缓存 + 重拉岗位下拉 + 界面多一只空壳窗
+# + 整只重开的十几秒到几分钟。
+#
+# 真出事有别人管：健康账那套（restart_when_nodes=6000 / restart_read_p50=2.5 /
+# restart_rss_mb=2500，加上本文件里的 3000MB 内存硬线）是在「树真大了 /
+# 读不动了 / 内存爆了」时才重启整只客户端；便宜的路（_rebuild_list 重建列表，
+# 7~18 秒）在中间接着。所以按年龄换新降成 90 分钟不影响安全底线。
+#
+# config.json 里已经同步成 90（greet.client_max_age_min）。这里再兜一道底：
+# 万一哪天从旧备份把 config 恢复回 20，程序会自动抬回 90 —— 但**只认 20**
+# 这个旧默认值；你要是自己把它改成别的数（120 / 0 关掉 / …），以你为准。
+CLIENT_MAX_AGE_MIN = 90.0
+_CLIENT_MAX_AGE_STALE = 20.0     # 只有还停在这个旧值上时才纠正
+
+
+def install(log=print):
+    """把调优后的阈值装上去。返回 True = 装上了。"""
+    try:
+        from . import boss_greet
+    except Exception as exc:
+        log("[调优] 装不上（不影响跑批）：%s" % exc)
+        return False
+
+    # 装之前先记下原值，日志里能对上账
+    before = {
+        "REBUILD_MIN_NODES": getattr(boss_greet, "REBUILD_MIN_NODES", None),
+        "REBUILD_DANGER_NODES": getattr(boss_greet, "REBUILD_DANGER_NODES", None),
+        "REBUILD_MIN_GAP": getattr(boss_greet, "REBUILD_MIN_GAP", None),
+        "HEALTH_EVERY": getattr(boss_greet, "HEALTH_EVERY", None),
+        "RESTART_MAX_PER_POST": getattr(boss_greet, "RESTART_MAX_PER_POST", None),
+        "RESTART_GAP_SEC": getattr(boss_greet, "RESTART_GAP_SEC", None),
+    }
+
+    # ---- ① 重建提前（核心手段）----
+    # ①a 拆掉「节点不到 2000 就不许重建」这道护栏：
+    #     它的本意是别在树还小的时候白重建一次，但健康账 20 人才采样一次，
+    #     采样值长期偏低 → 护栏变成"永远不重建"。0 = 不拦。
+    boss_greet.REBUILD_MIN_NODES = 0
+    # ①b 危险节点数：2026-11-25 12:5x 回退 1500 → 3000。
+    #     现场（批次 123345-a940）：树长到 1851 就够 1500 的线，于是每滚够 12 屏
+    #     就重建一次；重建要 30~60 秒，建完树又回 1851，25 秒闸一到再建 ——
+    #     12:48:00 之后连续 9 分多钟一个招呼都没打出去，日志全是
+    #     「第 33 步「列表太长（树长到 1851 个节点），重建一遍让它变短」已经
+    #      20 秒没推进」。1851 节点的读按钮根本不慢（同批 704 条文本 0.46 秒），
+    #     1500 这条线是在健康的时候也逼程序拆房子。3000 只在真的 5000+ 才动手。
+    boss_greet.REBUILD_DANGER_NODES = 3000
+    # ①c 两次重建的最小间隔：25 → 60 秒，跟原版一致。
+    #     25 秒是为了对付「60 秒闸会把第二次重建拖到 30~40 屏」，可代价是
+    #     一旦重建解决不了问题（树长得回来），25 秒闸就变成永动机。
+    boss_greet.REBUILD_MIN_GAP = 60.0
+    # ①d 健康账采样从 20 人一次改成 10 人一次：
+    #     采样是读节点数，确实有代价（源码注释说压到 1 会拖慢），10 是折中。
+    boss_greet.HEALTH_EVERY = 10
+    # ①e 频率闸跟命令行保持一致（原来只有 probe\run_greet.py 改了，GUI 没改，
+    #     两个入口行为不一样 —— 这里统一）。
+    boss_greet.RESTART_MAX_PER_POST = 2
+    boss_greet.RESTART_GAP_SEC = 420
+
+    # ---- ② 重建：成功清零采样数 + 连续失败封顶 ----
+    # ②a 重建完 `_health_note` 会重新采一次样；万一那次采样失败（客户端忙 / 超时），
+    #     `_last_health_nodes` 还留着重建前的大数（7707 / 9714）。间隔闸一过，
+    #     节点判据会拿这个旧数再触发一次重建 —— 白扔 7~18 秒。
+    #     清零后只信「重新滚够 12 屏」这条判据，等下一次健康采样。
+    # ②b 连续失败封顶（2026-11-25 13:0x 补）：
+    #     字节码里 `_rebuilds_this_post` 只记**成功**的次数，而 `REBUILD_MAX_PER_POST`
+    #     只在成功后 +1 —— 于是「重建永远失败」时那道上限永远不生效，而
+    #     `REBUILD_MIN_GAP` 一到就再试一次，形成永动机。
+    #     现场（批次 123345-a940 第 1 岗）：12:39~12:56 连试 27 次，
+    #     全部是「页面上找不到『筛选』按钮」，每次白拖 25~30 秒，
+    #     那 17 分钟里只打出去 16 个招呼。第 2 岗同一个补丁下重建 8~14 秒就成，
+    #     说明不是重建本身坏了，是那一屏没有「筛选」按钮（列表被读卡住 / 顶栏没渲染）——
+    #     这种情况再试一百次也一样。
+    #     现在：同一岗连续失败 3 次就整岗放弃重建（不点任何东西），
+    #     重建成功一次就把计数清零（第 2 岗那种正常节奏不受影响）。
+    # ②c 失败后先试一次 F5（2026-11-25 13:5x 补）：
+    #     `_reload_list_page(post, done)` 是字节码里现成的便宜手段 —— 按 F5 重载
+    #     这一页、**筛选条件不丢**、重载完还会再核一次岗位身份（不是本岗就停），
+    #     还有它自己的每岗次数上限。重建想干的事就是「把列表重拉一遍」，
+    #     拿不到『筛选』按钮时 F5 是同目的的更便宜那条路。
+    #     一个岗只借一次：真要是第一次 F5 也没救回来，再按就没意义了，
+    #     让 ②b 的三次封顶把这一岗收掉。
+    _cls = boss_greet.GreetRunner
+    if not getattr(_cls, "_rebuild_reset_installed", False):
+        _orig_rebuild = _cls._rebuild_list
+        # 挂在类上而不是闭包里：测试脚本能换掉它来验封顶逻辑，
+        # 也不会跟别的补丁抢同一个闭包变量。
+        _cls._rebuild_chain_orig = _orig_rebuild
+        _owner = _cls
+
+        def _rebuild_list_reset(self, post=None, why="", idx=0):
+            orig = getattr(_owner, "_rebuild_chain_orig", _orig_rebuild)
+            key = str(post if post is not None else "")
+            if REBUILD_FAIL_GIVE["post"] != key:
+                REBUILD_FAIL_GIVE["post"] = key
+                REBUILD_FAIL_GIVE["fails"] = 0
+                REBUILD_F5_ONCE["post"] = key
+                REBUILD_F5_ONCE["used"] = False
+            if REBUILD_FAIL_GIVE["fails"] >= REBUILD_FAIL_CAP:
+                return False        # 整岗不再碰重建，直接按原样接着打
+            ok = orig(self, post, why, idx)
+            if ok:
+                REBUILD_FAIL_GIVE["fails"] = 0
+                try:
+                    self._last_health_nodes = 0
+                except Exception:
+                    pass
+                return ok
+            REBUILD_FAIL_GIVE["fails"] += 1
+            # 第一次失败：借一次 F5 重载（不丢筛选）。成了就当重建干完了。
+            if not REBUILD_F5_ONCE["used"] and not getattr(self, "dry_run",
+                                                            False):
+                REBUILD_F5_ONCE["used"] = True
+                try:
+                    f5 = bool(self._reload_list_page(post, idx))
+                except Exception as exc:
+                    f5 = False
+                    boss_greet.log.debug("[调优] 重建失败后 F5 出错：%s", exc)
+                if f5:
+                    boss_greet.log.warning(
+                        "[调优] 重建拿不到『筛选』按钮 → 改用 F5 重载列表"
+                        "（筛选条件不丢，重载后已核过岗位），列表已重画")
+                    try:
+                        self._last_health_nodes = 0
+                    except Exception:
+                        pass
+                    return True
+                boss_greet.log.warning(
+                    "[调优] 重建拿不到『筛选』按钮，F5 也没把列表刷出来 —— "
+                    "按原样接着打")
+            if REBUILD_FAIL_GIVE["fails"] >= REBUILD_FAIL_CAP:
+                boss_greet.log.warning(
+                    "[调优] 本岗重建连失败 %d 次（多半是页面上没有『筛选』按钮），"
+                    "这一岗不再重建 —— 列表就这么大，接着按原样打",
+                    REBUILD_FAIL_GIVE["fails"])
+            return ok
+
+        _rebuild_list_reset.__name__ = "_rebuild_list"
+        _cls._rebuild_list = _rebuild_list_reset
+        _cls._rebuild_reset_installed = True
+
+    # ---- ③ 内存硬线：≥3000MB 立刻重启，不看频率闸 ----
+    # 只在「正常调用会被频率闸拦住」时才多量一次内存，平时零额外开销。
+    _cls = boss_greet.GreetRunner
+    if not getattr(_cls, "_rss_hard_installed", False):
+        _orig_restart = _cls._restart_if_degraded
+
+        def _restart_if_degraded_hardline(self, post=None, done=0,
+                                          force_why=""):
+            # force_why 是「列表滚不动」那条路，本来就不看慢不慢，原样放行。
+            if force_why or getattr(self, "dry_run", False):
+                return _orig_restart(self, post, done, force_why)
+            cfg = getattr(self, "cfg", None)
+            if not cfg or not int(getattr(cfg, "restart_rss_mb", 0) or 0):
+                return _orig_restart(self, post, done, force_why)
+            now = time.time()
+            if now - _rss_hard_state["last"] < RSS_HARD_COOLDOWN:
+                return _orig_restart(self, post, done, force_why)
+            _per_post = int(getattr(self, "_restarts_this_post", 0) or 0)
+            _per_batch = int(getattr(self, "_restarts_this_batch", 0) or 0)
+            _last = float(getattr(self, "_last_restart_at", 0) or 0)
+            blocked = (
+                _per_post >= int(getattr(boss_greet, "RESTART_MAX_PER_POST", 1) or 1)
+                or _per_batch >= int(getattr(boss_greet, "RESTART_MAX_PER_BATCH", 3) or 3)
+                or (_last > 0 and now - _last < float(
+                    getattr(boss_greet, "RESTART_GAP_SEC", 900) or 900)))
+            if not blocked:
+                return _orig_restart(self, post, done, force_why)
+            try:
+                rss = float((self._slow_load() or {}).get("rss_mb") or 0)
+            except Exception:
+                rss = 0.0
+            if rss < RSS_HARD_MB:
+                return _orig_restart(self, post, done, force_why)
+            _saved = (_per_post, _per_batch, _last)
+            try:
+                # 临时把三道闸归零，让原方法按它自己的流程判断并执行换新。
+                self._restarts_this_post = 0
+                self._restarts_this_batch = 0
+                self._last_restart_at = 0.0
+                boss_greet.log.warning(
+                    "内存硬线：客户端 %.0f MB ≥ %d MB，越过每岗/每批/间隔闸直接"
+                    "整只重启（原计数：本岗 %d、本批 %d）",
+                    rss, RSS_HARD_MB, _per_post, _per_batch)
+                ok = _orig_restart(self, post, done, force_why)
+            finally:
+                if float(getattr(self, "_last_restart_at", 0) or 0) <= 0:
+                    # 没真的重启（锁屏 / 人工筛选 / 内存读不到…），闸门原样还回去
+                    (self._restarts_this_post, self._restarts_this_batch,
+                     self._last_restart_at) = _saved
+                else:
+                    # 2026-11-25 12:xx 自查：真重启了，原方法是从 0 起记的，
+                    # 现在这两个计数只会变成 1。必须把之前真实的次数加回来 ——
+                    # 不然每走一次硬线就把「每岗 2 次 / 每批 3 次」清零一次，
+                    # 频率闸等于不存在，内存一直高就能无限重启。
+                    self._restarts_this_post = _per_post + 1
+                    self._restarts_this_batch = _per_batch + 1
+                    _rss_hard_state["last"] = now
+            return ok
+
+        _restart_if_degraded_hardline.__name__ = "_restart_if_degraded"
+        _cls._restart_if_degraded = _restart_if_degraded_hardline
+        _cls._rss_hard_installed = True
+
+    # ---- ④ 客户端换新年龄阈值：旧默认值 20 分钟 → 90 分钟 ----
+    # 2026-11-23 用户拍板。只认「还停在旧默认 20」这一种情况，
+    # 用户自己改成别的数就以用户为准（见上面的说明）。
+    _cls = boss_greet.GreetRunner
+    if not getattr(_cls, "_client_age_installed", False):
+        _orig_init = _cls.__init__
+
+        def _init_client_age(self, *a, **k):
+            _orig_init(self, *a, **k)
+            try:
+                cur = float(getattr(getattr(self, "cfg", None),
+                                    "client_max_age_min", 0) or 0)
+                if abs(cur - _CLIENT_MAX_AGE_STALE) < 0.01:
+                    self.cfg.client_max_age_min = CLIENT_MAX_AGE_MIN
+                    boss_greet.log.info(
+                        "换新阈值：客户端年龄上限 %.0f → %.0f 分钟"
+                        "（2026-11-23 用户拍板；实测每次换新 2~19 分钟，"
+                        "客户端能跑 4.5 小时还健康）",
+                        cur, CLIENT_MAX_AGE_MIN)
+                else:
+                    boss_greet.log.info(
+                        "换新阈值：客户端年龄上限 %.0f 分钟（按你的设置，没动）",
+                        cur)
+            except Exception as exc:
+                boss_greet.log.debug("换新阈值纠正失败（按原值跑）：%s", exc)
+
+        _init_client_age.__name__ = "__init__"
+        _init_client_age.__doc__ = getattr(_orig_init, "__doc__", None)
+        _cls.__init__ = _init_client_age
+        _cls._client_age_installed = True
+        log("[调优] 客户端换新阈值：旧默认 %g 分钟 → %g 分钟"
+            "（config 里的旧值也会被纠正；你自己改过的数不动）"
+            % (_CLIENT_MAX_AGE_STALE, CLIENT_MAX_AGE_MIN))
+
+    after = {
+        "REBUILD_MIN_NODES": boss_greet.REBUILD_MIN_NODES,
+        "REBUILD_DANGER_NODES": boss_greet.REBUILD_DANGER_NODES,
+        "REBUILD_MIN_GAP": boss_greet.REBUILD_MIN_GAP,
+        "HEALTH_EVERY": boss_greet.HEALTH_EVERY,
+        "RESTART_MAX_PER_POST": boss_greet.RESTART_MAX_PER_POST,
+        "RESTART_GAP_SEC": boss_greet.RESTART_GAP_SEC,
+    }
+    log("[调优] 越刷越慢阈值：%s" % "  ".join(
+        "%s %s→%s" % (k, before.get(k), after[k]) for k in after))
+    return True

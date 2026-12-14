@@ -1,0 +1,80 @@
+# 修复记录 20261108-11：JD 框到底 + BOSS 同款双头年龄滑杆 + ⑧ 筛选年龄快捷块
+
+版本：2.9.14 → **2.9.15**
+日期：2026-11-08
+起因：用户对着「岗位设置」页截图（JD 框在最顶上）说：
+「这个地方弄到最下面去，然后年龄调节的那个滑杆给我 1:1 完全模仿 boss 来，
+然后筛选年龄这个也给我加上去」。
+
+## 一、JD 框为什么会在最顶上（真凶，v2.1.14 埋的）
+
+`_build_filter_tab` 里 JD 框是这么摆的（旧码）：
+
+```python
+jdf = ttk.LabelFrame(bar.master, text=" JD / 招聘要求… ")
+jdf.pack(fill="x", padx=8, pady=(10, 4), before=bar)
+```
+
+`bar.master` 是 shell，pack 顺序为 msg(底) → bar(底) → pv(画布, left+fill) → jdf；
+`before=bar` 把 jdf 挪到 bar 前面变成 **msg → jdf → bar → pv**，而 jdf 没写 `side`
+默认 **top** —— pack 按顺序切 cavity，jdf 抢走的是**顶部条**。结果：从 2026-10-28
+上线那天起，JD 框一直渲染在整页最顶上，注释里写的「框摆在保存按钮正上方」从来没
+成立过。用户 2026-11-08 的截图（JD 在最上面、下面跟着 ① 的控件）实锤。
+
+**修**：`jdf` 挪进可滚 `page`、`pack(fill="x", padx=8, pady=(10, 4))`（去掉
+`before=bar`），紧跟 ⑧，成为整页最后一节；保存条照旧钉在窗口底部。
+
+## 二、1:1 BOSS 双头年龄滑杆（新模块 `dual_slider.py`）
+
+v2.8.1 的凑合方案是上下两条 ttk.Scale（Tk 没有原生双头控件）。本版 Canvas 自画成
+BOSS 抽屉里的样子：
+
+- 一条灰轨道 + **选中段高亮**（主题 accent 色）；
+- 两个白底蓝圈圆把手，按住拖动，点轨道最近把手跳过来；
+- 每个把手**上方气泡**显示数值（圆角气泡+小三角指针），上限把手拖到最右气泡变「不限」；
+- 轨道下方端点标签 `16` / `不限`，范围取 `filter_ui.AGE_FLOOR/AGE_TOP`（16~46）。
+
+**语义钉死（两个「不限」不是一回事）**：
+
+| 操作 | 存储 | 说明 |
+|---|---|---|
+| 上限把手拖到最右 | `"25-"`（上限不限） | 和 `_fp_current_spec` 的 `hi>=AGE_TOP → "%d-"` 原口径一致 |
+| ⑥ 里勾「不限（不设年龄）」 | 整项不写 | 程序侧概念；勾上后 ⑧ 整体置灰、⑥ 两条轨 disabled（原行为不变） |
+
+**夹取**：沿用 `_fp_slider_sync(src)` 的「动的那头说了算」——拖上限越过下限 → 下限
+跟着走，反之亦然；没越界就不动另一头。程序侧写变量只触发重画、不回调 command，
+不会成环（`DualSlider.bind_vars` 的 trace 只 `redraw`）。
+
+## 三、⑧ 筛选年龄快捷块（同一份变量，不是第二份状态）
+
+⑥ 筛选条件后面新增「⑧ 筛选年龄（跟 ⑥ 是同一份，拖哪儿都算数）」，里面放
+DualSlider。接线：
+
+- `_fp_slider_row` 每次画页面/换岗都把 ⑧ **重新 bind_vars** 到这一批新
+  DoubleVar 上（页面重画会换一批变量，不重绑就是死数据）；
+- 拖 ⑧ → `_fp_slider_sync(sec, src)` → 夹取/写存储/标脏，和拖 ⑥ 完全同一条路；
+- 勾「不限」→ sync 里 `q.set_enabled(False)`，⑧ 置灰；取消勾恢复。
+
+⑥ 的两条 ttk.Scale 和「不限」勾选框**原样保留**（「整页照 BOSS 原版摆」的原则不变），
+⑧ 只是快捷入口。顺手钉了一条用例：Canvas 不 pack 一个像素都画不出来（写用例时真漏过）。
+
+## 四、版本与文档联动
+
+`rpa_replica/brand.py` / `installer/_part1.py` / `version_info.txt`（filevers、prodvers、
+两处 StringStruct）/ `使用说明.txt`（首行 + 「版本：」）→ 2.9.15；
+`installer/build/installer_version_info.txt` 由 `build_installer.write_version_info()` 重生。
+
+## 五、验证
+
+| 项 | 结果 |
+|---|---|
+| 新增 `tests/test_v2915_jd_bottom_and_dual_slider.py` | 17 passed（源码钉 5 / 纯函数 5 / 真 Tk 冒烟 4 / sync 联动 3） |
+| 相邻老用例（v281 滑轨 / v2910 年龄诚实 / v299 / v2913 / v2914） | 104 passed |
+| 真 Tk 几何冒烟 | 740px 宽：lo x=158 / hi x=606；气泡 22/41；hi→顶气泡变「不限」、hi 变量 46；置灰重画正常 |
+| 全套件 | 见 `验收手册-v2.9.15.md` §五 |
+
+## 六、真机还没验到的
+
+- 「岗位设置」页滚到底：⑧ 筛选年龄 + JD 框在最下面，保存条钉底；
+- ⑧ 的滑杆拖起来像 BOSS：气泡跟手、把手不互相穿过、上限到最右存「25-」；
+- ⑥ 和 ⑧ 两处互相同步（拖 ⑥ ⑧ 跟着动，反过来也是），勾「不限」⑧ 变灰。

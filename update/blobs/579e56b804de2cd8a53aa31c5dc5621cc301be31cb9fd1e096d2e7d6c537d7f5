@@ -1,0 +1,118 @@
+# -*- coding: utf-8 -*-
+"""restartwait.py —— 换新之后别再空等 60 秒岗位选择器（2026-11-24 13:4x）。
+
+证据（批次 123625-375d，`logs\\app-20261124.log`）
+-------------------------------------------------
+岗中三次「内存到顶 → 整只重启」，三次都是同一个剧本：
+
+    12:41:18 岗中主动重启（内存 2587 MB）→ 12:41:26 换新完成（8 秒）
+    12:41:38 / 12:41:48 / 12:41:59 / 12:42:09 / 12:42:19
+        第 38 步「客户端变慢，整只重启」已经 20/30/40/50/61 秒没推进
+    12:42:25 客户端刚重启过，回到岗位…接着跑
+    ⇒ 死时间 67 秒
+
+    12:52:30 → 12:53:41   死 71 秒（同样是 60 秒超时后才回来）
+    13:05:44 → 13:06:57   死 73 秒
+
+三次 60 秒全部等空。原因很明确：刚拉起来的客户端停在推荐页，**岗位选择器
+只有点了下拉才会出现**，所以 `_recycle_if_stale` 里那句
+`_wait_post_selector(60.0)` 在这条路径上永远是「等一个不会自己出现的东西」。
+而且字节码里那个调用的返回值是 `POP_TOP` 丢掉的 —— 等 60 秒还是不等到，
+后续流程完全一样。
+
+怎么改
+------
+只封这一条路：`_wait_post_selector` 的调用方是 `_recycle_if_stale` 时，
+超时从 60 秒压到 12 秒。其它调用方（切岗时那次「还会再试一次」）一秒不动。
+
+* 12 秒是给「客户端真慢」留的余量：换新本身 6~8 秒，再给 1.5 倍；
+* 返回值本来就没人看，所以行为零变化，只是不再白坐 48 秒；
+* 3 次 × 48 秒 ≈ 每次跑批省下 140 秒（按 40 分钟一批算 5.8%）。
+
+回滚：从 `bootstrap.PATCHES` 里去掉 "restartwait" 即可（文件留着）。
+"""
+import sys
+
+CAP = 12.0          # 换新后最多等这么久
+STATE = {"capped": 0, "saved": 0.0}
+
+
+def _caller_is_recycle(depth=6):
+    """这一等是不是 `_recycle_if_stale`（换新那条路）发起的。
+
+    不能只看上一帧：`recover`（#30）把 `_wait_post_selector` 又包了一层
+    `_wait_selector_recover`，实测装配链变成
+        _recycle_if_stale → _wait_selector_recover → （winfix）
+        → _wait_post_selector_capped → 原版
+    于是 `sys._getframe(1).f_code.co_name` 永远是 `_wait_selector_recover`，
+    这个「60 秒压到 12 秒」补丁从 11-26 起就是 100% 失效的（app-20261125.log
+    里还有 17 条封顶日志，11-26/27 一条都没有）。改成向上看几层。
+    """
+    try:
+        f = sys._getframe(1)
+    except Exception:
+        return False
+    n = 0
+    while f is not None and n <= depth:
+        try:
+            if f.f_code.co_name == "_recycle_if_stale":
+                return True
+        except Exception:
+            pass
+        f = f.f_back
+        n += 1
+    return False
+
+
+def install(log=print):
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        log("[换新等待] 装不上（不影响跑批）：%s" % exc)
+        return False
+
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        log("[换新等待] 找不到 GreetRunner（版本对不上？）")
+        return False
+    orig = getattr(cls, "_wait_post_selector", None)
+    if orig is None:
+        log("[换新等待] GreetRunner 上没有 _wait_post_selector")
+        return False
+    if getattr(orig, "_restartwait", False):
+        return False
+
+    def _wait_post_selector_capped(self, timeout, *a, **k):
+        cap_from = None
+        if timeout and timeout > CAP:
+            try:
+                # 向上看几层：是不是换新那条路调的（见 _caller_is_recycle 的注释）
+                if _caller_is_recycle():
+                    cap_from = timeout
+                    timeout = CAP
+            except Exception:
+                pass
+        if cap_from is not None:
+            STATE["capped"] += 1
+            STATE["saved"] += cap_from - CAP
+            try:
+                # 进 app-*.log（跑批日志），别只落在 launcher.log 里
+                bg.log.info("[换新等待] 换新后不空等岗位选择器：%.0f 秒 → %.0f 秒"
+                            "（刚拉起的客户端停在推荐页，选择器不会自己弹）"
+                            % (cap_from, CAP))
+            except Exception:
+                try:
+                    log("[换新等待] 换新后不空等岗位选择器：%.0f 秒 → %.0f 秒"
+                        % (cap_from, CAP))
+                except Exception:
+                    pass
+        return orig(self, timeout, *a, **k)
+
+    _wait_post_selector_capped.__name__ = "_wait_post_selector"
+    _wait_post_selector_capped.__doc__ = getattr(orig, "__doc__", None)
+    _wait_post_selector_capped._restartwait = True
+    cls._wait_post_selector = _wait_post_selector_capped
+
+    log("[换新等待] 已装：换新后等岗位选择器 60 秒 → %.0f 秒（只封这一条路；"
+        "切岗重试仍按原样等）" % CAP)
+    return True

@@ -1,0 +1,337 @@
+# -*- coding: utf-8 -*-
+r"""readposts：点「读取岗位」时**不丢这次点击**，并给读岗位打分段耗时。
+
+2026-12-07 晚现场（操作者原话）：
+    「为什么现在新版的，点击2读取岗位这么慢，一两分钟都没跑完，之前点2到弹出来
+      岗位筛选框只要40多秒。」
+
+盘代码的结论（`boss_greet_app.pyc` 反汇编，probe\_dis_loadposts_inner.py）：
+    `BossGreetApp.load_posts(self, quiet=False)` 开头就有一条：
+
+        if self._reading_posts:
+            if time.time() - self._reading_posts_at < READ_POSTS_STUCK_SEC:
+                log("读岗位：上一次读取还没结束（%.0f 秒），这次忽略")
+                return                      # ← 这次点击被吃掉
+            ...
+
+    `READ_POSTS_STUCK_SEC = 150.0`。也就是说：**正在读的那一轮没完，用户点
+    「读取岗位」会被静默忽略，最长忽略 150 秒**；点了没反应，用户再点、再等，
+    体感就是「一两分钟没跑完」。
+
+    而「正在读的那一轮」哪来的？postrefresh（第 118 个补丁）在**每次启动/换号
+    切页**时会自动调一次 `load_posts(quiet=True)`。读一次 20~40 秒（15 个岗位
+    滚动 6 次 ≈ 26 秒，见 app-20261207.log 13:35:08）。于是：启动 → 自动读开始
+    → 用户 10 秒后点「读取岗位」→ 被忽略 → 自动读 26 秒后才完 → 再点一次
+    → 再来 26 秒。合起来就是一两分钟。
+
+    更糟的一条（盘 `start` 得到，2026-12-07 夜）：首页「② 开始打招呼」的
+    `start()` 开头判的是
+
+        if getattr(self, "_reading_posts", False):
+            if getattr(self, "_auto_reading", False):
+                self._start_pending = True          # ← 只有「自动读岗」才排队
+                return
+            messagebox.showinfo("正在读岗位",
+                "程序正在读 BOSS 的岗位列表（约 20~40 秒），等这一次读完再点「开始打招呼」。")
+            return                                  # ← 其余一律弹框劝退
+
+    而 postrefresh 的读是 quiet 的，`_auto_reading` 是 False —— 所以启动后那
+    20~40 秒里点 ② 必然吃弹框，点了没反应。等它读完再点 ② 才真正开始读 + 预检，
+    体感正好「一两分钟」。可 `load_posts` 的 done() 回调里**排队机制本来就有**
+    （`_start_pending` → `root.after(300, self.start)`），只是 start 不肯往里塞。
+
+本补丁做三件事（都不改读法、不改阈值/词表/次数/点击节奏）：
+  ① **读取岗位：排队而不是丢掉**：用户点的时候如果正在读，就把这次点击记下来，
+     用 root.after 每 400ms 看一次 `_reading_posts`；它一变 False 立刻补跑一次
+     真正的读取（带确认框的那条路）。最多等 200 秒，超时如实放弃。
+     自动调用（quiet=True）不排队，交给原版自己判。
+  ② **② 开始打招呼：被劝退那条改成排队**：正在读、又不是 start 自己发起的
+     自动读时，塞 `_start_pending=True`（原版 done() 会接上），不再弹框丢点击；
+     另开一个 3 秒轮询兜底，done() 万一没接上也能补跑。最多等 200 秒。
+  ③ **分段耗时**：包 `boss_greet.scrape_post_names`，每次读都记一行
+     「读完：N 个，用时 X 秒」，慢的时候一眼看出是读慢了还是被忽略。
+
+配套（postrefresh）：**仍然每次重启/换号自动重读**（操作者原话），只是撞车不再
+丢点击；想让启动完全不读就 BOSS_POSTREFRESH_CACHE=1。
+
+回滚：删 PATCHES 里的 "readposts"，或 BOSS_READPOSTS=0。
+"""
+import os
+import sys
+import time
+
+STATE = {"pending": False, "armed_at": 0.0, "queued": 0, "fired": 0,
+         "gaveup": 0, "last_err": "", "reads": 0, "read_sec": 0.0,
+         "start_queued": 0, "start_fired": 0, "start_gaveup": 0,
+         "start_armed_at": 0.0}
+
+MARK = "[读岗位]"
+
+
+def _on():
+    v = os.environ.get("BOSS_READPOSTS", "1")
+    return str(v).strip().lower() not in ("0", "", "false", "no", "off")
+
+
+def _say(msg):
+    try:
+        from rpa_replica import acctscope
+        acctscope._say(msg, "info")
+        return
+    except Exception:
+        pass
+    try:
+        import logging
+        logging.getLogger("rpa_replica.boss_greet").info(msg)
+    except Exception:
+        try:
+            print(msg)
+        except Exception:
+            pass
+
+
+def _reading(app):
+    try:
+        return bool(getattr(app, "_reading_posts", False))
+    except Exception:
+        return False
+
+
+def _tick(app, log=print):
+    """等正在跑的那一轮读完，然后补上用户那次点击。"""
+    try:
+        if not _reading(app):
+            if STATE["pending"]:
+                STATE["pending"] = False
+                STATE["fired"] += 1
+                _say("%s 上一轮读完了，补跑这次点击（排队 %.0f 秒）"
+                     % (MARK, time.time() - STATE["armed_at"]))
+                try:
+                    return app._readposts_orig(False)
+                except Exception as exc:
+                    STATE["last_err"] = repr(exc)
+                    _say("%s 补跑失败：%r" % (MARK, exc))
+                    return None
+            return None
+        if time.time() - STATE["armed_at"] > 200:
+            STATE["pending"] = False
+            STATE["gaveup"] += 1
+            _say("%s 排队超过 200 秒还在读，这次放弃（读岗多半卡住了，看上一行日志）"
+                 % MARK)
+            return None
+        root = getattr(app, "root", None)
+        if root is not None:
+            root.after(400, lambda: _tick(app, log))
+    except Exception as exc:
+        STATE["last_err"] = repr(exc)
+    return None
+
+
+def _wrap_class(cls, log=print):
+    if getattr(cls, "_readposts", False):
+        return False
+    orig = getattr(cls, "load_posts", None)
+    if not callable(orig):
+        log("%s BossGreetApp 没有 load_posts，装不上" % MARK)
+        return False
+    cls._readposts_orig = orig
+
+    def load_posts2(self, quiet=False, *a, **k):
+        busy = _reading(self)
+        if busy and not quiet:
+            if STATE["pending"]:
+                _say("%s 还在读，这次点击已经在排队了（不重复排）" % MARK)
+                return None
+            STATE["pending"] = True
+            STATE["queued"] += 1
+            STATE["armed_at"] = time.time()
+            _say("%s 正在读岗位（已 %.0f 秒），这次点击不丢了 —— 读完立刻补跑"
+                 % (MARK, time.time() - float(getattr(self, "_reading_posts_at", 0) or 0)))
+            _tick(self, log)
+            return None
+        return orig(self, quiet, *a, **k)
+
+    load_posts2.__name__ = getattr(orig, "__name__", "load_posts")
+    load_posts2.__doc__ = getattr(orig, "__doc__", None)
+    load_posts2._readposts = True
+    cls.load_posts = load_posts2
+    cls._readposts = True
+    return True
+
+
+def _busy(app):
+    """start 自己的前置闸：busy / _starting 为真时 start 本来就直接 return。"""
+    for name in ("busy", "_starting"):
+        try:
+            v = getattr(app, name, False)
+        except Exception:
+            continue
+        if callable(getattr(v, "get", None)) and not isinstance(v, (str, bytes)):
+            try:
+                v = v.get()
+            except Exception:
+                pass
+        if v:
+            return True
+    return False
+
+
+def _tick_start(app, log=print):
+    """兜底：原版 load_posts.done() 万一没接上 _start_pending，这里补跑。"""
+    try:
+        if _reading(app):
+            if time.time() - STATE["start_armed_at"] > 200:
+                try:
+                    app._start_pending = False
+                except Exception:
+                    pass
+                STATE["start_gaveup"] += 1
+                _say("%s 排队超过 200 秒还在读，「开始打招呼」这次放弃"
+                     "（读岗卡住了，看上一行日志）" % MARK)
+                return None
+            root = getattr(app, "root", None)
+            if root is not None:
+                root.after(3000, lambda: _tick_start(app, log))
+            return None
+        if getattr(app, "_start_pending", False):
+            try:
+                app._start_pending = False
+            except Exception:
+                pass
+            STATE["start_fired"] += 1
+            _say("%s 读完了，补跑这次「开始打招呼」" % MARK)
+            try:
+                return app._readposts_start_orig()
+            except Exception as exc:
+                STATE["last_err"] = repr(exc)
+                _say("%s 补跑「开始打招呼」失败：%r" % (MARK, exc))
+    except Exception as exc:
+        STATE["last_err"] = repr(exc)
+    return None
+
+
+def _wrap_start(cls, log=print):
+    """② 开始打招呼：正在读岗位时**不再弹框劝退**，改成排队（原版 done() 会接上）。"""
+    if getattr(cls, "_readposts_start", False):
+        return False
+    orig = getattr(cls, "start", None)
+    if not callable(orig):
+        log("%s BossGreetApp 没有 start，② 排队装不上（不影响①）" % MARK)
+        return False
+    cls._readposts_start_orig = orig
+
+    def start2(self, *a, **k):
+        try:
+            if (_reading(self) and not getattr(self, "_auto_reading", False)
+                    and not _busy(self)):
+                if getattr(self, "_start_pending", False):
+                    _say("%s 已经排着了，「开始打招呼」不用再点" % MARK)
+                    return None
+                try:
+                    self._start_pending = True
+                except Exception:
+                    return orig(self, *a, **k)
+                STATE["start_queued"] += 1
+                STATE["start_armed_at"] = time.time()
+                _say("%s 正在读岗位（已 %.0f 秒），这次点「开始打招呼」不丢了 —— 读完自动开跑"
+                     % (MARK, time.time() - float(getattr(self, "_reading_posts_at", 0) or 0)))
+                try:
+                    self._append("—— 正在读岗位，读完自动开始（约 20~40 秒，本次点击已排队）——")
+                except Exception:
+                    pass
+                _tick_start(self, log)
+                return None
+        except Exception as exc:
+            STATE["last_err"] = repr(exc)
+        return orig(self, *a, **k)
+
+    start2.__name__ = getattr(orig, "__name__", "start")
+    start2.__doc__ = getattr(orig, "__doc__", None)
+    start2._readposts = True
+    cls.start = start2
+    cls._readposts_start = True
+    return True
+
+
+def _wrap_scrape(log=print):
+    try:
+        from rpa_replica import boss_greet as bg
+    except Exception as exc:
+        log("%s 拿不到 boss_greet（只少耗时日志）：%r" % (MARK, exc))
+        return False
+    orig = getattr(bg, "scrape_post_names", None)
+    if not callable(orig) or getattr(orig, "_readposts", False):
+        return False
+
+    def scrape2(*a, **k):
+        t = time.time()
+        STATE["reads"] += 1
+        try:
+            r = orig(*a, **k)
+        except Exception:
+            _say("%s 读岗位抛异常，已用掉 %.1f 秒" % (MARK, time.time() - t))
+            raise
+        dt = time.time() - t
+        STATE["read_sec"] = dt
+        try:
+            n = len(r.get("names") or []) if isinstance(r, dict) else 0
+            cur = (r.get("current") or "") if isinstance(r, dict) else ""
+        except Exception:
+            n, cur = 0, ""
+        _say("%s 读完：%d 个岗位，用时 %.1f 秒（当前「%s」）"
+             % (MARK, n, dt, str(cur)[:30]))
+        return r
+
+    scrape2.__name__ = getattr(orig, "__name__", "scrape_post_names")
+    scrape2.__doc__ = getattr(orig, "__doc__", None)
+    scrape2._readposts = True
+    bg.scrape_post_names = scrape2
+    return True
+
+
+def install(log=print):
+    if not _on():
+        log("%s BOSS_READPOSTS=0，不装" % MARK)
+        return False
+    try:
+        from rpa_replica import ui_theme
+    except Exception as exc:
+        log("%s 没有 ui_theme，装不上：%r" % (MARK, exc))
+        return False
+    orig_apply = getattr(ui_theme, "apply", None)
+    if not callable(orig_apply) or getattr(orig_apply, "_readposts", False):
+        return False
+
+    _wrap_scrape(log)
+
+    def apply2(root, scale=1.0, *a, **k):
+        out = orig_apply(root, scale, *a, **k)
+        try:
+            mod = sys.modules.get("__main__")
+            cls = getattr(mod, "BossGreetApp", None) if mod is not None else None
+            if cls is not None and _wrap_class(cls, log):
+                log("%s 已挂：读岗位进行中再点不会丢（排队补跑），并记每次读的耗时"
+                    "（BOSS_READPOSTS=0 可关）" % MARK)
+            if cls is not None and _wrap_start(cls, log):
+                log("%s 已挂：②「开始打招呼」撞上读岗位时改成排队，读完自动开跑" % MARK)
+        except Exception as exc:
+            STATE["last_err"] = repr(exc)
+            log("%s 挂载失败（不影响别的）：%r" % (MARK, exc))
+        return out
+
+    apply2._readposts = True
+    apply2._orig = orig_apply
+    ui_theme.apply = apply2
+    return True
+
+
+def uninstall():
+    try:
+        from rpa_replica import ui_theme
+        a = getattr(ui_theme, "apply", None)
+        if getattr(a, "_readposts", False) and callable(getattr(a, "_orig", None)):
+            ui_theme.apply = a._orig
+    except Exception:
+        pass
+    STATE.update({"pending": False, "armed_at": 0.0})
+    return True

@@ -1,0 +1,993 @@
+# -*- coding: utf-8 -*-
+"""scrollready.py —— 列表滚屏就绪门（2026-12-06；v2 = 闭环步长 + 身份护栏）
+
+一句话
+------
+冻结程序**自己那几条滚屏路在当前客户端版本上是死的**，程序每次滚屏都判成「滚不动了」，
+于是走「换页签 → F5 → 重启」三级刷新，最后按「列表到底」提前收工。
+这个补丁不改滚屏的**控制逻辑**（滚几次、何时判到底、暂停节奏、超时统计全留着），
+只把**物理输入方式**换掉：`PageUp/PageDown` → 「给可见卡片 `set_focus` + 滚轮」。
+
+实机证据（2026-12-06，2560×1600 / LOGPIRERLSX=144，BOSS 主窗 hwnd=4986136
+`Chrome_WidgetWin_0` rect (-11,-11,2571,1551)，渲染子窗 hwnd=13112026）
+--------------------------------------------------------------------------
+
+**① 冻结那几条滚屏路逐条实测，全废**（probe\\_live_scroll_how.py，10 种滚法）
+
+  冻结 `_scroll_cards_raw` 的流程是：`PageDown×3` → `_scroll_by_uia()` →
+  `move_to(窗口中心) + wheel(-480, times=2)`。逐条量：
+
+  | 滚法                                          | 结果        |
+  |-----------------------------------------------|-------------|
+  | T1  裸按 PageDown（无焦点）                    | 不动        |
+  | T2  List.set_focus() + PageDown                | 不动        |
+  | T3  ListItem.set_focus() + PageDown            | 不动        |
+  | T4  List.set_focus() + 滚轮@容器几何中心         | 不动        |
+  | T6  Down 方向键 ×5                              | 不动        |
+  | T7  End                                        | 不动        |
+  | T9  生产 `_scroll_by_uia`（ScrollPattern 10017） | 不动        |
+  | T10 点卡片缝隙给焦点 + PageDown                  | 不动        |
+  | **T8  ListItem.set_focus() + 滚轮@可见卡片中心    | **动**  |
+
+  T4/T8 的差别解释了为什么冻结的兜底路（U3）也是死的：List 容器
+  `rect=(477, -24106, 2253, 2461)`，**高 26567 像素**，几何中心在 y=-10822
+  **屏幕外** —— 光标移到屏幕外再滚轮，滚轮根本没落在列表上。
+  U3（滚轮@窗口中心、不 set_focus）单独实测：**不动**。
+
+**② 必要条件是 `ListItem.set_focus()`，光标位置不够**（probe\\_live_scroll_wheel.py）
+
+  U1 滚轮@可见卡片中心、**不 set_focus** → 不动
+  U2 ListItem.set_focus() + 滚轮@可见卡片中心 → **动**
+  U3 滚轮@窗口中心、不 set_focus → 不动
+
+**③ 量化参数**（probe\\_live_scroll_quant.py，锚点 dy 实测）
+
+  wheel(-480, times=1) → **-600px**（≈2.2 张卡）
+  wheel(-480, times=2) → **-1200px**（≈4.35 张卡）
+  wheel(-480, times=3) → -274px（**不可靠**，被客户端吞掉，不能用）
+  向上 +480 times=2 → **+1200px**
+  一次 set_focus 焦点能跨多次滚轮保持（W6）
+  锚点首次判「动了」t = 0.66 / 0.71 / 2.31 / 2.45 / 3.56 秒 → 就绪等待要 ≥3.5 秒
+
+**④ 「滚一屏」不漏人**（W7，生产 `screen_cards()` 身份对账）
+
+  滚前 ['#1','#2','#3','#4','#5','#6']
+  滚后 ['#6','#7','#8','#9','#10']
+         ↑ 滚前最后 1 人 = 滚后第 1 人 = #6 → **衔接上了，没漏人**
+  （2026-12-06：原始实测名单是真人姓名，属第三方个人数据，已匿名化成稳定编号。
+    判定依据是「身份对账」这个结构事实，不依赖具体名字。）
+
+  卡片间距 276px、视口约 1630px ≈ 5.9 张卡；一步 1200px ≈ 0.74 屏，
+  上一屏底部仍在视野里 —— 候选人一个都不会跳过。
+
+**⑤ 遮挡必须一起修**：`PostMessage` 在主窗被别的 TOPMOST 窗口盖住时会被 Chromium
+  整条丢掉（根因1，occlguard 已确证）。所以每次滚屏前先 `occlguard.ensure`。
+
+v2（2026-12-06 晚）改了什么
+---------------------------
+v1 的步长是**写死的两格（1200px）**。那是在「视口 1630px / 卡片 259px / 行距 276px」
+这一档量出来的；窗口一小（或分辨率不同）视口就矮，两格照样滚出去 1200px，
+滚前最底下那张卡直接滚出屏幕 —— **人就跳过去了**，账上少打招呼。
+操作者 2026-12-06 明确要求「考虑到各种分辨率和屏幕尺寸」。v2 把它改成闭环：
+
+  ① **一次只发一格，发完量**：不预判「该滚几格」，先发一格（实测 600px），
+     等列表真重渲染、量出真实位移，再决定要不要第二格。
+  ② **第二格要有余量才发**：滚前最底下那张**完整可见**的卡，滚完必须还留在视口里；
+     它离视口顶还有 `NOTCH_PX + MARGIN` 以上才允许再发一格，否则停手。
+     —— 这条判据跟分辨率/窗口大小无关，是按当次实测几何算的。
+  ③ **没反应绝不重发**：一格发出去列表没动（到底/到顶/焦点丢了）→ 立刻收手，
+     不再补发（v1 会把 times 一次发完，吞掉的那几格白等）。
+  ④ **锚点连续性护栏**：滚前记下最靠边那张卡（往下滚取最底、往上滚取最顶）的
+     **元素对象**，每发一格之后**直接重读这个元素自己的矩形**（UIA 元素对象是活的，
+     `_wait_moved` 正是靠它才判得出位移）：
+       · 矩形读得到、还可见、够大 → 锚点还在，按它自己的新矩形算余量；
+       · 矩形读得到但已经滚出可见范围 → **滚过头了** → 补一格反向滚轮拉回来
+         （每步最多补一次，`overshoot_fixed`）；
+       · 元素读不到了（被虚拟化回收）→ **没法判，不瞎补**（`guard_unknown`）。
+     —— 2026-12-06 实机发现**真实卡片的 `name` 是空的**、而且**容器子节点数在滚动
+        中会变**（树 560 → 1593 节点），所以「按名字比身份」和「按第几个比身份」
+        两条路都试过、都不成立（实测 `guard_unknown=24`、第二格一次都没发）。
+        现在只用「锚点元素自己的矩形」，不依赖任何身份标识。
+  ⑤ **冻结旁路中性化**：武装期间把冻结的 `_scroll_by_uia`（实测会一次跳 15 张）
+     和它的 `move_to + wheel` 兜底（会挪操作者光标）全部按掉，只留我们这一条路。
+  ⑥ **覆盖只看我们自己的实测**：冻结的几何指纹漏判（布局没变但人换了）时，
+     只要我们自己的锚点确凿动了就覆盖成 True；我们自己也判没动 → 两边一致，
+     那是真到底/到顶，**不覆盖**（`agree_not_moved` 计数）。
+     —— v2 早先写过一个「一次调用最多覆盖 N 次」的封顶，但 arm 每次调用都新建，
+        那个分支永远走不到（死代码），已删掉。真正会掩盖「到底」的不是覆盖次数，
+        而是「滚轮让卡片弹了一下、位移 > 4px」，那由 ⑧ 管。
+  ⑦ **可见卡片读法换便宜的那条**：优先读列表容器的直接子节点（130 张卡 36ms），
+     读不到才回落到整树（1.0s）。
+  ⑧ **底部弹跳护栏**：一步滚完，如果**位移**小于 `MIN_PROGRESS`（200px ≈ 1/3 格），
+     说明这一格没带来新人（多半是到底后列表弹了一下，实测只有 87px）。
+     连续 `BOSS_SCROLLREADY_NOPROG`（默认 3）步都这样 → 判到底、返回 False；
+     中间任何一步位移够了就清零。位移读不准（锚点全被回收、保守判动）时不判进度，
+     计数保持原样 —— 宁可多滚几步，也不把真到底判早。
+
+回滚：`BOSS_SCROLLREADY_V2=0` 退回 v1（写死两格、不做护栏、不中性化旁路）。
+      `BOSS_SCROLLREADY=0` 整个不装；删 `bootstrap.PATCHES` 里的 "scrollready" 同效。
+
+闸门
+----
+  · `BOSS_SCROLLREADY_POST=0` 不用 PostMessage，退到物理滚轮。
+  · `BOSS_SCROLLREADY_MAX_NOTCH`（默认 2）一步最多几格 —— **不要调到 3**（实测会被吞）。
+  · `BOSS_SCROLLREADY_SETTLE`（默认 3.5 秒）等列表重渲染的上限。
+  · `BOSS_SCROLLREADY_NOPROG`（默认 3）连续几步没带来新卡就判到底。
+  · `scrollready.report()` 看计数。
+
+不做的事
+--------
+不点卡片、不点打招呼、不点同意/拒绝、不点筛选、不发键盘 PageUp/PageDown、
+不移动用户光标（退路才移）、不杀进程、不重开客户端、不锁屏、不碰登录态/验证码、
+不改词表/keywords_must/阈值/次数/节奏（`_nap(_j(..))` 的节拍原样保留）。
+"""
+import ctypes
+import os
+import sys
+import time
+import types
+
+from . import patchutil as pu
+
+WM_MOUSEWHEEL = 0x020A
+KEY_DOWN = 34          # PageDown
+KEY_UP = 33            # PageUp
+MIN_W = 400            # 跟 BossLocator.list_fingerprint 同口径
+MIN_H = 150
+DY_MOVED = 4           # 跟冻结 _moved() 同阈值
+
+# ---- v2 几何常量（2026-12-06 实测；只用来算「还能不能再滚一格」，不是判定阈值）----
+NOTCH_DELTA = 480      # 一格滚轮的 delta
+NOTCH_PX = 600         # 一格实测位移
+MARGIN = 40            # 判「还能再滚一格」时留的余量（像素）
+CARD_H = 259           # 实测卡片高度
+PITCH = 276            # 实测卡片行距
+MIN_PROGRESS = 200     # 一步位移小于这个数 = 没带来新人（≈1/3 格；到底弹跳实测 87px）
+
+STATE = {
+    "raw_calls": 0,         # _scroll_cards_raw 被调几次
+    "top_calls": 0,         # _scroll_top 被调几次
+    "back_calls": 0,        # _scroll_back 被调几次
+    "steps": 0,             # 一共滚了几步
+    "moved": 0,             # 真动了几步
+    "not_moved": 0,         # 判「滚不动」几步
+    "swallowed": 0,         # 已经滚动了、后续按键被吞掉几次（防滚过头）
+    "skipped": 0,           # 上一步没动、后续按键跳过几次（快速判到底/到顶）
+    "false_overridden": 0,  # 冻结判 False、被覆盖成 True 几次
+    "agree_not_moved": 0,   # 冻结判 False、我们自己也判没动（真到底/到顶），不覆盖
+    "ensure_calls": 0,      # occlguard.ensure 几次
+    "post_ok": 0,
+    "post_err": 0,
+    "wheel_fallback": 0,    # 退到物理滚轮几次
+    "focus_ok": 0,
+    "focus_err": 0,
+    "no_cards": 0,          # 抓不到可见大卡片几次
+    "wait_s": 0.0,          # 等重渲染累计秒数
+    "errors": 0,
+    "last_px": None,
+    "last_how": "",
+    "last_t": 0.0,
+    # ---- v2 ----
+    "notch1": 0,            # 发出第一格的步数
+    "notch2": 0,            # 接着发出第二格的步数
+    "notch_stop": 0,        # 第二格因为余量不够被叫停的步数
+    "no_repost": 0,         # 一格没反应、立刻收手（不重发）的步数
+    "guard_checked": 0,     # 护栏比对过几次
+    "guard_ok": 0,
+    "guard_fail": 0,        # 滚过头了（滚前最底那张卡不见了）
+    "guard_unknown": 0,     # 锚点元素读不到了、没法比
+    "overshoot_fixed": 0,   # 补了一格反向滚轮拉回来
+    "cheap_hits": 0,        # 走容器子节点这条便宜读法
+    "cheap_miss": 0,        # 回落整树读法
+    "uia_neutralized": 0,   # 武装期间按掉冻结 _scroll_by_uia 几次
+    "w32_blocked": 0,       # 武装期间按掉冻结的 move_to/wheel 几次
+    "viewport": "",         # 最近一次算出来的视口来源
+    "last_slack": None,     # 最近一次算出来的余量
+    "no_prog": 0,           # 这一步位移太小、没带来新人
+    "no_prog_stop": 0,      # 连续没进度到上限、判到底收手
+}
+
+_LOG = [None]
+_U32 = [None]
+_TYPED = [False]
+_CUR = [None]        # 当前正在滚屏的 runner
+_ARM = [None]        # 当前这次调用的状态
+_SELF = [False]      # 我们自己在调 win32.move_to / win32.wheel（别被自己的闸门拦）
+_NOPROG = [0]        # 连续「一步没带来新卡」的步数（底部弹跳护栏用）
+
+
+def report():
+    return dict(STATE)
+
+
+def _say(msg, *a):
+    pu.say(_LOG[0], msg, *a)
+
+
+def _on(name, default=True):
+    return pu.env_on(name, default)
+
+
+def _num(name, default):
+    try:
+        v = os.environ.get(name)
+        if v is None or str(v).strip() == "":
+            return default
+        return float(v)
+    except Exception:
+        return default
+
+
+def _int(name, default):
+    try:
+        return int(_num(name, default))
+    except Exception:
+        return default
+
+
+def _settle():
+    return max(0.2, _num("BOSS_SCROLLREADY_SETTLE", 3.5))
+
+
+def _times():
+    return max(1, _int("BOSS_SCROLLREADY_TIMES", 2))
+
+
+def _v2_on():
+    return _on("BOSS_SCROLLREADY_V2", True)
+
+
+def _max_notch():
+    return max(1, min(2, _int("BOSS_SCROLLREADY_MAX_NOTCH", 2)))
+
+
+def _max_noprog():
+    return max(1, _int("BOSS_SCROLLREADY_NOPROG", 3))
+
+
+def _u32():
+    if _U32[0] is None:
+        _U32[0] = ctypes.windll.user32
+    u = _U32[0]
+    if not _TYPED[0]:
+        try:
+            u.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                       ctypes.c_void_p, ctypes.c_void_p]
+            u.PostMessageW.restype = ctypes.c_int
+            u.FindWindowExW.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                        ctypes.c_wchar_p, ctypes.c_wchar_p]
+            u.FindWindowExW.restype = ctypes.c_void_p
+            _TYPED[0] = True
+        except Exception:
+            STATE["errors"] += 1
+    return u
+
+
+def _bg():
+    try:
+        from . import boss_greet as bg
+        return bg
+    except Exception:
+        return None
+
+
+def _fu():
+    try:
+        from . import filter_ui as fu
+        return fu
+    except Exception:
+        return None
+
+
+def _w32():
+    try:
+        from . import win32 as w32
+        return w32
+    except Exception:
+        return None
+
+
+def _main_of():
+    fu = _fu()
+    if fu is None:
+        return 0
+    try:
+        return int(fu.find_main() or 0)
+    except Exception:
+        return 0
+
+
+def _win_rect(main):
+    """主窗屏幕矩形；读不到回 None。"""
+    if not main:
+        return None
+    try:
+        from ctypes import wintypes
+        r = wintypes.RECT()
+        if _u32().GetWindowRect(ctypes.c_void_p(int(main)), ctypes.byref(r)):
+            return (int(r.left), int(r.top), int(r.right), int(r.bottom))
+    except Exception:
+        pass
+    return None
+
+
+def _ensure_top(main):
+    """遮挡闸门：主窗被别的 TOPMOST 窗口盖住时 PostMessage 会被 Chromium 丢掉。"""
+    if not main:
+        return False
+    try:
+        from . import occlguard as og
+    except Exception:
+        return False
+    try:
+        STATE["ensure_calls"] += 1
+        return bool(og.ensure(main))
+    except Exception:
+        STATE["errors"] += 1
+        return False
+
+
+def render_hwnd(main):
+    """渲染子窗：树塌的时候 filter_ui.renderer() 会返回 0，这里自己找。"""
+    if not main:
+        return 0
+    try:
+        h = _u32().FindWindowExW(int(main), None,
+                                 "Chrome_RenderWidgetHostHWND", None)
+        if h:
+            return int(h)
+    except Exception:
+        pass
+    fu = _fu()
+    if fu is not None:
+        try:
+            return int(fu.renderer() or 0)
+        except Exception:
+            return 0
+    return 0
+
+
+def _card_ok(bg, r):
+    try:
+        if not bg._rect_visible(r):
+            return False
+    except Exception:
+        return False
+    return (r[2] - r[0]) >= MIN_W and (r[3] - r[1]) >= MIN_H
+
+
+def _shape(bg, src):
+    out = []
+    for it in src or ():
+        try:
+            r = it.rect
+        except Exception:
+            continue
+        if not _card_ok(bg, r):
+            continue
+        out.append((it, int(r[1]), int(r[3]),
+                    (int(r[0]), int(r[1]), int(r[2]), int(r[3]))))
+    out.sort(key=lambda z: z[1])
+    return out
+
+
+def _cheap_visible(loc):
+    """便宜读法：列表容器的直接子节点（130 张卡 36ms）。读不到回 None。"""
+    bg = _bg()
+    if bg is None or loc is None:
+        return None
+    try:
+        from . import uiafast as uf
+    except Exception:
+        return None
+    try:
+        box = uf._fast_list_box(loc)
+    except Exception:
+        box = None
+    if box is None:
+        return None
+    try:
+        kids = uf._box_items(box)
+    except Exception:
+        kids = None
+    if not kids:
+        return None
+    out = _shape(bg, kids)
+    if not out:
+        return None
+    STATE["cheap_hits"] += 1
+    return out
+
+
+def _visible(loc):
+    """可见的大卡片 [(el, y1, y2, rect)]，按 y 排序 —— 跟 list_fingerprint 同口径。"""
+    bg = _bg()
+    if bg is None or loc is None:
+        return []
+    src = getattr(loc, "_screen_items", None)
+    if not src:
+        try:
+            src = loc._by_uia_all({"uia": {"control_type": "ListItem"}})
+        except Exception:
+            src = None
+    out = _shape(bg, src)
+    if out:
+        STATE["cheap_miss"] += 1
+    return out
+
+
+def cards_now(loc):
+    """v2 用：先走便宜读法，再回落整树。"""
+    out = _cheap_visible(loc)
+    if out:
+        return out
+    return _visible(loc)
+
+
+def _anchor_state(bg, el):
+    """锚点卡片现在还在不在可见范围里。返回 (状态, rect)。
+
+    状态： "in"  还在（矩形读得到、可见、够大）
+          "out" 矩形读得到但已经滚出可见范围 → 滚过头了
+          "gone" 元素读不到了（被虚拟化回收）→ 没法判，不瞎补
+    """
+    try:
+        r = el.rect
+    except Exception:
+        return "gone", None
+    try:
+        vis = bool(bg._rect_visible(r))
+    except Exception:
+        vis = False
+    if not vis:
+        return "out", r
+    if (r[2] - r[0]) < MIN_W or (r[3] - r[1]) < MIN_H:
+        return "out", r
+    return "in", r
+
+
+def _viewport(loc, cards, main):
+    """视口上下沿。优先「列表容器矩形 ∩ 主窗矩形」，退路是可见卡片的上下沿。"""
+    wr = _win_rect(main)
+    box = None
+    try:
+        from . import uiafast as uf
+        box = uf._fast_list_box(loc)
+    except Exception:
+        box = None
+    if box is not None and wr:
+        try:
+            br = box.rect
+        except Exception:
+            br = None
+        if br:
+            top = max(int(br[1]), int(wr[1]))
+            bot = min(int(br[3]), int(wr[3]))
+            if bot - top > CARD_H:
+                STATE["viewport"] = "container"
+                return top, bot
+    if cards:
+        STATE["viewport"] = "cards"
+        return min(c[1] for c in cards), max(c[2] for c in cards)
+    STATE["viewport"] = "none"
+    return None, None
+
+
+def _wait_moved(anchors, timeout):
+    """等列表真的重渲染。返回 (动了?, 位移px)。
+
+    判据跟冻结 `_moved()` 完全一致：任一锚点 |dy|>4 → 动了；
+    锚点全部失效 → 保守当「滚动了」（冻结也是这么判的）。
+    """
+    bg = _bg()
+    if bg is None or not anchors:
+        return False, None
+    t0 = time.time()
+    end = t0 + max(0.2, float(timeout))
+    px = None
+    try:
+        while time.time() < end:
+            seen = False
+            moved = False
+            dead = 0
+            for el, y1, _y2 in anchors:
+                try:
+                    r = el.rect
+                except Exception:
+                    dead += 1
+                    continue
+                try:
+                    v = bool(bg._rect_visible(r))
+                except Exception:
+                    v = False
+                if not v:
+                    dead += 1
+                    continue
+                seen = True
+                dy = int(r[1]) - int(y1)
+                if abs(dy) > DY_MOVED:
+                    moved = True
+                    if px is None or abs(dy) > abs(px):
+                        px = dy
+            if moved:
+                return True, px
+            if dead == len(anchors):
+                return True, 0
+            time.sleep(0.12)
+    finally:
+        STATE["wait_s"] += round(time.time() - t0, 3)
+    return False, None
+
+
+def _post_wheel(main, x, y, delta, times):
+    """PostMessage(WM_MOUSEWHEEL) 到渲染子窗 —— 不移动用户光标。"""
+    h = render_hwnd(main)
+    if not h:
+        return False
+    try:
+        wp = (int(delta) & 0xFFFF) << 16
+        lp = ((int(y) & 0xFFFF) << 16) | (int(x) & 0xFFFF)
+        for _ in range(max(1, int(times))):
+            _u32().PostMessageW(h, WM_MOUSEWHEEL, wp, lp)
+            time.sleep(0.15)
+        return True
+    except Exception:
+        STATE["errors"] += 1
+        return False
+
+
+def _wheel_fallback(x, y, delta, times):
+    w32 = _w32()
+    if w32 is None:
+        return False
+    try:
+        _SELF[0] = True
+        w32.move_to(int(x), int(y))
+        time.sleep(0.2)
+        w32.wheel(int(delta), times=max(1, int(times)))
+        return True
+    except Exception:
+        STATE["errors"] += 1
+        return False
+    finally:
+        _SELF[0] = False
+
+
+def _one_notch(main, x, y, delta):
+    """发一格。返回 (发出去的方式, 成功?)。"""
+    how = "post"
+    if not _on("BOSS_SCROLLREADY_POST", True) or not _post_wheel(main, x, y, delta, 1):
+        STATE["wheel_fallback"] += 1
+        how = "wheel"
+        if not _wheel_fallback(x, y, delta, 1):
+            return how, False
+    else:
+        STATE["post_ok"] += 1
+    return how, True
+
+
+def scroll_step(runner, delta):
+    """v1：写死 times 格的滚一步。返回 (动了?, 位移px, 用的哪条路)。"""
+    bg = _bg()
+    loc = getattr(runner, "loc", None)
+    if bg is None or loc is None:
+        return False, None, "no_loc"
+    main = _main_of()
+    if main:
+        _ensure_top(main)
+        w32 = _w32()
+        if w32 is not None:
+            try:
+                w32.set_foreground(main)
+            except Exception:
+                pass
+    anchors = _visible(loc)
+    if not anchors:
+        STATE["no_cards"] += 1
+        return False, None, "no_cards"
+    el, y1, y2, rect = anchors[len(anchors) // 2]
+    x = (rect[0] + rect[2]) // 2
+    y = (rect[1] + rect[3]) // 2
+    try:
+        el.set_focus()
+        STATE["focus_ok"] += 1
+    except Exception:
+        STATE["focus_err"] += 1
+        return False, None, "focus_fail"
+    times = _times()
+    how = "post"
+    if not _on("BOSS_SCROLLREADY_POST", True) or \
+            not _post_wheel(main, x, y, delta, times):
+        STATE["wheel_fallback"] += 1
+        how = "wheel"
+        if not _wheel_fallback(x, y, delta, times):
+            return False, None, "wheel_fail"
+    else:
+        STATE["post_ok"] += 1
+    moved, px = _wait_moved([(a[0], a[1], a[2]) for a in anchors], _settle())
+    return moved, px, how
+
+
+def scroll_step_v2(runner, direction):
+    """v2：闭环一步。direction=-1 往下、+1 往上。返回 (动了?, 位移px, 哪条路)。
+
+    **判据不依赖视口估算**（窗口大小/分辨率一变，估出来的视口就偏）：
+      · 锚点 = 滚前最靠边那张**看得见**的卡（往下滚取最底、往上滚取最顶）；
+      · 每发一格之后**直接重读锚点元素自己的矩形**：滚出可见范围 = 滚过头 → 补一格反向滚轮；
+        元素读不到了（虚拟化回收）= 没法判，不瞎补；还在 = 按它自己的新矩形算余量；
+      · 余量不够（再滚一格就把它顶出去）→ 收手。
+    一格没反应立刻收手，绝不重发。
+    """
+    bg = _bg()
+    loc = getattr(runner, "loc", None)
+    if bg is None or loc is None:
+        return False, None, "no_loc"
+    main = _main_of()
+    if main:
+        _ensure_top(main)
+        w32 = _w32()
+        if w32 is not None:
+            try:
+                w32.set_foreground(main)
+            except Exception:
+                pass
+
+    cards = cards_now(loc)
+    if not cards:
+        STATE["no_cards"] += 1
+        return False, None, "no_cards"
+
+    anchor = cards[-1] if direction < 0 else cards[0]
+    a_el = anchor[0]
+
+    el, y1, y2, rect = cards[len(cards) // 2]
+    x = (rect[0] + rect[2]) // 2
+    y = (rect[1] + rect[3]) // 2
+    try:
+        el.set_focus()
+        STATE["focus_ok"] += 1
+    except Exception:
+        STATE["focus_err"] += 1
+        return False, None, "focus_fail"
+
+    delta = -NOTCH_DELTA if direction < 0 else NOTCH_DELTA
+    anchors = [(c[0], c[1], c[2]) for c in cards]
+
+    # ---- 第一格 ----
+    how, sent = _one_notch(main, x, y, delta)
+    if not sent:
+        return False, None, "wheel_fail"
+    STATE["notch1"] += 1
+    moved, px = _wait_moved(anchors, _settle())
+    if not moved:
+        # 没反应：到底/到顶/焦点丢了 —— 立刻收手，不重发
+        STATE["no_repost"] += 1
+        return False, px, how
+
+    # ---- 闭环：锚点还在不在、是不是已经顶到边 ----
+    budget = _max_notch() - 1
+    corrected = False
+    while budget > 0:
+        budget -= 1
+        st, ar = _anchor_state(bg, a_el)
+        if st == "gone":
+            # 元素被虚拟化回收了 → 没法判「是不是滚过头」，不瞎补
+            break
+        if st == "out":
+            if corrected:
+                break
+            # 滚过头了：补一格反向滚轮拉回来，每步只补一次
+            STATE["guard_fail"] += 1
+            how3, sent3 = _one_notch(main, x, y, -delta)
+            if sent3:
+                STATE["overshoot_fixed"] += 1
+                corrected = True
+                _wait_moved(anchors, _settle())
+            continue
+        try:
+            after = cards_now(loc)
+        except Exception:
+            after = []
+        if not after:
+            break
+        # 锚点还在：它是不是已经成了最靠边那张？（用锚点自己的新矩形算）
+        if direction < 0:
+            topmost = min(c[1] for c in after)
+            at_edge = int(ar[1]) <= topmost
+            room = int(ar[3]) - topmost
+        else:
+            bottommost = max(c[2] for c in after)
+            at_edge = int(ar[3]) >= bottommost
+            room = bottommost - int(ar[1])
+        STATE["last_slack"] = room
+        if at_edge or room < NOTCH_PX + MARGIN:
+            # 再滚一格就把它顶出去了 —— 收手（这一格已经是最优）
+            STATE["notch_stop"] += 1
+            break
+        how2, sent2 = _one_notch(main, x, y, delta)
+        if not sent2:
+            break
+        STATE["notch2"] += 1
+        moved2, px2 = _wait_moved(anchors, _settle())
+        if not moved2:
+            # 第二格被吞了：不再补，第一格已经算数
+            STATE["no_repost"] += 1
+            break
+        if px2 is not None:
+            px = px2
+
+    # ---- 收尾复核：锚点最后到底在不在（只记数，不改行为）----
+    STATE["guard_checked"] += 1
+    st_end, _ar_end = _anchor_state(bg, a_el)
+    if st_end == "in":
+        STATE["guard_ok"] += 1
+    elif st_end == "gone":
+        STATE["guard_unknown"] += 1
+
+    # ---- 底部弹跳护栏：这一步到底有没有带来新内容 ----
+    # 判据用**位移**，不用卡片身份（真实卡片 name 是空的、容器子节点数滚动中会变，
+    # 身份比不出来）。到底后列表弹一下位移只有几十像素 → 判没进度。
+    if px is None or int(px) == 0:
+        # 位移读不准（锚点全被回收 / 保守判动）→ 不判进度，计数保持原样
+        pass
+    elif abs(int(px)) < MIN_PROGRESS:
+        STATE["no_prog"] += 1
+        _NOPROG[0] += 1
+        if _NOPROG[0] >= _max_noprog():
+            STATE["no_prog_stop"] += 1
+            return False, px, how
+    else:
+        _NOPROG[0] = 0
+
+    return True, px, how
+
+
+# ------------------------------------------------------------------ 挂点
+def _step_key(runner, key):
+    """替代 PageUp/PageDown 的那一步。"""
+    arm = _ARM[0] or {}
+    if key == KEY_DOWN and arm.get("done"):
+        # 这次调用已经滚动了：不再滚，防止滚过头
+        arm["swallowed"] = (arm.get("swallowed") or 0) + 1
+        STATE["swallowed"] += 1
+        return None
+    if arm.get("last_moved") is False:
+        # 上一步滚轮没反应（多半到底/到顶）：不再白等
+        arm["skipped"] = (arm.get("skipped") or 0) + 1
+        STATE["skipped"] += 1
+        return None
+    direction = -1 if key == KEY_DOWN else 1
+    t0 = time.time()
+    try:
+        if _v2_on():
+            moved, px, how = scroll_step_v2(runner, direction)
+        else:
+            moved, px, how = scroll_step(runner, -480 if key == KEY_DOWN else 480)
+    except Exception:
+        STATE["errors"] += 1
+        moved, px, how = False, None, "exc"
+    STATE["steps"] += 1
+    STATE["last_px"] = px
+    STATE["last_how"] = how
+    STATE["last_t"] = round(time.time() - t0, 3)
+    if moved:
+        STATE["moved"] += 1
+        arm["done"] = True
+        arm["moved_steps"] = (arm.get("moved_steps") or 0) + 1
+        arm["last_moved"] = True
+        arm["px"] = px
+    else:
+        STATE["not_moved"] += 1
+        arm["last_moved"] = False
+    return None
+
+
+def _wrap_press():
+    w32 = _w32()
+    if w32 is None:
+        return False
+    orig = getattr(w32, "press", None)
+    if not callable(orig) or getattr(orig, "_scrollready", False):
+        return False
+
+    def press(key, *a, **k):
+        if key in (KEY_UP, KEY_DOWN) and _CUR[0] is not None:
+            return _step_key(_CUR[0], key)
+        return orig(key, *a, **k)
+
+    press.__name__ = "press"
+    press.__doc__ = getattr(orig, "__doc__", None)
+    press._scrollready = True
+    w32.press = press
+    return True
+
+
+def _wrap_w32_guard():
+    """武装期间按掉冻结的 move_to / wheel 兜底（它会挪操作者光标、还会多滚）。"""
+    w32 = _w32()
+    if w32 is None:
+        return False
+    if getattr(w32, "_scrollready_guard", False):
+        return False
+    out = False
+    for name in ("move_to", "wheel"):
+        orig = getattr(w32, name, None)
+        if not callable(orig) or getattr(orig, "_scrollready", False):
+            continue
+
+        def make(fn_orig, nm):
+            def guarded(*a, **k):
+                if _ARM[0] is not None and not _SELF[0]:
+                    STATE["w32_blocked"] += 1
+                    return False
+                return fn_orig(*a, **k)
+
+            guarded.__name__ = nm
+            guarded.__doc__ = getattr(fn_orig, "__doc__", None)
+            guarded._scrollready = True
+            return guarded
+
+        setattr(w32, name, make(orig, name))
+        out = True
+    w32._scrollready_guard = True
+    return out
+
+
+def _wrap_scroll_by_uia():
+    """武装期间按掉冻结的 `_scroll_by_uia`（实测一次跳 15 张）。"""
+    bg = _bg()
+    if bg is None:
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        return False
+    orig = getattr(cls, "_scroll_by_uia", None)
+    if not callable(orig) or getattr(orig, "_scrollready", False):
+        return False
+
+    def _scroll_by_uia(self, *a, **k):
+        if _ARM[0] is not None:
+            STATE["uia_neutralized"] += 1
+            return False
+        return orig(self, *a, **k)
+
+    _scroll_by_uia.__name__ = "_scroll_by_uia"
+    _scroll_by_uia.__doc__ = getattr(orig, "__doc__", None)
+    _scroll_by_uia._scrollready = True
+    cls._scroll_by_uia = _scroll_by_uia
+    return True
+
+
+def _new_arm(mode):
+    return {"mode": mode, "steps": 0, "moved_steps": 0, "done": False,
+            "last_moved": None, "px": None, "overrides": 0}
+
+
+def _wrap_scroll_cards_raw():
+    bg = _bg()
+    if bg is None:
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        return False
+    orig = getattr(cls, "_scroll_cards_raw", None)
+    if not callable(orig) or getattr(orig, "_scrollready", False):
+        return False
+
+    def _scroll_cards_raw(self, before=None, post=None, anchors=None, *a, **k):
+        STATE["raw_calls"] += 1
+        loc = getattr(self, "loc", None)
+        # 喂「按键前一刻」抓的锚点：冻结的 _moved() 才看得到真位移。
+        # 抓不到就原样透传调用方的锚点（不改变原语义）。
+        mine = []
+        if loc is not None:
+            try:
+                mine = [(e, y1, y2) for (e, y1, y2, _r) in _visible(loc)]
+            except Exception:
+                mine = []
+        arm = _new_arm("one")
+        prev = (_CUR[0], _ARM[0])          # 嵌套时把外层状态留着
+        _CUR[0], _ARM[0] = self, arm
+        try:
+            ret = orig(self, before, post, mine or anchors, *a, **k)
+        finally:
+            _CUR[0], _ARM[0] = prev
+        if not ret:
+            if (arm.get("moved_steps") or 0) > 0:
+                # 我们自己的锚点确凿动了、冻结的几何指纹漏判（布局没变但人换了）→ 覆盖
+                STATE["false_overridden"] += 1
+                arm["overrides"] += 1
+                ret = True
+            else:
+                # 两边一致判没动 —— 真到底/到顶，不覆盖
+                STATE["agree_not_moved"] += 1
+        return ret
+
+    _scroll_cards_raw.__name__ = "_scroll_cards_raw"
+    _scroll_cards_raw.__doc__ = getattr(orig, "__doc__", None)
+    _scroll_cards_raw._scrollready = True
+    cls._scroll_cards_raw = _scroll_cards_raw
+    return True
+
+
+def _wrap_armed(name, counter):
+    """给 `_scroll_top` / `_scroll_back` 武装 press 钩子，控制逻辑原样不动。"""
+    bg = _bg()
+    if bg is None:
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        return False
+    orig = getattr(cls, name, None)
+    if not callable(orig) or getattr(orig, "_scrollready", False):
+        return False
+
+    def wrapped(self, *a, **k):
+        STATE[counter] += 1
+        prev = (_CUR[0], _ARM[0])          # 嵌套时把外层状态留着
+        _CUR[0], _ARM[0] = self, _new_arm("many")
+        try:
+            return orig(self, *a, **k)
+        finally:
+            _CUR[0], _ARM[0] = prev
+
+    wrapped.__name__ = name
+    wrapped.__doc__ = getattr(orig, "__doc__", None)
+    wrapped._scrollready = True
+    setattr(cls, name, wrapped)
+    return True
+
+
+def install(log=None):
+    """装补丁。开关关掉 / 已经装过 → 返回 False。"""
+    _LOG[0] = log
+    _NOPROG[0] = 0
+    if not _on("BOSS_SCROLLREADY", True):
+        _say("[滚屏就绪门] BOSS_SCROLLREADY=0，不装")
+        return False
+
+    done = []
+    if _wrap_press():
+        done.append("win32.press")
+    if _wrap_scroll_cards_raw():
+        done.append("GreetRunner._scroll_cards_raw")
+    if _wrap_armed("_scroll_top", "top_calls"):
+        done.append("GreetRunner._scroll_top")
+    if _wrap_armed("_scroll_back", "back_calls"):
+        done.append("GreetRunner._scroll_back")
+    if not done:
+        _say("[滚屏就绪门] 什么都没挂上")
+        return False
+    if _v2_on():
+        if _wrap_scroll_by_uia():
+            done.append("GreetRunner._scroll_by_uia（武装期间按掉）")
+        if _wrap_w32_guard():
+            done.append("win32.move_to/wheel（武装期间按掉）")
+
+    if _v2_on():
+        _say("[滚屏就绪门] 已装（v2 闭环）：%s —— 实机确证冻结那几条滚屏路"
+             "（PageDown / _scroll_by_uia / move_to+wheel）在当前客户端版本上不动，"
+             "唯一能动的是「给可见卡片 ListItem.set_focus() + 滚轮」。现在把 "
+             "PageUp/PageDown 换成闭环滚轮：occlguard.ensure → set_foreground → "
+             "中间那张可见卡 set_focus → **一次只发一格**（实测 600px）→ 等列表真重渲染、"
+             "量出真实位移 → 滚前最靠边那张卡还留在视口里、且余量 "
+             "≥600+40px 才发第二格 → 护栏：直接重读锚点元素自己的矩形，"
+             "滚出可见范围就补一格反向滚轮拉回来，元素被回收读不到就不瞎补。"
+             "一格没反应立刻收手不重发；武装期间冻结的 _scroll_by_uia（会跳 15 张）"
+             "和 move_to/wheel 兜底（会挪光标）全部按掉；冻结指纹漏判时只要我们自己的"
+             "锚点确凿动了就覆盖，两边都判没动（真到底）不覆盖；连续 %d 步位移都小于 "
+             "%dpx 就判到底收手（防底部弹跳无限刷）。"
+             "BOSS_SCROLLREADY_V2=0 退回 v1（写死两格、不做护栏）；"
+             "BOSS_SCROLLREADY=0 整个不装；BOSS_SCROLLREADY_POST=0 退到物理滚轮；"
+             "BOSS_SCROLLREADY_MAX_NOTCH（默认 2，别调 3）、"
+             "BOSS_SCROLLREADY_SETTLE（默认 3.5 秒）、"
+             "BOSS_SCROLLREADY_NOPROG（默认 3）可调。"
+             % ("、".join(done), _max_noprog(), MIN_PROGRESS))
+    else:
+        _say("[滚屏就绪门] 已装（v1 写死两格）：%s —— 实机确证冻结那几条滚屏路"
+             "（PageDown / _scroll_by_uia / move_to+wheel）在当前客户端版本上不动，"
+             "只有「给可见卡片 ListItem.set_focus() + 滚轮」能动。现在把 "
+             "PageUp/PageDown 换成一步滚轮（写死 %d 格 = 约 %dpx），"
+             "一步之后就不再按，防滚过头。BOSS_SCROLLREADY_V2=1 换回闭环步长。"
+             % ("、".join(done), _times(), _times() * NOTCH_PX))
+    return True

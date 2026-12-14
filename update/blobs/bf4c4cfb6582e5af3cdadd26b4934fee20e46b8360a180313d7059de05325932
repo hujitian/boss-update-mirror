@@ -1,0 +1,1687 @@
+# -*- coding: utf-8 -*-
+"""profpick —— 2026-12-01 新 BOSS：「专业」改成弹层选择器（最多 5 个，只用于当前职位）。
+
+旧版「专业」是抽屉里的小节，filter_ui.pick 直接点芯片；新版抽屉里只剩
+「不限」+「修改筛选专业 >」，点开是居中弹层：
+    左栏 14 个门类（文史哲类 / 体育学 / 语言学 / 服务类 / 公安类 / 军事学 /
+    经管类 / 法学 / 教育学 / 理学 / 工学 / 农学 / 医学 / 艺术学）
+    右栏 该门类下的专业类（工学一屏就摆得下 30 多个，滚都不用滚）
+    底部 已选芯片（每个右边挂一个 ×）+ 取消 / 确定
+    选第 6 个 → 「最多选择5个专业」
+不接这个弹层，方案里写的专业一条都设不上（旧逻辑只会去抽屉里找芯片文字，
+现在那里只有「不限」和「修改筛选专业」，于是被当成「界面上没这一项」静默跳过）。
+
+接法（只碰筛选弹层，不碰打招呼、不保存任何东西）：
+    apply_spec 开始   → 记下 spec['专业']，打开 PENDING
+    pick('专业', x)   → 只记账、返回 True，不点抽屉芯片（旧 UI 自动退回原逻辑）
+    clear_all         → PENDING 重新置为「没设过」（清除会把专业一起带走）
+    confirm 之前      → 一次性在弹层里对齐专业：多的删、少的加，再点弹层「确定」
+
+实测证据（2026-12-01 23:5x 本机 2K / 150%）：
+    点「工学」后「机械类」在 (1777,461)；已选 5 个时点第 6 个 → UIA 出现
+    Text「最多选择5个专业」，选择不变；点「取消」后抽屉里 5 个芯片原样。
+    芯片的 × 是 19x19 的无名 Text，位置 = 芯片右边 +11px。
+
+门类映射第一次靠现场扫描（最多 14 次点击），学到后存 logs/专业门类.json。
+开关：BOSS_PROFPICK=0 关。
+
+2026-12-02 修（勾 16 认 12）：`filter_ui.apply_spec` 点确定调的是
+`confirm_ex(main, log=log)`，而这里原来只包了 `confirm`（它本身只是个壳），
+于是专业弹层一次都没执行。现在挂 `confirm_ex`，`confirm` 链路照旧兼容。
+
+2026-12-02 第二修（可以选很多类）：界面允许勾很多（majorcat.UI_MAX_MAJORS=30），
+进这里先截前 5 个再交给 apply_spec —— BOSS 弹层一次只收 5 个；截掉的不算
+「勾中」，所以不会再把整轮筛选卡停。其余名字仍留在方案里。
+"""
+import ctypes
+import json
+import os
+import re
+import threading
+import time
+
+from . import filter_ui as fu
+
+MARK = '[筛选] 专业'
+# 2026-12-02 按真机 UIA dump 校正：语言类（不是「语言学」），并按弹层实际顺序。
+CATS = ('文史哲类', '体育学', '语言类', '服务类', '公安类', '军事学',
+        '经管类', '法学', '教育学', '理学', '工学', '农学', '医学', '艺术学')
+# 2026-12-03：操作者明确「主要看理工科，文科一般无所谓」。找不到门类时
+# 先把工学/理学/医学点一遍，别再从文史哲类开始白扫。
+STEM_CATS = ('工学', '理学', '医学')
+UNSET = ('不限', '全部', '不限 ', '')
+MAX_MAJORS = 5          # BOSS 弹层的硬上限
+
+# 弹层网格里的显示名 和 选中后芯片上的名字不一样（2026-12-01 真机实测）：
+#   经管类网格里是「管理工程类」，点完变成芯片「管理科学与工程类」。
+# 拿配置里的芯片名去找网格会永远找不到 —— 这里列别名，点的时候两个都试。
+# 2026-12-02 补：安全/汉语/外国文学/新闻传播/马克思 也有长短名差异，
+# 老方案里存的是长名时，这里要能落到弹层里的短名。
+ALIASES = {
+    '管理科学与工程类': ('管理工程类',),
+    '安全科学与工程类': ('安全科学类',),
+    '汉语文学类': ('中国语言文学类',),
+    '外国文学类': ('外国语言文学类',),
+    '新闻传播类': ('新闻传播学类',),
+    '马克思类': ('马克思主义理论类',),
+    # 2026-12-02 实测：抽屉里的快捷芯片写「电气电力类」，弹层工学网格里是
+    # 「电力电气类」；方案里两种写法都见过，两个都试，别因为顺序反了就设不上。
+    '电力电气类': ('电气电力类',),
+    '电气电力类': ('电力电气类',),
+}
+
+_CANON = {}
+for _k, _al in ALIASES.items():
+    _CANON[_k] = _k
+    for _n in _al:
+        _CANON[_n] = _k
+
+_LOCK = threading.RLock()
+ST = {'names': None, 'applied': False, 'dry': False, 'mode': None}
+LAST = {'ok': None, 'why': '', 'got': [], 'dropped': [],
+        'req': [], 'epoch': 0, 'mode': None}
+
+_CACHE = {}
+_CACHE_LOADED = False
+_LAST_CAT = [None]          # 上一条专业落在哪个门类：下一条先试它（同一批专业常在同一门类）
+# 窗口顶/底（屏幕坐标）。2026-12-03：原来 _grid/_cat/_grid_box 里写的
+# 140/120/150/1200/1250 都是 2K 全屏的绝对 y；窗口一挪、换 1080/720 屏，
+# 门类和网格就被裁掉，表现为「专业选不上、其他专业也点不了」。
+_WIN = {'top': 0, 'bottom': 1 << 20}
+
+
+def _cat_names():
+    """门类名单：硬编码 14 个 + 客户端扫到的目录 + 学过的缓存里出现过的。
+
+    2026-12-03：BOSS 改版/加门类（或某个门类改名字）时，只认硬编码名单会
+    认不出弹层（`_cats` 返回空 → 「点了修改筛选专业但弹层没认出来」）。
+    这里用「硬编码 ∪ 客户端目录 ∪ 专业门类.json 的值」兜底，名字不写死。
+    """
+    out = list(CATS)
+    try:
+        from . import majorcat as _mc
+        cat, _src = _mc.load(_appdir())
+        for c in cat:
+            if c and c not in out:
+                out.append(c)
+    except Exception:
+        pass
+    try:
+        for c in _load_cache().values():
+            if c and c not in out:
+                out.append(c)
+    except Exception:
+        pass
+    return out
+
+
+def _win_tb(main):
+    """主窗 (top, bottom)；读不到返回 None。"""
+    try:
+        r = fu._win32.window_normal_rect(main)
+        if r:
+            return int(r[1]), int(r[3])
+    except Exception:
+        pass
+    try:
+        rr = fu.wintypes.RECT()
+        if fu.user32.GetWindowRect(int(main), ctypes.byref(rr)):
+            return int(rr.top), int(rr.bottom)
+    except Exception:
+        pass
+    return None
+
+
+def _log(log, msg):
+    try:
+        log('%s %s' % (MARK, msg))
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------------ 基础读取
+def _appdir():
+    try:
+        return os.path.dirname(os.path.dirname(os.path.abspath(fu.__file__)))
+    except Exception:
+        return os.environ.get('BOSS_APPDIR') or os.getcwd()
+
+
+def _cache_path():
+    return os.path.join(_appdir(), 'logs', '专业门类.json')
+
+
+def _load_cache():
+    global _CACHE, _CACHE_LOADED
+    if _CACHE_LOADED:
+        return _CACHE
+    _CACHE_LOADED = True
+    try:
+        with open(_cache_path(), encoding='utf-8') as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            _CACHE = {str(k): str(v) for k, v in d.items()}
+    except Exception:
+        _CACHE = {}
+    return _CACHE
+
+
+def _save_cache():
+    try:
+        p = _cache_path()
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p + '.tmp', 'w', encoding='utf-8') as f:
+            json.dump(_CACHE, f, ensure_ascii=False, indent=1)
+        os.replace(p + '.tmp', p)
+    except Exception:
+        pass
+
+
+def _norm(n):
+    """芯片名归一：长名/短名算同一条（新版芯片用网格里的短名）。"""
+    n = str(n).strip()
+    return _CANON.get(n, n)
+
+
+def _alias_group(name):
+    """name 及同一组的网格名/芯片名，按出现顺序去重。"""
+    out = [str(name).strip()]
+    for k, al in ALIASES.items():
+        if name == k or name in al:
+            for x in (k,) + tuple(al):
+                if x not in out:
+                    out.append(x)
+    return out
+
+
+def _glyph(name):
+    try:
+        if fu._is_glyph(name):
+            return True
+    except Exception:
+        pass
+    return all(ord(ch) >= 0xE000 or not ch.strip() for ch in name)
+
+
+# 2026-12-07：真专业名一定带汉字。弹层底下的候选人卡片会漏出「19」「26」「2014.09」
+# 这类纯数字/日期，正好和已选芯片同一条 y 带、又各自挂着一个 × 字形，把 _chips 的
+# 几何闸全骗过去（实测读回 ['19','26']，majorcommit 的「确定后复核」因此永远失败，
+# 弹层不关 → 外层「确定」点在弹层按钮上 → 抽屉不关 → 一轮 519.8 秒）。
+# 这条只放行「至少一个汉字」的文本，不改任何词表/阈值/判定。
+_CJK = re.compile(r'[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]')
+
+
+def _has_cjk(name):
+    return bool(_CJK.search(str(name or '')))
+
+
+# 2026-12-13：名字形状判据（「以类结尾」）会把语言类的英语/日语/法语整类
+# 挡掉。这里加一道「专业目录里真的出现过」的判据：目录里有就是专业，查不到
+# 才退回名字形状。目录读不到 = 空集合（不影响老行为）。
+_CAT_KNOWN = {'loaded': False, 'names': set()}
+
+
+def _catalog_known(name):
+    if not _CAT_KNOWN['loaded']:
+        _CAT_KNOWN['loaded'] = True
+        try:
+            from . import majorcat as _mc
+            cat, _src = _mc.load(_appdir())
+            _CAT_KNOWN['names'] = set(_mc._norm(s) for s in _mc.all_subs(cat))
+        except Exception:
+            _CAT_KNOWN['names'] = set()
+    return _norm(name) in _CAT_KNOWN['names']
+
+
+# 网格里永远不会出现的词（弹层自己的按钮/标签 + 抽屉每个小节开头的「不限」）。
+# 「不限」必须排掉：它固定在 x=1187（网格首列 1214 左边），是抽屉行的锚。
+_GRID_SKIP = frozenset(('取消', '确定', '清除', '修改筛选专业', '不限', '筛选',
+                        '最多选择5个专业', '已选'))
+
+
+def _nodes(main, limit=12, keep_empty=False):
+    tb = _win_tb(main)
+    if tb:
+        _WIN['top'], _WIN['bottom'] = tb
+    root = fu.uia.find_window(main)
+    out = []
+    for e in fu._walk(root, 0, limit):
+        try:
+            nm = (e.name or '').strip()
+            r = e.rect
+        except Exception:
+            continue
+        if r[2] - r[0] <= 0 or r[3] - r[1] <= 0:
+            continue
+        if not nm and not keep_empty:
+            continue
+        out.append((nm.replace('\n', ' '), tuple(r), e))
+    return out
+
+
+def _btn_pair(nodes):
+    """弹层底部那对「取消 / 确定」（同一排、左右相邻）。
+
+    2026-12-02：原来写死 r[1] > 900 才认按钮 —— 那是 2K 的坐标；1K 虚拟机
+    （1280x720）上弹层按钮在 y≈620，整条专业链路会被判成「弹层没出来」。
+    现在只看「取消+确定 成对、同一排、左右相邻」，位置随分辨率走。
+    """
+    cands = []
+    for n, r, e in nodes:
+        if n not in ('取消', '确定') or r[2] - r[0] < 40:
+            continue
+        cands.append((n, r, e))
+    pairs = []
+    for n1, r1, e1 in cands:
+        if n1 != '取消':
+            continue
+        for n2, r2, e2 in cands:
+            if n2 != '确定':
+                continue
+            cy1 = (r1[1] + r1[3]) / 2.0
+            cy2 = (r2[1] + r2[3]) / 2.0
+            if abs(cy1 - cy2) > 10:
+                continue
+            gap = r2[0] - r1[2]
+            if -10 <= gap <= 300:
+                pairs.append((r1, r2, e1, e2))
+    if not pairs:
+        return None
+    # 弹层盖在抽屉上，取最下面那一对（抽屉那边只有一个小的「确定」，
+    # 没有成对的，不会被选中）
+    return max(pairs, key=lambda p: p[0][1])
+
+
+def _btns(nodes):
+    """弹层底部按钮（取消 / 确定）：[(名字, rect)]。"""
+    p = _btn_pair(nodes)
+    if not p:
+        return []
+    return [('取消', p[0]), ('确定', p[1])]
+
+
+def _picker_open(nodes):
+    return bool(_cats(nodes)) and bool(_btns(nodes))
+
+
+def _cats(nodes):
+    """弹层左栏门类：只认按钮上方、按钮左边、且贴着最左那一列的文字。
+
+    2026-12-03：弹层后面的简历里也有「法学」「医学」之类的词，原来直接拿
+    name in CATS 会把它的 x 算进 _cat_xmax（本次实测被推到 2011），网格左边
+    界越过整个弹层，专业类全都“找不到”。真门类都在同一左列（x=1016），
+    以最左那个为锚，只留 x 相差 120px 以内的。
+    """
+    p = _btn_pair(nodes)
+    y_lim = ((p[1][1] + p[1][3]) / 2.0) if p else _WIN['bottom']
+    x_lim = p[0][0] if p else (1 << 30)
+    names = set(_cat_names())
+    raw = [(n, r) for n, r, _e in nodes
+           if n in names and r[0] < x_lim and r[1] < y_lim]
+    if not raw:
+        return []
+    x0 = min(r[0] for _n, r in raw)
+    return [(n, r) for n, r in raw if r[0] <= x0 + 120]
+
+
+def _cat_xmax(nodes):
+    xs = [r[2] for _n, r in _cats(nodes) if r[2] - r[0] > 0]
+    return max(xs) if xs else 0
+
+
+def _popup_box(nodes):
+    """弹层内容区 (x0, y0, y1)，按当前画面算，不写死屏幕坐标。
+
+    x0 = 门类列右边 + 30（网格左界）
+    y0 = 门类第一行上沿 - 8（弹层内容顶）
+    y1 = 底部「取消/确定」上沿 - 6（弹层内容底）
+    认不出返回 None（调用方退回窗口坐标）。
+    """
+    cats = _cats(nodes)
+    p = _btn_pair(nodes)
+    if not cats or not p:
+        return None
+    x0 = max(r[2] for _n, r in cats) + 30
+    y0 = min(r[1] for _n, r in cats) - 8
+    y1 = min(p[0][1], p[1][1]) - 6
+    if x0 >= p[0][0] or y1 <= y0:
+        return None
+    return (x0, y0, y1)
+
+
+def _chips(nodes):
+    """弹层底部已选芯片 [(名字, rect)]，按 x 排序。"""
+    p = _btn_pair(nodes)
+    if not p:
+        return None
+    btn_left = p[0][0]
+    by = (p[1][1] + p[1][3]) / 2.0
+    # 芯片行和按钮同一排（2K 上差 ~15px）；按按钮高度给容差，别写死 42
+    tol = max(18.0, min(60.0, (p[0][3] - p[0][1]) * 0.9))
+    # 左边界跟着弹层走（门类那栏的左沿），不能写死 btn_left-1100：
+    # 1K 下 -1100 会伸到窗口外面，把抽屉后面的「热搜牛人推荐」当芯片读进来。
+    cat_left = min([r[0] for n, r, _e in nodes if n in set(_cat_names())]
+                   or [btn_left - 900])
+    # 2026-12-03：弹层后面的简历文字（年份/公司/学校）和芯片同一排、x 也在
+    # 弹层范围里，光按 y 带取会把「2014.09 / 中银 / 浙江万里学院」当成芯片，
+    # 专业永远“对不上”。真芯片右边一定挂着一个 × 字形（19px 的无名 Text），
+    # 背景文字没有 —— 只认有 × 的。
+    glyphs = [(r[0], r[1]) for n, r, _e in nodes if _glyph(n)]
+    out = []
+    for n, r, _e in nodes:
+        cy = r[1] + (r[3] - r[1]) / 2.0
+        if abs(cy - by) > tol:
+            continue
+        if r[0] < cat_left - 20 or r[2] > btn_left - 10:
+            continue
+        if n in ('取消', '确定', '清除') or _glyph(n):
+            continue
+        if n.startswith('*') or len(n) > 12:      # 底部免责声明那一行也在这条 y 上
+            continue
+        if len(n) <= 1:
+            continue
+        # 2026-12-07 实测（probe\_s3_dump_log.txt）：弹层底下的候选人卡片有一行
+        # 「19 / 26 / 41 …」这种数字（年龄/年限），每个右边也挂着一个 19px 的
+        # 1 字小文本 —— 「右边必须有 ×」那道闸被它骗过去了，_chips 读回的是
+        # ['19','26'] 而不是真的已选专业。真专业名一定是汉字，这里只放行
+        # 「至少含一个汉字」的文本，把纯数字/纯拉丁/日期一律挡掉。
+        if not _has_cjk(n):
+            continue
+        if not any(abs(gy - r[1]) < 8 and abs(gx - (r[2] + 11)) < 16
+                   for gx, gy in glyphs):
+            continue
+        out.append((n, r))
+    # 2026-12-07：原来取「最上面那一行」（min），实测恰好选错 —— 候选人卡片
+    # 那一行（y=1358）比真芯片行（y=1388）更靠上，min 永远拿到卡片文字。
+    # 真芯片行是**最靠近底部按钮那一排**，改成取 max（最下面那一行）。
+    if out:
+        y0 = max(r[1] for _n, r in out)
+        out = [(n, r) for n, r in out if abs(r[1] - y0) <= 4]
+    out.sort(key=lambda t: t[1][0])
+    return out
+
+
+def _grid_cols(nodes):
+    """弹层右栏网格的列 x（升序）；认不出返回 None。
+
+    2026-12-07 新增。网格列不写死坐标，按当前画面算。
+    2026-12-07 重写判据（原来那条「弹层框内最上面那一行的 x，相邻间距 >= 150」
+    是**坏的**，实测把工学门类 33 个专业砍到只剩 1 个）：
+
+    实测现场（probe\\_tree_diag_log.txt，2560x1600@150%）：
+      真网格列 1214 / 1509 / 1777 / 2045，行 y = 323,389,455,521,587,653,719,785,851（pitch 66）
+      抽屉背景简历文字 x = 1267/1330/1495/1732/1844/1669/1739…，**和网格项落在同一批 y 上**
+    旧判据在最上面那一行里按「相邻间距 >= 150」挑列，抽屉的 1495（距 1214 = 281）
+    和 1732（距 1495 = 237）都过闸，于是**真列 1509（距 1495 只差 14）和 1777
+    （距 1732 差 45）被挤掉**。随后 _grid_all 的「整行必须全落在列上」把含
+    第 2/3 列的行整行丢弃 —— 33 个专业只剩第一列最后一个「自动化类」。
+
+    新判据（三关，都只看几何，不看名字形状）：
+      ① 列对齐：一个 x 是候选列 ⇔ 它出现过的行 y 构成**等差数列**（差 >= 20px）。
+         真列 1214 的 y 差分全是 66；抽屉 1495 的差分是 39/217/39/237/…，直接出局。
+         注意这一关**不够**：抽屉文字的 x 归并（±3）后常出现「恰好两个 y」的巧合
+         （实测 1409@537 + 1412@606 归并成差 69；1564@606 + 1566@1034 归并成差 428），
+         两个点永远「等差」。所以必须再过 ②。
+      ② 行对齐：候选列之间**共行 >= 2** 才算连边，取**最大连通分量**。
+         真列两两共行 8~9 次，连成一个 4 节点分量；抽屉的 1648{618,894} 和
+         1739{362,618} 各自只和别个共 1 行，是孤立点，进不来。
+      ③ 间距闸：分量内相邻列间距 >= 150px（实测 295/268/268）。
+         抽屉里 (2077,517,2215,566) 这类块 y 差分恰好 276（过得了 ①），
+         但它和谁都不共行，② 就把它挡在外面；间距闸是最后一道保险。
+    三关都过不了（门类只有 1 行、每列只有 1 个专业）时退回「只认以『类』结尾的
+    x 当列」这条老兜底；再认不出就返回 None，调用方按「门类没切过去」重试并写日志，
+    **绝不乱点**。
+    """
+    box = _popup_box(nodes)
+    x0 = box[0] if box else _cat_xmax(nodes) + 30
+    y0 = box[1] if box else _WIN['top'] + 120
+    y1 = box[2] if box else _WIN['bottom']
+    skip = set(_cat_names()) | _GRID_SKIP
+
+    # x -> 它出现过的行 y；y -> 那一行上出现过的 x。坐标按 ±3 归并。
+    col_ys = {}
+    row_xs = {}
+    for n, r, _e in nodes:
+        if not n or n in skip or _glyph(n):
+            continue
+        if r[0] <= x0 or not (y0 < r[1] < y1):
+            continue
+        xi, yi = int(r[0]), int(r[1])
+        kx = next((k for k in col_ys if abs(k - xi) <= 3), xi)
+        ky = next((k for k in row_xs if abs(k - yi) <= 3), yi)
+        col_ys.setdefault(kx, set()).add(ky)
+        row_xs.setdefault(ky, set()).add(kx)
+
+    def _even(ys):
+        """行 y 近似等差：间距 >= 20 且最大最小间距差 <= 6px。
+
+        2026-12-08 实机（窗口化 1280x814，工学 10 行）：
+          真列 x=795 的 y = 319,363,407,451,495,539,585,627,671
+          差分 = 44,44,44,44,44,46,42,44 —— 文字基线因字形高度差 1~3px，
+          原来要求「所有差分完全相等」，把整片工学网格判成非等差 → 列认不出
+          → _grid_all 返回空 → 33 个专业一个都「加不上」（文史哲类只有 3 行、
+          差分恰好全 44，才碰巧能过，所以之前看起来时好时坏）。
+        容差 6px 仍然挡得住抽屉文字：x=894 的差分 26,26,25,104…（跨度 79）、
+          x=951 的 26,26,129…（跨度 103）都过不了这一关。
+        """
+        if len(ys) < 2:
+            return False
+        ys = sorted(ys)
+        ds = [ys[i + 1] - ys[i] for i in range(len(ys) - 1)]
+        if min(ds) < 20:
+            return False
+        # 允许最多 1 个离群间距：某个专业名换行/行高异常时会多出 1 个
+        # ~88px 的差分（医学 1170 列实测），整列不该因此报废。
+        # 抽屉文字列通常有 >=2 个离群（x=894 的 104/92、x=951 的 129/66），
+        # 仍然过不了这一关。
+        s = sorted(ds)
+        med = s[len(s) // 2]
+        far = sum(1 for d in ds if abs(d - med) > 6)
+        return far <= 1
+
+    solid = sorted(x for x, ys in col_ys.items() if _even(ys))
+    # ② 共行 >= 2 连边，取最大连通分量
+    adj = {x: set() for x in solid}
+    for i, x in enumerate(solid):
+        for x2 in solid[i + 1:]:
+            if len(col_ys[x] & col_ys[x2]) >= 2:
+                adj[x].add(x2)
+                adj[x2].add(x)
+    best = []
+    seen = set()
+    for x in solid:
+        if x in seen:
+            continue
+        comp = []
+        stack = [x]
+        seen.add(x)
+        while stack:
+            c = stack.pop()
+            comp.append(c)
+            for nb in adj[c]:
+                if nb not in seen:
+                    seen.add(nb)
+                    stack.append(nb)
+        if len(comp) > len(best):
+            best = comp
+    if len(best) >= 2:
+        cols = sorted(best)
+        out = [cols[0]]
+        for x in cols[1:]:
+            if x - out[-1] >= 150:
+                out.append(x)
+        return out
+
+    if len(best) == 1:
+        # 2026-12-13：窗口化/窄屏下网格可能只有**一列**（实测 1280x814 的
+        # 工学是单列多行）。单列没有「共行」可比，但 _even 已证明它的行 y
+        # 是等差（>=3 行），这正是网格列的特征；抽屉文字列过不了 _even。
+        ys = sorted(col_ys.get(best[0], ()))
+        if len(ys) >= 3:
+            return [best[0]]
+
+    # 兜底：门类只有 1 行（每列只有 1 个专业），等差/共行都无从下手。
+    # 这时只认「最上面一行里以『类』结尾的 x」—— 抽屉背景文字过不了这一关。
+    # 宁可这一门类读 0（调用方会重试并写日志），也不把抽屉文字当专业记进目录。
+    top = None
+    for n, r, _e in nodes:
+        if not n or n in skip or _glyph(n):
+            continue
+        if r[0] <= x0 or not (y0 < r[1] < y1):
+            continue
+        if top is None or r[1] < top:
+            top = r[1]
+    if top is None:
+        return None
+    xs = sorted({int(r[0]) for n, r, _e in nodes
+                 if n and n not in skip and not _glyph(n)
+                 and r[0] > x0 and y0 < r[1] < y1
+                 and abs(r[1] - top) <= 3
+                 and (n.endswith('类') or _catalog_known(n))})
+    if not xs:
+        return None
+    out = [xs[0]]
+    for x in xs[1:]:
+        if x - out[-1] >= 150:
+            out.append(x)
+    return out
+
+
+def _grid_all(nodes):
+    """当前门类网格里所有可见专业类 [(名字, rect)]，读序（行优先）。
+
+    2026-12-07 重写（原来三条判据各写各的，这里统一成一条）。
+
+    旧判据是「名字以『类』结尾」，2026-12-07 实测把**语言类整个门类清空** ——
+    语言类的专业类是 英语/日语/法语… 这种 2~4 字的语言名，一个都不带「类」。
+    而且 _grid / _grid_items / majorcat._grid_names 用的都是同一条，等于
+    语言类的专业在弹层里**永远读不到、永远点不中**。
+
+    现在只认几何，不认名字形状：
+      1) 列 = _grid_cols()（等差 + 行对齐两关，见它自己的说明）；
+      2) 网格项 = 弹层框内**落在网格列上**的节点。抽屉内容行（简历文字/公司/
+         学校）的 x 不在列上，一律不收 —— 它们和网格项落在同一批 y 上，
+         所以不能按「整行全在列上」来判行（那样会把真网格行整行丢掉）；
+      3) 名字再过一道常识闸：<=14 字、不含数字和小数点、不是按钮词/门类名/字形；
+      4) 1 行 × 1 列这种形状分不清「只有 1 个专业」和「抽屉里一个孤零零的文字
+         节点」，此时退回「名字以『类』结尾」当决胜局，不过关就整屏读 0。
+    认不出网格列返回 []，调用方按「门类没切过去」处理，**绝不乱点**。
+    """
+    cols = _grid_cols(nodes)
+    if not cols:
+        return []
+    box = _popup_box(nodes)
+    x0 = box[0] if box else _cat_xmax(nodes) + 30
+    y0 = box[1] if box else _WIN['top'] + 120
+    y1 = box[2] if box else _WIN['bottom']
+    skip = set(_cat_names()) | _GRID_SKIP
+    glyphs = [(r[0], r[1]) for n, r, _e in nodes if _glyph(n)]
+
+    def _on_col(r):
+        return any(abs(r[0] - c) <= 3 for c in cols)
+
+    rows = {}
+    for n, r, _e in nodes:
+        if not n or n in skip or _glyph(n):
+            continue
+        if r[0] <= x0 or not (y0 < r[1] < y1):
+            continue
+        # 2026-12-07：这里原来是「先把该行所有节点收进来，再要求整行都落在
+        # 网格列上」。实测抽屉背景的简历文字和网格项**落在同一批 y 上**
+        # （y=323 这一行里既有真列 1214/1509/1777/2045，也有抽屉的 1495/1732/
+        # 1844），于是「整行全在列上」永远不成立，工学 33 个专业整行整行地被丢。
+        # 改成「只收落在网格列上的节点」—— 列由 _grid_cols 的等差+行对齐两关
+        # 保证认得准，认不准它会返回 None，这里直接读 0，不会乱点。
+        if not _on_col(r):
+            continue
+        # 右边挂 × 字形 = 这一项已经是「已选」状态，点它会取消选中，不能算候选
+        if any(abs(gy - r[1]) < 8 and abs(gx - (r[2] + 11)) < 16
+               for gx, gy in glyphs):
+            continue
+        rows.setdefault(int(r[1]), []).append((n, r))
+    out = []
+    kept = 0
+    for y in sorted(rows):
+        items = rows[y]
+        kept += 1
+        for n, r in sorted(items, key=lambda t: t[1][0]):
+            if not _plausible_major(n):
+                continue
+            out.append((n, r))
+    # 1 行 × 1 列：几何上分不清「这个门类只有 1 个专业」和「抽屉里孤零零一个
+    # 文字节点刚好落在这一行」。这种形状下退回名字当决胜局 —— 真专业几乎必然
+    # 以「类」结尾，抽屉里的简历文字不会。宁可这一门类读 0（调用方会重试并
+    # 在日志里报出来），也不能把抽屉文字当专业记进目录。
+    if kept == 1 and len(cols) == 1 and out and not out[0][0].endswith('类') \
+            and not _catalog_known(out[0][0]):
+        return []
+    return out
+
+
+def _plausible_major(name):
+    """名字常识闸：网格里不会有数字/小数点（那是抽屉后面的简历年份）。"""
+    if not name or len(name) > 14:
+        return False
+    for ch in name:
+        if ch.isdigit() or ch in '.·%/':
+            return False
+    return True
+
+
+def _grid(nodes, name):
+    """右栏网格里名为 name 的那一项的 rect；不在当前屏返回 None。
+
+    2026-12-07：判据统一到 _grid_all（纯几何），不再用「名字以『类』结尾」。
+    原来那条判据让语言类的专业（英语/日语/…）永远点不中；原来那条
+    「极窄窗口没有列频次就退回只认名字」的兜底会点到弹层底下被盖住的
+    抽屉芯片，现在一律不点 —— 认不出网格列就返回 None，交给调用方重试。
+    """
+    for n, r in _grid_all(nodes):
+        if n == name:
+            return r
+    return None
+
+
+def _grid_loose(nodes, name):
+    """按名字在弹层内容框里直接找专业项（稀疏网格列认不准时兜底）。
+
+    2026-12-14 实机：军事学只有 1 个专业，`_grid_cols` 认不出单列，
+    把抽屉里的「今日活跃」「马克思类」当成网格项，真正的「军事学类」
+    反而读不到 —— 设置侧报「门类都点过了也加不上」。
+    几何列判据只在 >=2 项时可靠；这里按精确名字兜底，点完照样由
+    `_added` 核对，点偏了不算成功。
+    """
+    box = _popup_box(nodes)
+    x0 = box[0] if box else _cat_xmax(nodes) + 30
+    y0 = box[1] if box else _WIN['top'] + 120
+    y1 = box[2] if box else _WIN['bottom']
+    cats = set(_cat_names())
+    want = _norm(name)
+    hit = None
+    for n, r, _e in nodes:
+        if not n or n in cats or _glyph(n) or _norm(n) != want:
+            continue
+        if r[0] <= x0 or not (y0 < r[1] < y1):
+            continue
+        if hit is None or r[1] < hit[1]:
+            hit = r
+    return hit
+
+
+def _cat(nodes, name):
+    for n, r in _cats(nodes):
+        if n == name:
+            return r
+    return None
+
+
+def _label_rect(nodes):
+    """抽屉里「专业」那一行的标签矩形；没有返回 None。"""
+    for n, r, _e in nodes:
+        if n == '专业':
+            return r
+    return None
+
+
+def _row_tol(r, base=22):
+    """同一排的纵向容差：跟着行高走，150% 缩放下 22px 太紧。
+
+    2026-12-04：2520x1680@150% 那台行高 ~40px，「专业」标签和「修改筛选专业」
+    按钮顶边差 30 多像素，写死 22 会认成不同排，整条专业判没找到。
+
+    2026-12-07（离线 test_findedit_offline.py）：光「跟着行高走」还不够 ——
+    按钮自己的高度只有 22px，容差算出来还是 26，而那台机器上标签中心和按钮
+    中心实测差 29px，仍然认成不同排；抽屉里一旦出现第二个同名按钮（历史节点
+    / 别的小节）就会挑错。现在给一个 45px 的下限：抽屉行距实测 ~70px，
+    45 < 70/2 不会串到隔壁排，又能盖住 30 多像素的错位。
+    """
+    try:
+        h = float(r[3]) - float(r[1])
+    except Exception:
+        h = 0.0
+    return max(base, 45, int(round(h * 1.2)))
+
+
+def _edit_btn(nodes):
+    """「修改筛选专业」；优先取和「专业」标签同一排的那个。
+
+    2026-12-07：原来「同一排」是「容差内**第一个**」，现在改成「容差内**离标签
+    最近**的那个」—— 两个候选都在容差里时，离「专业」标签近的才是这一行的。
+    """
+    lab = _label_rect(nodes)
+    cand = [(n, r) for n, r, _e in nodes if n.startswith('修改筛选专业')]
+    if not cand:
+        return None
+    if lab is not None:
+        ly = (lab[1] + lab[3]) / 2.0
+        tol = _row_tol(lab)
+        near = [r for _n, r in cand
+                if abs((r[1] + r[3]) / 2.0 - ly) <= tol]
+        if near:
+            return min(near, key=lambda r: abs((r[1] + r[3]) / 2.0 - ly))
+    return cand[0][1]
+
+
+def _tree_fp(nodes):
+    """抽屉内容指纹：名字 + 粗量化后的左上角。用来判「滚不动了 = 到底了」。
+
+    量化到 4px —— 矩形偶尔会抖 1px，不量化会把「到底」误判成「还在滚」，
+    于是白滚到底再弹回来。空名字的节点不参与（它们数量多、又不稳定）。
+    """
+    return tuple(sorted((n, r[1] // 4, r[0] // 4)
+                        for n, r, _e in nodes if n))
+
+
+def _find_edit(main, tries=4, max_pages=40, max_notches=60):
+    """找「修改筛选专业」，找不到就把抽屉往回顶/往下翻再找。
+
+    2026-12-03：抽屉里小节很多，专业那一行可能被滚到视口外（不同岗位、
+    窗口高矮不同，位置就不一样），UIA 里根本没有这条文字，原来直接判
+    「抽屉里没找到」整条专业放弃。现在先回顶，再一屏一屏往下找。
+    找到后保持当时位置（弹层打开后不需要抽屉位置）。
+
+    2026-12-07（离线扫描 probe\\test_findedit_offline.py）：原来这套是
+    **固定预算** —— 粗翻 tries(4) 屏 + 慢翻 10 格，加起来只能探到抽屉内容
+    ~4500px 深；再深就返回 None，专业设不上、整岗停批。实测抽屉里有两列小节
+    （x=646 的「期望」和 x=1001 的年龄/院校/专业/性别/求职状态），哪个岗位勾的
+    条件多、专业那一行就往下掉，深度不是固定的。
+
+    现在改成「滚到抽屉真的不动了为止」：
+      ① 当前屏 → ② 回顶 → ③ 一屏一屏往下（每屏 3 格），直到内容指纹不再变化
+        （到底）或满 max_pages 屏 → ④ 还不中就回顶按 1 格慢翻（3 格一翻可能
+        把「专业」那一屏整个跳过去），同样滚到不动或满 max_notches 格。
+    指纹连续两次一样就判到底，立刻收手，不会白滚。
+    `tries` 只为兼容老调用（_has_edit 传 tries=2），真正上限看 max_pages。
+    """
+    def _probe():
+        ns = _all(main)
+        return _edit_btn(ns), _tree_fp(ns)
+
+    hit, last = _probe()
+    if hit is not None:
+        return hit
+    try:
+        fu.scroll(main, -12, 0.02)      # 回顶
+    except Exception:
+        pass
+    time.sleep(0.4)
+    hit, last = _probe()
+    if hit is not None:
+        return hit
+
+    # 粗翻：一屏 3 格，滚到内容不动了为止
+    for _i in range(max(1, int(max_pages))):
+        try:
+            fu.scroll(main, 3, 0.05)    # 往下翻一屏
+        except Exception:
+            break
+        time.sleep(0.35)
+        hit, fp = _probe()
+        if hit is not None:
+            return hit
+        if fp == last:
+            break                       # 到底了，再滚也是这一屏
+        last = fp
+
+    # 慢翻：回顶按 1 格。3 格一翻可能把「专业」那一屏整个跳过去（UIA 只报视口）
+    try:
+        fu.scroll(main, -12, 0.02)
+    except Exception:
+        pass
+    time.sleep(0.3)
+    hit, last = _probe()
+    if hit is not None:
+        return hit
+    for _i in range(max(1, int(max_notches))):
+        try:
+            fu.scroll(main, 1, 0.05)
+        except Exception:
+            break
+        time.sleep(0.25)
+        hit, fp = _probe()
+        if hit is not None:
+            return hit
+        if fp == last:
+            break                       # 到底了
+        last = fp
+    return None
+
+
+def _drawer_majors(main, nodes=None):
+    """抽屉「专业」那一行现在挂着的文字；读不到返回 None。
+
+    用来核实「弹层点确定了，专业是真的设上了」：弹层关掉后，抽屉的
+    「专业」行会挂上已选芯片（Algolia 实测 5 个芯片一行）。读不到这一行
+    就返回 None（调用方按弹层结果算，不误判）。
+    """
+    nodes = nodes or _all(main)
+    lab = _label_rect(nodes)
+    if lab is None:
+        return None
+    ly = (lab[1] + lab[3]) / 2.0
+    tol = max(26, int(round((lab[3] - lab[1]) * 1.3)))
+    out = []
+    for n, r, _e in nodes:
+        if not n or n in ('专业', '不限', '清除', '取消', '确定'):
+            continue
+        if n.startswith('修改筛选专业') or n.startswith('*') or _glyph(n):
+            continue
+        if '最多选择' in n or '已选' in n or '筛选' in n:
+            continue
+        # 芯片右边可能带「×」被读进名字（不同版本写法不一样）
+        n = re.sub(r'[\s×✕✖]+$', '', n).strip()
+        if not n:
+            continue
+        cy = (r[1] + r[3]) / 2.0
+        if abs(cy - ly) > tol:
+            continue
+        if r[0] <= lab[2] - 4:
+            continue
+        if len(n) > 40:
+            continue
+        out.append(n)
+    return out or None
+
+
+def _bring_major_row(main, tries=4):
+    """把抽屉滚到「专业」行可见（弹层关掉后核对用）。
+
+    2026-12-04：核对时如果抽屉还停在别的位置（不同岗位小节多少不一样），
+    「专业」行不在视口里，UIA 读不到，原来只能放弃核对。这里回顶 → 一屏屏
+    往下找，找到就停在那一屏读芯片。
+    """
+    nodes = _all(main)
+    if _label_rect(nodes) is not None:
+        return nodes
+    try:
+        fu.scroll(main, -12, 0.02)
+    except Exception:
+        pass
+    time.sleep(0.35)
+    nodes = _all(main)
+    if _label_rect(nodes) is not None:
+        return nodes
+    for _i in range(max(0, tries)):
+        try:
+            fu.scroll(main, 3, 0.05)
+        except Exception:
+            break
+        time.sleep(0.3)
+        nodes = _all(main)
+        if _label_rect(nodes) is not None:
+            return nodes
+    return nodes
+
+
+def _verify_in_drawer(main, want, log):
+    """弹层保存后核对抽屉「专业」行；读不到行 = 不判死。
+
+    2026-12-04：读一次没对上不再立刻判死 —— 抽屉可能还在重画/停在别的位置。
+    第二次先滚动把「专业」行找出来再读；两次都对不上才算没设上。
+    """
+    why = ''
+    for attempt in (0, 1):
+        time.sleep(0.45 if attempt == 0 else 0.9)
+        nodes = _all(main) if attempt == 0 else _bring_major_row(main)
+        got = _drawer_majors(main, nodes)
+        if got is None:
+            if attempt == 0:
+                continue
+            _log(log, '抽屉「专业」行读不到，按弹层结果记账（不影响继续）')
+            return True, ''
+        # 有的版本把多个芯片读成一整条「机械类、计算机类」，拆开再比
+        toks = []
+        for g in got:
+            for t in re.split(r'[、,，;；/|\s]+', g):
+                if t.strip():
+                    toks.append(t.strip())
+        norm_got = set(_norm(t) for t in toks)
+        missing = []
+        for w in want:
+            group = [_norm(x) for x in _alias_group(w)]
+            if not any(g in norm_got for g in group):
+                missing.append(w)
+        if not missing:
+            _log(log, '核对抽屉：专业行 = %s' % got)
+            return True, ''
+        why = '弹层点了确定，但抽屉「专业」行没出现：%s（现在挂着 %s）' % (
+            missing, got)
+        if attempt == 0:
+            _log(log, '第一次核对没对上，滚动抽屉再读一次：%s' % why)
+    _log(log, '没设上：%s' % why)
+    return False, why
+
+
+def _toast(nodes):
+    for n, _r, _e in nodes:
+        if '最多选择' in n:
+            return n
+    return None
+
+
+def has_picker(main):
+    """当前抽屉里的「专业」是不是新弹层形态（有「修改筛选专业」）。
+
+    2026-12-03：抽屉滚过之后这条文字不在 UIA 里，直接判「老界面」会让
+    pick_wrap 退回抽屉芯片逻辑（那里现在只有「不限」），专业静默不设。
+    这里用 _find_edit（找不到会回顶/下翻再找）。
+    """
+    try:
+        return _find_edit(main, tries=2) is not None
+    except Exception:
+        return False
+
+
+# ------------------------------------------------------------------ 点击动作
+def _click_rect(main, r, dx=None, dy=None, delay=0.12):
+    x = r[0] + (dx if dx is not None else min(30, max(4, (r[2] - r[0]) // 2)))
+    y = r[1] + (dy if dy is not None else max(4, (r[3] - r[1]) // 2))
+    fu.click(x, y, main, delay=delay)
+
+
+def _open_picker(main, log, timeout=9.0, attempts=3):
+    """点抽屉行上的「修改筛选专业」，把弹层等出来。开着就复用。
+
+    2026-12-07 实机（probe\\_open_picker_probe.py，2560x1600@150%）：这一下
+    **点一次就开，但是慢** —— 点完到 _picker_open 变 True 实测花了 7.1 秒。
+    慢的原因是弹层渲染 + 每次读树都要走一遍「主根读不到 Document → 改读渲染
+    子窗」的慢路（单次读树 ~1.2 秒）。
+
+    而原来三处开弹层的代码（这里、majorcommit._open_picker、majorcat 扫描）
+    全是「点一下 → 0.7~0.8 秒 → 读一次 → 判死」，于是设专业/扫目录会随机报
+    「点了『修改筛选专业』但弹层没出来」，看起来像 BOSS 没带无障碍参数，其实
+    只是等得不够。
+
+    现在：每轮先看弹层是不是已经开着（开着就不再点，免得把弹层点掉）；没开就
+    重新 _find_edit（抽屉可能被上一轮翻过，坐标会变）点下去，轮询 timeout 秒；
+    最多 attempts 轮。任一轮看到弹层立刻返回 True。
+    """
+    def _say(msg):
+        try:
+            if log:
+                log(msg)
+        except Exception:
+            pass
+
+    for i in range(max(1, int(attempts))):
+        try:
+            if _picker_open(_nodes(main)):
+                return True
+        except Exception:
+            pass
+        hit = None
+        try:
+            hit = _find_edit(main)
+        except Exception as exc:
+            _say('[筛选] 专业：找「修改筛选专业」出错：%r' % (exc,))
+        if hit is None:
+            try:
+                hit = _edit_btn(_nodes(main))
+            except Exception:
+                hit = None
+        if hit is None:
+            _say('[筛选] 专业：抽屉里没找到「修改筛选专业」（回顶+往下翻都没找到）')
+            return False
+        _click_rect(main, hit, dx=30, dy=10)
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            time.sleep(0.25)
+            try:
+                if _picker_open(_nodes(main)):
+                    if i:
+                        _say('[筛选] 专业：第 %d 次点「修改筛选专业」才把弹层等出来'
+                             % (i + 1))
+                    return True
+            except Exception:
+                pass
+        _say('[筛选] 专业：第 %d 次点「修改筛选专业」后 %.1f 秒弹层还没出来，再来'
+             % (i + 1, timeout))
+    return False
+
+
+def _close_picker(main, save, log):
+    p = _btn_pair(_nodes(main))
+    if not p:
+        return False
+    idx = 1 if save else 0
+    r, e = p[idx], p[idx + 2]
+    # 2026-12-03：Chromium 的 UIA InvokePattern 在按钮上会挂死（实测 30 分钟
+    # 不动），和删除芯片一样改成 PostMessage 点击；点不到再退回 invoke。
+    try:
+        _click_rect(main, r)
+    except Exception:
+        return False
+    t0 = time.time()
+    while time.time() - t0 < 3.0:
+        time.sleep(0.2)
+        if not _picker_open(_nodes(main)):
+            return True
+    return False
+
+
+def _grid_box(nodes):
+    """右栏网格的可见范围（用来发滚轮）。"""
+    box = _popup_box(nodes)
+    x0 = box[0] if box else _cat_xmax(nodes) + 10
+    y0 = box[1] if box else _WIN['top'] + 120
+    y1 = box[2] if box else _WIN['bottom']
+    rs = [r for n, r, _e in nodes if r[0] >= x0 and y0 < r[1] < y1]
+    if not rs:
+        return None
+    return (min(r[0] for r in rs), min(r[1] for r in rs),
+            max(r[2] for r in rs), max(r[3] for r in rs))
+
+
+def _wheel(main, box, notches):
+    """把指针放到网格里滚几格（专业多的门类要往下翻才露出来）。"""
+    if not box:
+        return False
+    u32 = fu.user32
+    x = int((box[0] + box[2]) / 2)
+    y = int((box[1] + box[3]) / 2)
+    try:
+        u32.SetCursorPos(x, y)
+        time.sleep(0.06)
+        for _ in range(abs(notches)):
+            u32.mouse_event(0x0800, 0, 0, -120 if notches > 0 else 120, 0)
+            time.sleep(0.07)
+        return True
+    except Exception:
+        return False
+
+
+def _click_in_grid(main, name, tries=3, nodes=None):
+    """在当前门类的网格里点 name；露不出来就先往下翻，点完把滚动位置还回去。"""
+    nodes = nodes or _all(main)
+    r = _grid(nodes, name) or _grid_loose(nodes, name)
+    if r is not None:
+        _click_rect(main, r)
+        return True
+    box = _grid_box(nodes)
+    if not box:
+        return False
+    moved = 0
+    try:
+        for _i in range(tries):
+            if not _wheel(main, box, 3):
+                break
+            moved += 3
+            time.sleep(0.35)
+            nodes = _all(main)
+            r = _grid(nodes, name) or _grid_loose(nodes, name)
+            if r is not None:
+                _click_rect(main, r)
+                return True
+        return False
+    finally:
+        if moved:
+            _wheel(main, box, -moved)
+            time.sleep(0.2)
+
+
+def _park():
+    """点完把指针挪开：连着点同一小块，Windows 会并成双击，芯片的 × 会漏一次。"""
+    try:
+        fu.user32.SetCursorPos(80, 300)
+        time.sleep(0.05)
+    except Exception:
+        pass
+
+
+def _remove(main, chip, nodes):
+    _n, r = chip
+    for n, gr, _e in nodes:
+        if not _glyph(n):
+            continue
+        if abs(gr[1] - r[1]) < 8 and abs(gr[0] - (r[2] + 11)) < 16:
+            _click_rect(main, gr, dx=9, dy=9, delay=0.1)
+            return True
+    return False
+
+
+def _chip_of(nodes, name):
+    """当前「已选」里名字等于 name 的那一颗；没有返回 None。"""
+    want = _norm(name)
+    for n, r in (_chips(nodes) or []):
+        if _norm(n) == want:
+            return (n, r)
+    return None
+
+
+def _added(main, name, tries=3, gap=0.8):
+    """点完核一次：这个专业真的进「已选」了吗。
+
+    2026-12-07：`_add_one` 原来点完网格就 `return True`，点偏了也照样算成功。
+    实测还原那一轮，4 个专业全被点到了同一行（交通运输类/控制科学类/矿业类/
+    力学类，正好是工学网格 y=587 那一整行），账上却以为设上了；外层再核
+    「已选 == 目标」时已经晚了 —— 弹层里是一堆错的专业。现在每个动作之后都
+    自己核一次，没成就能当场重试，而不是等整轮跑完才发现。
+
+    2026-12-07 调参：tries 2→3、gap 0.4→0.8。实测（logs\\专业设置-20261207.log
+    04:14:01→04:15:14）有「加不上「殡葬服务类」（门类都点过了）」——73 秒把 14 个
+    门类全扫了一遍，说明不是点不中，而是**核得太急**：点完 0.35s 就读树，BOSS
+    那边芯片还没挂上，`_added` 误判失败，于是白扫一整圈。成功路径仍然只读 1 次树，
+    多出来的开销只在失败时付。
+    """
+    for _i in range(max(1, int(tries))):
+        try:
+            cur = _chips(_all(main)) or []
+        except Exception:
+            return False
+        want = _norm(name)
+        if any(_norm(n) == want for n, _r in cur):
+            return True
+        if _i + 1 < max(1, int(tries)):
+            time.sleep(gap)
+    return False
+
+
+def _removed(main, name, tries=3, gap=0.8):
+    """点完 × 核一次：这个专业真的从「已选」里没了吗。"""
+    for _i in range(max(1, int(tries))):
+        try:
+            cur = _chips(_all(main)) or []
+        except Exception:
+            return False
+        want = _norm(name)
+        if not any(_norm(n) == want for n, _r in cur):
+            return True
+        if _i + 1 < max(1, int(tries)):
+            time.sleep(gap)
+    return False
+
+
+def _grid_items(nodes):
+    """当前门类网格里所有可见的专业类名（不点，只读），读序。
+
+    2026-12-07：判据统一到 _grid_all（纯几何）。原来这里自己写了一套
+    「名字以『类』结尾 + 抽屉行剔除」，和 _grid / majorcat._grid_names 三份
+    各写各的，语言类（英语/日语/…）在三条路上都读不到。
+    """
+    return [n for n, _r in _grid_all(nodes)]
+
+
+def _reset_cats_scroll(main, nodes):
+    """把弹层左侧门类栏滚回顶部（2026-12-08 实机）。
+
+    门类栏的滚动位置会跨次打开保留：上一次停在底部（医学/艺术学）时，
+    下一次再点工学/理学等上方门类，rect 落在可见区外，点击被弹层吞掉 ——
+    表现就是「门类都点过了」但一个专业都加不上、弹层确定也点不空。
+    滚回顶部再扫描，门类 rect 才和屏幕位置一致。
+    """
+    cats = _cats(nodes)
+    if not cats:
+        return False
+    rs = [r for _n, r in cats]
+    box = (min(r[0] for r in rs), min(r[1] for r in rs),
+           max(r[2] for r in rs), max(r[3] for r in rs))
+    return _wheel(main, box, -20)
+
+
+def _grid_wait_change(main, before, timeout=2.2):
+    """点完门类，等到网格内容真的换掉再认（同 majorcat 的点击滞后处理）。
+
+    2026-12-14 实机：点门类后 0.35s 读树可能还是上一门类那一屏，`_try`
+    误判「当前屏没有这个专业」，接着把 14 个门类全扫一遍也找不到
+    （5 专业组合里 军事学类 就是这么丢的）。这里要求读到的网格与点击前
+    不同，且连续两次一致。
+    """
+    end = time.time() + timeout
+    last = None
+    while True:
+        items = _grid_items(_all(main))
+        if items and items != before:
+            if items == last:
+                return items
+            last = items
+        if time.time() >= end:
+            return _grid_items(_all(main))
+        time.sleep(0.2)
+
+
+def _add_one(main, name, log, nodes=None, budget=40.0):
+    """在弹层里点中一个专业：当前屏 → 目录/缓存门类 → 全门类扫。
+
+    2026-12-03：不同岗位的专业分散在不同门类。原来每个专业都挨个门类点一遍，
+    每点一个还滚 3 格，真机实测点一个「材料类」要两分多钟；四个专业直接超时，
+    专业整条没设上。现在先用 majorcat 目录/学过的缓存直接跳到正确门类；
+    不认识的才扫，而且第一遍不滚轮，第二遍只滚理工科门类。
+
+    2026-12-03 晚补：
+    - 真机实测「理学」点一下没反应（第一次点击被弹层吞掉/门类没切过去），
+      网格读出来还是空的。现在点完门类先读一次网格，空的就补点一次。
+    - 每读到一个门类的网格，就把里面所有专业记进缓存，下一岗直接跳门类，
+      不用再从文史哲类开始扫。
+    - 单个专业最多花 budget 秒；找不到就尽快放手，不再一个专业拖四分钟。
+    """
+    t0 = time.time()
+    cands = _alias_group(name)
+    nodes = nodes or _all(main)
+    # 2026-12-08 实机：门类栏滚动位置跨次打开保留（上次停在医学/艺术学），
+    # 之后点工学/理学等上方门类的 rect 落在可见区外，点击被弹层吞掉 ——
+    # 表现为「门类都点过了」但一个专业都加不上、弹层确定也点不空。
+    # 先把门类栏滚回顶部，门类 rect 才和屏幕位置一致。
+    try:
+        if _cats(nodes) and _reset_cats_scroll(main, nodes):
+            time.sleep(0.45)
+            nodes = _all(main)
+    except Exception:
+        pass
+    # 2026-12-07：「当前屏直接点」这条路原来点完就 return True，点偏了也算成功。
+    # 现在点完必须核一次已选；没进已选就**不报成功**，落到下面的门类扫描重找。
+    for c in cands:
+        if _grid(nodes, c) is not None and _click_in_grid(main, c, nodes=nodes):
+            time.sleep(0.35)
+            if _added(main, c) or _added(main, name):
+                return True
+            _log(log, '「%s」在当前屏点了一下但没进已选（树陈旧/点偏），改走门类扫描'
+                 % c)
+    cache = _load_cache()
+    known = cache.get(name)
+    if not known:
+        try:
+            from . import majorcat as _mc
+            catalog, _src = _mc.load(_appdir())
+            known = _mc.cat_of(catalog, name)
+        except Exception:
+            known = None
+    head = []
+    # 2026-12-07 提速：目录/缓存已经知道这个专业在哪个门类时，**直接跳过去**，
+    # 不要再先点一遍 STEM_CATS。原来 known 不是理工科（语言类/服务类/历史学类…）
+    # 时会被排在工学/理学/医学后面，白白多试 3 个门类（每个门类 = 2~3 次全树读）。
+    if known:
+        head.append(known)
+    for c in STEM_CATS:
+        if c not in head:
+            head.append(c)
+    if _LAST_CAT[0] and _LAST_CAT[0] not in head:
+        head.append(_LAST_CAT[0])
+    order = head + [c for c in _cat_names() if c not in head]
+
+    def _try(c, tries):
+        if time.time() - t0 > budget:
+            return False
+        nodes2 = _all(main)
+        cr = _cat(nodes2, c)
+        if cr is None:
+            return False
+        before = _grid_items(nodes2)
+        _click_rect(main, cr)
+        items = _grid_wait_change(main, before, 2.2)
+        nodes3 = _all(main)
+        # 点完门类网格还是原来那一屏（点击被吞/门类没切过去）：补点一次再读
+        if not items or (items == before
+                         and not any(x in items for x in cands)):
+            _log(log, '门类「%s」点了没换屏（还是 %d 项），补点一次'
+                 % (c, len(items or [])))
+            _click_rect(main, cr)
+            items = _grid_wait_change(main, before, 2.0)
+            nodes3 = _all(main)
+            if items == before:
+                _log(log, '门类「%s」补点后还是同一屏（%d 项）'
+                     % (c, len(items or [])))
+        elif not any(x in items for x in cands):
+            _log(log, '门类「%s」%d 项里没有「%s」：%s'
+                 % (c, len(items), '/'.join(cands),
+                    '、'.join(items[:8]) + ('…' if len(items) > 8 else '')))
+        # 把这个门类里看到的专业都记下来（只补空缺，不覆盖已有映射）
+        changed = False
+        for n in items:
+            if n not in cache:
+                cache[n] = c
+                changed = True
+        if changed:
+            _save_cache()
+        for cand in cands:
+            if not _click_in_grid(main, cand, tries=tries, nodes=nodes3):
+                continue
+            if _added(main, cand) or _added(main, name):
+                _LAST_CAT[0] = c
+                if cache.get(name) != c:
+                    cache[name] = c
+                    _save_cache()
+                time.sleep(0.25)
+                return True
+            # 2026-12-07：点下去了但没进已选 —— 重读一次树再点一次；
+            # 还不中就当这个门类不行，交给下一个门类（原来这里无条件算成功）。
+            nodes4 = _all(main)
+            r4 = _grid(nodes4, cand)
+            if r4 is not None:
+                _click_rect(main, r4)
+                time.sleep(0.4)
+                if _added(main, cand) or _added(main, name):
+                    _LAST_CAT[0] = c
+                    if cache.get(name) != c:
+                        cache[name] = c
+                        _save_cache()
+                    time.sleep(0.25)
+                    return True
+            _log(log, '门类「%s」里点「%s」两次都没进已选，换下一个门类'
+                 % (c, cand))
+        return False
+
+    # 第一遍：不滚轮（大多数专业在当前屏就能看到）
+    for c in order:
+        if _try(c, 0):
+            return True
+    # 第二遍：只对理工科/已知门类滚轮（文科门类不折腾）
+    for c in order:
+        if c in STEM_CATS or c == known:
+            if _try(c, 3):
+                return True
+    return False
+
+
+def _save_picker(main, log):
+    """点弹层「确定」并确认它真的关掉了。
+
+    2026-12-03 修：原来 apply_majors 直接 `_close_picker(main, True, log)` 就
+    当成功返回 —— 按钮没点上、弹层还盖着抽屉时，专业实际一条都没保存，但账上
+    已经算了 4 条「专业」，工具栏只认剩下 12 条，于是每岗都报「勾 16 认 12」
+    并停批。现在保存点不掉就重试一次，仍关不掉就按「取消」收场并如实返回 False。
+    """
+    for _i in range(2):
+        if _close_picker(main, True, log):
+            return True
+        time.sleep(0.25)
+        if not _picker_open(_all(main)):
+            return True          # 已经关掉了（不管怎么关的，至少没挡住抽屉）
+    _close_picker(main, False, log)
+    return False
+
+
+# ------------------------------------------------------------------ 主流程
+def _all(main):
+    return _nodes(main, keep_empty=True)
+
+
+def apply_majors(main, names, log=print, dry=False):
+    """把弹层里的专业对齐成 names。返回 (ok, why)。"""
+    want = [str(n).strip() for n in (names or []) if str(n).strip() not in UNSET]
+    dropped = []
+    if len(want) > MAX_MAJORS:
+        dropped = want[MAX_MAJORS:]
+        _log(log, 'BOSS 弹层最多选 %d 个专业，方案里写了 %d 个：%s'
+             % (MAX_MAJORS, len(want), want))
+        _log(log, '先把前 %d 个设上：%s；后面的 %s 设不上（BOSS 限制，不是漏点）'
+             % (MAX_MAJORS, want[:MAX_MAJORS], dropped))
+        want = want[:MAX_MAJORS]
+    LAST['dropped'] = dropped
+    if not want:
+        return True, '不限（交给原流程点不限）'
+    if dry:
+        _log(log, 'dry：本应设 %s，不点' % want)
+        return True, 'dry'
+
+    # 打开弹层（弹层已经开着就复用）
+    nodes = _all(main)
+    if not _picker_open(nodes):
+        hit = _find_edit(main)
+        if hit is None:
+            return False, '抽屉里没找到「修改筛选专业」（回顶+往下翻都没找到；老界面？）'
+        _click_rect(main, hit, dx=30, dy=10)
+        time.sleep(0.7)
+        nodes = _all(main)
+        if not _picker_open(nodes):
+            time.sleep(0.6)
+            nodes = _all(main)
+            if not _picker_open(nodes):
+                return False, '点了「修改筛选专业」但弹层没认出来'
+
+    why = ''
+    got = []
+    want_n = [_norm(n) for n in want]
+    t0 = time.time()
+    # 2026-12-03 晚：单个专业 _add_one 限 25 秒，5 个未知专业最多 ~125 秒；
+    # 原来 90 秒会在第 4 个还没扫完时把整条专业取消。这里放到 180 秒，
+    # 只影响「最多等多久」，判定/词表/筛选阈值一个字没动。
+    t_end = t0 + 180.0
+    # 一步一动、每步重读：BOSS 不让用 × 把最后一个芯片删掉（会静默忽略），
+    # 所以顺序是「先删到只剩 1 个 → 把要的加进来 → 再把那 1 个删掉」。
+    _logged = False
+    _retry_added = set()
+    for _step in range(14):
+        if time.time() > t_end:
+            why = why or '超时（%.0f 秒）' % (time.time() - t0)
+            break
+        nodes = _all(main)
+        cur = _chips(nodes) or []
+        curn = [n for n, _r in cur]
+        got = curn
+        curn_n = [_norm(n) for n in curn]
+        extras = [c for c in cur if _norm(c[0]) not in want_n]
+        adds = [n for n in want if _norm(n) not in curn_n]
+        if (extras or adds) and not _logged:
+            _logged = True
+            _log(log, '对齐专业：现有 %s → 目标 %s（删 %s / 加 %s）'
+                 % (curn or '无', want,
+                    [c[0] for c in extras] or '无', adds or '无'))
+        if not extras and not adds:
+            LAST.update({'got': got, 'why': ''})
+            if not _save_picker(main, log):
+                why = '弹层「确定」没点上（弹层没关掉，专业没保存）'
+                LAST.update({'why': why})
+                _log(log, '没设上：%s' % why)
+                return False, why
+            ok2, why2 = _verify_in_drawer(main, want, log)
+            if not ok2:
+                LAST.update({'why': why2})
+                return False, why2
+            _log(log, '设好：%s' % got)
+            return True, ''
+        if extras and len(cur) > 1:
+            c = min(extras, key=lambda t: t[1][0])
+            if not _remove(main, c, nodes):
+                _log(log, '「%s」那个 × 点不着，跳过它' % c[0])
+                why = why or ('「%s」的 × 点不着' % c[0])
+                _park()
+                time.sleep(0.3)
+                continue
+            _park()
+            time.sleep(0.4)
+            if _removed(main, c[0]):
+                continue
+            # 2026-12-07：× 点下去了但芯片还在 —— 树是陈旧的。重读一次再点；
+            # 两次都还在就如实停手。原来这里无条件 continue，点偏了也当删掉了，
+            # 后面越加越乱（还原那一轮就是这么把 4 个专业点到同一行的）。
+            nodes2 = _all(main)
+            c2 = _chip_of(nodes2, c[0])
+            if c2 is not None and _remove(main, c2, nodes2):
+                _park()
+                time.sleep(0.4)
+                if _removed(main, c[0]):
+                    continue
+            why = why or ('「%s」的 × 点了两次芯片还在（树陈旧/点偏），停手' % c[0])
+            break
+        if adds:
+            n = adds[0]
+            _add_ok = _add_one(main, n, log, nodes=nodes)
+            if not _add_ok and n not in _retry_added:
+                # 2026-12-13 实机（logs\专业设置-20261213.log 22:41:47）：删掉旧
+                # 芯片后 _add_one 把门类全点一遍也加不上（「门类都点过了」），
+                # 同机手工从空已选加同一个专业只要 5 秒 —— 弹层脏了。取消重开再试。
+                _retry_added.add(n)
+                _log(log, '加不上「%s」→ 关掉弹层重开再试一次' % n)
+                try:
+                    _close_picker(main, False, log)
+                except Exception:
+                    pass
+                time.sleep(0.5)
+                if _open_picker(main, log):
+                    _add_ok = _add_one(main, n, log, nodes=_all(main))
+            if not _add_ok:
+                why = '弹层里找不到「%s」（门类都点过了）' % n
+                break
+            time.sleep(0.2)
+            continue
+        # 只剩一个多余的、又没得加：× 不掉（BOSS 不让清空），如实报
+        why = why or ('最后剩「%s」删不掉（BOSS 不让用 × 清空，得先加满再删）' % extras[0][0])
+        break
+    nodes = _all(main)
+    got = [n for n, _r in (_chips(nodes) or [])]
+    if sorted(_norm(n) for n in got) == sorted(want_n):
+        LAST.update({'got': got, 'why': ''})
+        if not _save_picker(main, log):
+            why = '弹层「确定」没点上（弹层没关掉，专业没保存）'
+            LAST.update({'why': why})
+            _log(log, '没设上：%s' % why)
+            return False, why
+        ok2, why2 = _verify_in_drawer(main, want, log)
+        if not ok2:
+            LAST.update({'why': why2})
+            return False, why2
+        _log(log, '设好：%s' % got)
+        return True, ''
+    _log(log, '没对上：现在是 %s，要 %s（%s）' % (got, want, why))
+    _close_picker(main, False, log)
+    LAST.update({'got': got, 'why': why})
+    return False, why
+
+
+def _fix_picked_after_apply(rep, wanted, dry, log):
+    """把 apply_spec 账上的「专业」改成弹层实际保存的结果。
+
+    2026-12-03：pick_wrap 在 picker 形态下只记账不点芯片，所以 filter_ui 的
+    rep['picked'] 一定会把方案里的专业全部算成「勾中」；专业弹层如果没保存
+    （弹层关不掉、条目找不到、按钮没点上），工具栏就比 picked 少 N 条，
+    GreetRunner 判「没设全」→ 整批停在筛选这步。用户 12-03 截图 15/11 就是
+    这个：专业 4 条被算进勾中，BOSS 实际一条没认。
+    这里按弹层真实结果重算：LAST['ok'] 为真才计入 LAST['got']，否则一条不算；
+    再按工具栏条数兜底（BOSS 某些版本不把专业算进「筛选·N」）。
+    """
+    if dry or not isinstance(rep, dict):
+        return
+    picked = rep.get('picked')
+    if not isinstance(picked, list):
+        return
+    base = [p for p in picked if not str(p).startswith('专业=')]
+    live_prof = [str(p) for p in picked if str(p).startswith('专业=')]
+    keep = set(_norm(n) for n in wanted)
+    mode = LAST.get('mode')
+    if LAST.get('ok') is True:
+        got = [str(x) for x in (LAST.get('got') or []) if _norm(x) in keep]
+    elif mode == 'inline':
+        # 老界面：filter_ui 自己点了抽屉芯片，picked 就是现场证据，
+        # 不能因为没有弹层 LAST['got'] 就把已点中的专业从账上抹掉。
+        got = [p.split('=', 1)[1] for p in live_prof
+               if _norm(p.split('=', 1)[1]) in keep]
+    else:
+        got = []
+    prof = ['专业=%s' % g for g in got]
+    got_n = set(_norm(g) for g in got)
+    if (LAST.get('ok') is True or mode == 'inline') and keep \
+            and len(got_n) < len(keep):
+        miss = [w for w in wanted if _norm(w) not in got_n]
+        _log(log, '专业只确认 %d/%d 个（缺 %s）—— 不当作全部设上'
+             % (len(got_n), len(keep), miss))
+        rep['prof_error'] = '专业只设上 %d/%d（缺 %s）' % (
+            len(got_n), len(keep), miss)
+    after = base + prof
+    count = rep.get('count') or 0
+    if LAST.get('ok') is None:
+        _log(log, '专业设置钩子没执行（confirm_ex 没走到）—— 专业按未设记账，本轮不因它停批')
+    elif not got:
+        _log(log, '专业没设上：%s；本轮按其余 %d 条继续（专业仍留在方案里，下次再试）'
+             % (LAST.get('why') or '弹层没生效', len(base)))
+        rep['prof_error'] = LAST.get('why') or '专业弹层没生效'
+    if prof and count and len(after) > count and len(after) - count == len(prof):
+        _log(log, 'BOSS 工具栏没把专业算进条数（已设 %d 条 / 工具栏只认 %d 条）—— '
+                  '按工具栏口径记账，不再因此停批' % (len(prof), count))
+        after = base
+    rep['picked'] = after
+
+
+# ------------------------------------------------------------------ 挂钩子
+def install(log=print):
+    if os.environ.get('BOSS_PROFPICK') == '0':
+        try:
+            log('[补丁] profpick 被 BOSS_PROFPICK=0 关掉')
+        except Exception:
+            pass
+        return False
+    if getattr(fu, '_profpick_installed', False):
+        return True
+
+    orig_pick = fu.pick
+    orig_confirm = fu.confirm
+    orig_confirm_ex = fu.confirm_ex
+    orig_apply = fu.apply_spec
+    orig_clear = fu.clear_all
+
+    def _is_major(v):
+        return str(v).strip() not in UNSET
+
+    def pick_wrap(main, section, value=None, *a, **k):
+        names = ST.get('names')
+        if names and section == '专业' and _is_major(value):
+            if ST.get('mode') is None:
+                if has_picker(main):
+                    ST['mode'] = 'picker'
+                else:
+                    # 老界面（专业还是抽屉芯片）：退回原逻辑，别把活弄丢
+                    try:
+                        fu.scroll(main, -12, 0.02)
+                    except Exception:
+                        pass
+                    time.sleep(0.3)
+                    ST['mode'] = 'picker' if has_picker(main) else 'inline'
+                    _log(log, '专业界面形态：%s' % ST['mode'])
+            if ST.get('mode') == 'picker':
+                return True
+        return orig_pick(main, section, value, *a, **k)
+
+    def clear_wrap(main, *a, **k):
+        r = orig_clear(main, *a, **k)
+        if ST.get('names'):
+            ST['applied'] = False      # 清除会把专业一起带走，确定前得重设
+        return r
+
+    def _apply_majors_before_confirm(main):
+        """点「确定」之前把专业对齐一次；同一轮只做一次（applied 标记）。"""
+        names = ST.get('names')
+        if not (names and not ST.get('applied')):
+            return
+        ST['applied'] = True
+        LAST['mode'] = ST.get('mode')
+        if ST.get('mode') == 'inline':
+            # 老界面：专业是抽屉芯片，filter_ui 自己已点中；不要在确定前
+            # 去开新版弹层。确认证据 = picked 里的「专业=」（见 _fix）。
+            LAST['ok'] = None
+            LAST['why'] = ''
+            return
+        try:
+            ok, why = apply_majors(main, names, log=log, dry=ST.get('dry'))
+        except Exception as exc:
+            ok, why = False, '专业弹层出错：%s' % exc
+        LAST['ok'] = ok
+        if not ok:
+            LAST['why'] = why
+            _log(log, '没设上：%s（专业按未设记账，其余条件照常继续，不再停批）' % why)
+
+    def confirm_wrap(main, *a, **k):
+        _apply_majors_before_confirm(main)
+        return orig_confirm(main, *a, **k)
+
+    # 2026-12-02 修：filter_ui.confirm 只是个壳，内部调 confirm_ex；
+    # apply_spec 点确定时也直接调 confirm_ex（还带 log= 参数），只包 confirm
+    # 等于专业弹层从来没被执行过 —— 日志说「勾选 专业 → 机械类」，
+    # BOSS 工具栏却少 4 条（12-02 12:58/13:00 两轮实测：勾 16 认 12）。
+    # 现在包 confirm_ex；confirm 那条链会再进来一次，靠 applied 标记去重。
+    def confirm_ex_wrap(main, *a, **k):
+        _apply_majors_before_confirm(main)
+        return orig_confirm_ex(main, *a, **k)
+
+    def apply_wrap(spec, main, log=print, dry=False, *a, **k):
+        majors = None
+        try:
+            majors = (spec or {}).get('专业')
+        except Exception:
+            majors = None
+        vals = [str(x).strip() for x in (majors or []) if str(x).strip() not in UNSET]
+        # 2026-12-02：界面允许勾很多（majorcat.UI_MAX_MAJORS），但 BOSS 弹层一次
+        # 只收 5 个。超出的**在这里截掉再交给原流程** —— 不能让 apply_spec 把它们
+        # 记成「勾中了」，否则对账 16 认 12 会把整轮筛选卡停（用户说的
+        # 「什么都选不上」）。截掉的名字仍留在方案里，改小后再用。
+        take, rest = vals[:MAX_MAJORS], vals[MAX_MAJORS:]
+        spec2 = spec
+        if rest:
+            try:
+                spec2 = dict(spec or {})
+                spec2['专业'] = list(take)
+            except Exception:
+                spec2 = spec
+            _log(log, '本岗方案专业 %d 个，BOSS 弹层一次最多 %d 个：'
+                      '本次只设 %s；其余 %d 个这次不设（仍留在方案里）：%s'
+                 % (len(vals), MAX_MAJORS, take, len(rest), rest))
+        with _LOCK:
+            ST.update({'names': take or None, 'applied': False,
+                       'dry': bool(dry), 'mode': None})
+            # 每次 apply 换代：req 锁死本岗这一组专业，filtergate 只认同一组
+            LAST.update({'ok': None, 'why': '', 'got': [], 'dropped': [],
+                         'req': list(take), 'mode': None,
+                         'epoch': int(LAST.get('epoch') or 0) + 1})
+            if vals:
+                _log(log, '本岗方案专业：%s（弹层最多 %d 个）' % (take, MAX_MAJORS))
+        try:
+            rep = orig_apply(spec2, main, log=log, dry=dry, *a, **k)
+        finally:
+            with _LOCK:
+                ST.update({'names': None, 'applied': False, 'mode': None})
+        if take:
+            try:
+                _fix_picked_after_apply(rep, take, dry, log)
+            except Exception as exc:
+                _log(log, '专业对账修正出错（不影响继续）：%s' % exc)
+        return rep
+
+    fu.pick = pick_wrap
+    fu.confirm = confirm_wrap
+    fu.confirm_ex = confirm_ex_wrap
+    fu.apply_spec = apply_wrap
+    fu.clear_all = clear_wrap
+    fu._profpick_installed = True
+    try:
+        log('[补丁] profpick 已装：新版「专业」弹层（最多 %d 个）' % MAX_MAJORS)
+    except Exception:
+        pass
+    return True

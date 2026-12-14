@@ -1,0 +1,267 @@
+# -*- coding: utf-8 -*-
+"""preflightwin.py —— 「开始前确认」窗口保证看得见（2026-12-03）。
+
+现场
+----
+远程桌面 1920×1080，BOSS 客户端开着、主程序最小化，点「开始打招呼」后 HUD 一直：
+
+    开始打招呼 · 第2步 开始前确认：窗口已弹出，勾岗位点「正式开始」｜已等 261
+
+屏幕上根本没有这个窗口，整批干等。反汇编 `_preflight` 查实：
+
+    win = tk.Toplevel(self.root)
+    win.title("开始前确认")
+    win.transient(self.root)          # ← 属主 = 主窗口
+    win.attributes("-topmost", True)
+    ...
+    win.grab_set(); win.wait_window()  # 模态，等用户点
+
+Windows 的规矩：**属主窗口最小化时，它拥有的窗口会被系统自动隐藏**。所以主程序
+一缩到任务栏（远程机器上很常见），确认窗就跟着消失；`-topmost` 管不了这个，
+`grab_set` 还挂着 —— 界面看着像死了，HUD 却在数秒。
+
+做法（只碰窗口显示，不碰业务）
+------------------------------
+挂在 `ui_theme.apply` 上（和 winbig/toollaunch 同一个口子，此时 BossGreetApp
+类已定义），包住 `BossGreetApp._preflight`：调用前在 root 上挂 200ms 轮询，
+发现标题为「开始前确认」的 Toplevel 后：
+  · `transient("")` 断掉属主关系 —— 主窗口最小化不再连坐；
+  · deiconify + lift + focus_force；属主最小化时 Tk 只报 1x1 的，
+    按原版请求尺寸（winfo_reqwidth/height）补回来，不另造布局；
+  · 800ms / 2000ms 再各补一次（布局慢、被 BOSS 抢前台都能兜住）；
+  · 写 `logs\\预检窗.txt`：处理前后 transient / viewable / 几何 / 屏幕，留证据。
+
+窗口销毁就停止轮询；60 秒没出现也停（不泄漏 after）。
+
+开关：`BOSS_PREFLIGHTWIN=0` 关掉。回滚：`bootstrap.PATCHES` 删 "preflightwin"。
+"""
+import os
+import sys
+import time
+
+_ON = {"tick": 0}
+
+
+def _on():
+    return str(os.environ.get("BOSS_PREFLIGHTWIN", "1")).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _appdir():
+    return os.environ.get("BOSS_APPDIR") or os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__)))
+
+
+def _flog(msg):
+    """落一行到 logs\\预检窗.txt（只写本机；失败不影响主程序）。"""
+    try:
+        d = os.path.join(_appdir(), "logs")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "预检窗.txt"), "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
+
+
+def _state(win):
+    out = []
+    try:
+        out.append("transient=%r" % (win.wm_transient(),))
+    except Exception:
+        out.append("transient=?")
+    for k in ("winfo_viewable", "winfo_ismapped"):
+        try:
+            out.append("%s=%s" % (k, getattr(win, k)()))
+        except Exception:
+            out.append("%s=?" % k)
+    try:
+        out.append("geom=%s" % (win.wm_geometry(),))
+    except Exception:
+        out.append("geom=?")
+    try:
+        out.append("screen=%dx%d" % (win.winfo_screenwidth(),
+                                     win.winfo_screenheight()))
+    except Exception:
+        out.append("screen=?")
+    try:
+        out.append("root=%s" % (win.master.state(),))
+    except Exception:
+        out.append("root=?")
+    return " ".join(out)
+
+
+def _apply(win):
+    """断属主 + 显示 + 前置；只在小窗口（1x1）时按请求尺寸补一次。"""
+    # 关键一步：Windows 上属主最小化会连坐隐藏，确认窗不需要这层关系
+    try:
+        win.transient("")
+    except Exception:
+        pass
+    try:
+        win.deiconify()
+    except Exception:
+        pass
+    try:
+        win.update_idletasks()
+    except Exception:
+        pass
+    # 属主最小化时 Tk 可能只报 1x1（几何还没落地）。原版 _preflight 已经设过
+    # 560x420 一类的请求尺寸，这里只按 winfo_reqwidth/height 补回来，不另造布局。
+    try:
+        w = int(win.winfo_width() or 0)
+        h = int(win.winfo_height() or 0)
+        if w < 200 or h < 150:
+            rw = int(win.winfo_reqwidth() or 0)
+            rh = int(win.winfo_reqheight() or 0)
+            if rw >= 200 and rh >= 150:
+                x = max(0, int(win.winfo_x() or 0))
+                y = max(0, int(win.winfo_y() or 0))
+                win.geometry("%dx%d+%d+%d" % (rw, rh, x, y))
+                win.update_idletasks()
+    except Exception:
+        pass
+    try:
+        win.lift()
+    except Exception:
+        pass
+    try:
+        win.attributes("-topmost", True)
+    except Exception:
+        pass
+    try:
+        win.focus_force()
+    except Exception:
+        pass
+
+
+def _place(win, log):
+    """处理一次确认窗。返回 True = 已处理（不重复处理）。"""
+    try:
+        if not win.winfo_exists():
+            return True
+        before = _state(win)
+        _apply(win)
+        after = _state(win)
+        log("[确认窗] 已显示：%s → %s" % (before, after))
+        _flog("已显示：%s → %s" % (before, after))
+
+        def _again(n):
+            try:
+                if not win.winfo_exists():
+                    return
+                _apply(win)
+                if n >= 2:
+                    log("[确认窗] 第 %d 次校正：%s" % (n, _state(win)))
+                    _flog("第 %d 次校正：%s" % (n, _state(win)))
+            except Exception:
+                pass
+
+        try:
+            win.after(800, lambda: _again(1))
+            win.after(2000, lambda: _again(2))
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return True
+
+
+def _watch(root, log):
+    """在 _preflight 等待期间轮询新窗口。"""
+    seen = set()
+    t0 = time.time()
+    _ON["tick"] += 1
+    my = _ON["tick"]
+
+    def tick():
+        if _ON["tick"] != my:
+            return                      # 又开了一次，旧 watcher 退出
+        try:
+            if not root.winfo_exists():
+                return
+        except Exception:
+            return
+        try:
+            for w in root.winfo_children():
+                try:
+                    if w.winfo_class() != "Toplevel":
+                        continue
+                    if str(w.title()) != "开始前确认":
+                        continue
+                    key = str(w)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    _place(w, log)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        if time.time() - t0 > 60:
+            return
+        try:
+            root.after(200, tick)
+        except Exception:
+            pass
+
+    try:
+        root.after(200, tick)
+    except Exception:
+        pass
+
+
+def _patch_class(log=print):
+    """类已定义之后，包 BossGreetApp._preflight。幂等。"""
+    mod = sys.modules.get("__main__")
+    cls = getattr(mod, "BossGreetApp", None) if mod is not None else None
+    if cls is None:
+        return False
+    if getattr(cls, "_pfwin_installed", False):
+        return True
+    orig = getattr(cls, "_preflight", None)
+    if orig is None:
+        log("[确认窗] BossGreetApp 没有 _preflight（版本对不上？）")
+        return False
+
+    def _preflight(self, *a, **k):
+        try:
+            root = getattr(self, "root", None)
+            if root is not None:
+                _watch(root, log)
+        except Exception:
+            pass
+        return orig(self, *a, **k)
+
+    cls._preflight = _preflight
+    cls._pfwin_installed = True
+    log("[确认窗] 已装：开始前确认窗会断开属主、拉回主屏")
+    _flog("已装（补丁 preflightwin）")
+    return True
+
+
+def install(log=print):
+    """挂到 ui_theme.apply —— 补丁装配时 BossGreetApp 类还不存在，只能等。"""
+    if not _on():
+        log("[确认窗] BOSS_PREFLIGHTWIN=0，不装")
+        return False
+    try:
+        from rpa_replica import ui_theme
+    except Exception as exc:
+        log("[确认窗] 拿不到 ui_theme：%s" % exc)
+        return False
+    if getattr(ui_theme, "_pfwin_wrapped", False):
+        return False
+    orig = ui_theme.apply
+
+    def apply2(root, scale=1.0, *a, **k):
+        out = orig(root, scale, *a, **k)
+        try:
+            _patch_class(log=log)
+        except Exception as exc:
+            log("[确认窗] 挂载失败（不影响主程序）：%s" % exc)
+        return out
+
+    ui_theme.apply = apply2
+    ui_theme._pfwin_wrapped = True
+    log("[确认窗] 已挂到 ui_theme.apply")
+    return True

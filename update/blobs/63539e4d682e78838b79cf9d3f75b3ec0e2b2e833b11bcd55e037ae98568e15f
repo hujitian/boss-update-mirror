@@ -1,0 +1,253 @@
+# -*- coding: utf-8 -*-
+"""pausereal.py —— 按了暂停就真的停手：扫描/滚动/读卡片/切推荐/设筛选全停。
+
+现场（2026-12-04 操作者）
+--------------------------
+「更新一下吧，暂停的时候需要程序真正的暂停，更新之后发包」
+
+原来的暂停只在一部分路上生效：
+  · `_pre_click` 每次点「打招呼」之前会过 `_wait_resume`；
+  · `_nap` 每 0.5 秒过一次暂停闸门；
+  · 但 `_scan_cards` / `screen_cards` / `_scroll_cards` / `_cards_by_button`
+    这条读列表的路**一次闸门都不看** —— 人按了暂停，HUD 显示「⏸ 已暂停」，
+    列表还在滚、卡片还在读，navback/navscan 还可能继续点「推荐」；
+    `_apply_filters` / `_reload_list_page` / `_restart_if_degraded` 也一样，
+    暂停期间照样会点筛选、按 F5、重启客户端。
+所以补一道统一的暂停闸：凡是会让 BOSS 界面动、会读屏、会点按钮的入口，
+进门前先看 GUI 的暂停事件；暂停就原地等，点「继续」再接着干。
+
+判定口径
+--------
+GUI 在开跑时把 `app._pause_check` 挂到 `runner.pause_check`；
+`app.busy` 为真且 `app._pause_evt` 未置位 = 已暂停（和 GUI 的 _pause_check 完全同口径）。
+没有 GUI 钩子（命令行 / dry-run）时一律放行，行为与原来一致。
+
+包住的入口（都只加一道门，不改原逻辑）
+--------------------------------------
+  GreetRunner：_scan_cards、_cards_by_button、_scroll_cards、_scroll_top、
+               _scroll_back、_judge_scan、_preview_gate、preview_page、
+               _apply_filters、_reload_list_page、_goto_recommend、
+               _unstick_empty_list、_restart_if_degraded、_click_greet、
+               _greet_approved、greet_loop、_greet_paged、greet_detail_walk
+               底层动作：_click_point、_click_named、_click_nav_by_coords、
+               _click_post_item、_click_next_resume、_scroll_by_uia、
+               _scroll_cards_raw
+  BossLocator：screen_cards（扫描中读这一屏）
+  navback：_recover（所有「点推荐」都走它）
+停手期间也不按 F5、不重启、不点筛选、不点招呼、不点坐标、不滚列表；
+「继续」后原流程接着跑。热键 Ctrl+Alt+K 和「暂停」按钮都走 GUI 的
+pause_run -> _pause_evt.clear()，这里认的是同一个事件，所以两种暂停都生效。
+
+闸门
+----
+  · 只在「GUI 正在跑批 + 暂停事件未置位」时等，别的一律放行；
+  · 等的时候看 summary.aborted / 停止按钮，一停止就按停止收工（不硬撑）；
+  · 不碰筛选条件、词表、keywords_must、阈值、次数；
+  · 只读/只点原流程本来要碰的东西，暂停期间一个额外动作都不做。
+
+回滚：`bootstrap.PATCHES` 删 "pausereal"；或 `BOSS_PAUSEREAL=0`；文件留着。
+"""
+import os
+import time
+
+from . import patchutil as pu
+
+STATE = {"n": 0, "ok": 0, "secs": 0.0}
+
+_now = time.time
+
+
+_say = pu.say
+
+
+def _on():
+    return str(os.environ.get("BOSS_PAUSEREAL", "1") or "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def _paused(self):
+    """GUI 正在跑批且暂停事件未置位 → True。没有 GUI 钩子 → False（放行）。"""
+    try:
+        cb = getattr(self, "pause_check", None)
+        owner = getattr(cb, "__self__", None)
+        evt = getattr(owner, "_pause_evt", None)
+        if evt is None:
+            return False
+        return bool(getattr(owner, "busy", False)) and not bool(evt.is_set())
+    except Exception:
+        return False
+
+
+def _stopped(self):
+    """停止按钮 / 整批中止。"""
+    try:
+        if getattr(getattr(self, "summary", None), "aborted", False):
+            return True
+    except Exception:
+        pass
+    try:
+        self._stop_gate()
+    except Exception:
+        return True
+    return False
+
+
+def _gate(self, why, log):
+    """暂停中就原地等；返回 True 表示等过（继续或停止）。"""
+    if not _paused(self):
+        return False
+    STATE["n"] += 1
+    t0 = _now()
+    _say(log, "[真暂停] %s：已暂停（按钮/Ctrl+Alt+K），停手等「继续」…", why)
+    try:
+        self._wait_resume()
+    except Exception as exc:
+        _say(log, "[真暂停] 等「继续」时出错（照原流程走）：%s", exc)
+        return False
+    used = max(0.0, _now() - t0)
+    STATE["secs"] += used
+    if _stopped(self):
+        _say(log, "[真暂停] 等来的是停止/中止（停了 %.1f 秒），按停止收工", used)
+        return True
+    STATE["ok"] += 1
+    _say(log, "[真暂停] 已继续（停了 %.1f 秒），接着%s", used, why)
+    return True
+
+
+def _wrap(cls, name, neutral, label, log):
+    orig = getattr(cls, name, None)
+    if orig is None or getattr(orig, "_pausereal", False):
+        return False
+
+    def fn(self, *a, **k):
+        if _gate(self, label, log) and _stopped(self):
+            return neutral
+        return orig(self, *a, **k)
+
+    fn.__name__ = name
+    fn.__doc__ = getattr(orig, "__doc__", None)
+    fn._pausereal = True
+    setattr(cls, name, fn)
+    return True
+
+
+def _wrap_screen(bg, log):
+    """screen_cards 挂在 BossLocator 上；runner 从 navscan 的扫描窗口里取。"""
+    cls = getattr(bg, "BossLocator", None)
+    if cls is None:
+        return False
+    orig = getattr(cls, "screen_cards", None)
+    if orig is None or getattr(orig, "_pausereal", False):
+        return False
+
+    def screen_pause(loc, *a, **k):
+        runner = None
+        try:
+            from . import navscan as ns
+            runner = ns._ACTIVE.get("runner")
+        except Exception:
+            runner = getattr(loc, "runner", None)
+        if runner is not None:
+            if _gate(runner, "读这一屏卡片", log) and _stopped(runner):
+                return []
+        return orig(loc, *a, **k)
+
+    screen_pause.__name__ = "screen_cards"
+    screen_pause.__doc__ = getattr(orig, "__doc__", None)
+    screen_pause._pausereal = True
+    cls.screen_cards = screen_pause
+    return True
+
+
+def _wrap_navback(log):
+    """所有「点推荐」最后都落到 navback._recover；在它进门前过暂停闸。"""
+    try:
+        from . import navback as nb
+    except Exception:
+        return False
+    orig = getattr(nb, "_recover", None)
+    if orig is None or getattr(orig, "_pausereal", False):
+        return False
+
+    def recover_pause(self, why, log_=None, bg=None, wait=None, slot="nav"):
+        if _gate(self, "点回「推荐」之前", log) and _stopped(self):
+            return False
+        return orig(self, why, log_, bg, wait, slot)
+
+    recover_pause.__name__ = "_recover"
+    recover_pause.__doc__ = getattr(orig, "__doc__", None)
+    recover_pause._pausereal = True
+    nb._recover = recover_pause
+    return True
+
+
+TARGETS = (
+    ("_scan_cards", [], "读列表"),
+    ("_cards_by_button", [], "按按钮读卡片"),
+    ("_scroll_cards", None, "滚动列表"),
+    ("_scroll_top", None, "回到列表顶部"),
+    ("_scroll_back", False, "往回翻列表"),
+    ("_judge_scan", [], "判定这一屏"),
+    ("_preview_gate", False, "开工前试判"),
+    ("preview_page", [], "试判预览页"),
+    ("_apply_filters", False, "设筛选条件"),
+    ("_reload_list_page", False, "按 F5 重载列表"),
+    ("_goto_recommend", False, "切到推荐页"),
+    ("_unstick_empty_list", False, "列表卡住的自愈"),
+    ("_restart_if_degraded", False, "整只重启客户端"),
+    ("_click_greet", False, "点「打招呼」"),
+    ("_click_point", False, "点坐标"),
+    ("_click_named", False, "按名字点按钮"),
+    ("_click_nav_by_coords", False, "按坐标点导航"),
+    ("_click_post_item", False, "点岗位项"),
+    ("_click_next_resume", "end", "点「下一个」"),
+    ("_scroll_by_uia", False, "UIA 滚列表"),
+    ("_scroll_cards_raw", False, "滚动列表底层"),
+    ("_greet_approved", 0, "复核并打招呼"),
+    ("greet_loop", 0, "逐个打招呼"),
+    ("_greet_paged", 0, "按页批量判"),
+    ("greet_detail_walk", 0, "逐个点开简历"),
+)
+
+
+def install(log=print):
+    if not _on():
+        _say(log, "[真暂停] BOSS_PAUSEREAL=0：本补丁不装")
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        _say(log, "[真暂停] 装不上（不影响跑批）：%s", exc)
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        _say(log, "[真暂停] 找不到 GreetRunner（版本对不上？）")
+        return False
+    if getattr(cls, "_pausereal", 0) >= 1:
+        return False
+
+    done = []
+    for name, neutral, label in TARGETS:
+        try:
+            if _wrap(cls, name, neutral, label, log):
+                done.append(label)
+        except Exception as exc:
+            _say(log, "[真暂停] 包 %s 失败：%s", name, exc)
+    try:
+        if _wrap_screen(bg, log):
+            done.append("读这一屏卡片")
+    except Exception as exc:
+        _say(log, "[真暂停] 包 screen_cards 失败：%s", exc)
+    try:
+        if _wrap_navback(log):
+            done.append("点回「推荐」")
+    except Exception as exc:
+        _say(log, "[真暂停] 包 navback._recover 失败：%s", exc)
+
+    cls._pausereal = 1
+    if done:
+        _say(log, "[真暂停] 已挂 %d 个入口：%s（暂停时就地停手，继续后接着干；"
+                  "dry-run / 命令行 / BOSS_PAUSEREAL=0 时一律放行）"
+             % (len(done), "、".join(done[:10])
+                + ("…" if len(done) > 10 else "")))
+    return bool(done)

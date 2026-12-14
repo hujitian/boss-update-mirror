@@ -1,0 +1,756 @@
+# -*- coding: utf-8 -*-
+"""statreport.py —— 打招呼账目的日报 / 周报（2026-11-21 新增）。
+
+用户原话（11-21）：
+    「把这个数据的话，每天的数据，OK，确认打招呼的，要跳过的，就相当于是确认的数，
+      总读取数，然后把这些数据都跟我汇总一下。就是把这一部分也完善到软件里面，
+      但是要很直接啊，就像你给我的这个表格，日期，然后确定啊，跳过呀，
+      然后你按一周一周的来。」
+
+数据源只有一个：`logs/greet_log.jsonl`
+  · 每判一个人记一条；
+  · result="ok"   = 真的点了「打招呼」并确认成功 → **确认**
+  · result="skip" = 判定后跳过（关键词/城市/已沟通…） → **跳过**
+  · 两者相加 = 这一批实际读/判过的人 → **总读取**
+
+产出（都落在 logs/，原子写）：
+  · 招呼账目.csv          每天一行：日期,确认,跳过,总读取,去重人头
+  · 招呼日报-YYYYMMDD.md  今天 + 最近 14 天
+  · 招呼周报-YYYY-Www.md  本周 + 最近 8 周（周一到周日）
+
+接入：
+  · bootstrap 启动时 install()：先写一遍报表，再把 GreetRunner._run_done 包一层，
+    每批收尾自动刷新；日志里留一行 `[账本] 今日确认 X ｜ 跳过 Y ｜ 读取 Z`。
+  · 命令行单独看：`python tools/statreport.py`（或 `python -m rpa_replica.statreport`）。
+"""
+from __future__ import annotations
+
+import collections
+import csv
+import datetime
+import io
+import json
+import os
+import re
+import sys
+import time
+
+APP_DIR = os.environ.get("BOSS_APPDIR") or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))
+LOGDIR = os.path.join(APP_DIR, "logs")
+LEDGER = os.path.join(LOGDIR, "greet_log.jsonl")
+CSV_PATH = os.path.join(LOGDIR, "招呼账目.csv")
+
+
+# ------------------------------------------------------------------ 读写
+def load(path=None):
+    """读账本。返回 [dict]；坏行跳过，不抛。"""
+    rows = []
+    path = path or LEDGER
+    try:
+        fh = io.open(path, encoding="utf-8", errors="replace")
+    except Exception:
+        return rows
+    with fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(r, dict) and r.get("day"):
+                rows.append(r)
+    return rows
+
+
+def count_batch(batch_id, path=None, require_verified=False):
+    """统计本批成功数；require_verified=True 时只数有明确回执证据的行。
+
+    历史报表默认保持旧口径，控制平面/批次对账必须显式启用 verified 口径。
+    没有这批的账返回 None。
+
+    为什么按账本数：续跑/补打的批次里 posts[].done 会把「之前已经打过的人」
+    也算进本批，按岗位账目合计会报大；账本一条 = 真点了一次「打招呼」。
+    账本里一条这批的记录都没有（文件丢了 / 没写进去）才返回 None，
+    让调用方退回岗位合计 —— 这时候岗位合计是唯一的线索。
+    """
+    bid = str(batch_id or "")
+    if not bid:
+        return None
+    try:
+        rows = load(path)
+    except Exception:
+        return None
+    seen = False
+    n = 0
+    verifier = None
+    if require_verified:
+        try:
+            from . import verifyproof
+            verifier = verifyproof.verified_row
+        except Exception:
+            verifier = lambda _row: False
+    for r in rows:
+        if str(r.get("batch") or "") != bid:
+            continue
+        seen = True
+        if require_verified:
+            if verifier(r):
+                n += 1
+        elif str(r.get("result") or "") == "ok":
+            n += 1
+    return n if seen else None
+
+
+def _day_of(r):
+    d = str(r.get("day") or "")
+    try:
+        return datetime.date(int(d[0:4]), int(d[5:7]), int(d[8:10]))
+    except Exception:
+        return None
+
+
+def _monday(d):
+    return d - datetime.timedelta(days=d.weekday())
+
+
+def _atomic_write(path, text, encoding="utf-8"):
+    tmp = path + ".tmp_%d" % os.getpid()
+    with io.open(tmp, "w", encoding=encoding, newline="") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+
+
+# ------------------------------------------------------------------ 汇总
+def agg(rows, start=None, end=None):
+    """把行汇总成 {ok, skip, total, people, batches, days}。
+
+    start/end 是 datetime.date（含端点）；None 表示不限。
+    """
+    ok = skip = 0
+    people = set()
+    batches = set()
+    days = collections.Counter()
+    for r in rows:
+        d = _day_of(r)
+        if d is None:
+            continue
+        if start is not None and d < start:
+            continue
+        if end is not None and d > end:
+            continue
+        res = str(r.get("result") or "")
+        if res == "ok":
+            ok += 1
+            people.add((r.get("name"), r.get("post")))
+        else:
+            skip += 1
+        days[d.isoformat()] += 1
+        if r.get("batch"):
+            batches.add(r.get("batch"))
+    return {"ok": ok, "skip": skip, "total": ok + skip,
+            "people": len(people), "batches": len(batches), "days": days}
+
+
+def daily_rows(rows, days=14, today=None):
+    """最近 N 天，每天一行。"""
+    today = today or datetime.date.today()
+    out = []
+    for i in range(days - 1, -1, -1):
+        d = today - datetime.timedelta(days=i)
+        a = agg(rows, d, d)
+        a["date"] = d.isoformat()
+        out.append(a)
+    return out
+
+
+def weekly_rows(rows, weeks=8, today=None):
+    """最近 N 周（周一到周日），每周一行。"""
+    today = today or datetime.date.today()
+    this_mon = _monday(today)
+    out = []
+    for i in range(weeks - 1, -1, -1):
+        start = this_mon - datetime.timedelta(weeks=i)
+        end = start + datetime.timedelta(days=6)
+        a = agg(rows, start, end)
+        a.update(week=start.isocalendar()[1], year=start.isocalendar()[0],
+                 start=start.isoformat(), end=end.isoformat(),
+                 active=len([d for d in a["days"] if a["days"][d]]))
+        out.append(a)
+    return out
+
+
+def post_rows(rows, start=None, end=None, top=15):
+    """按岗位汇总 ok 数。"""
+    c = collections.Counter()
+    for r in rows:
+        d = _day_of(r)
+        if d is None:
+            continue
+        if start is not None and d < start:
+            continue
+        if end is not None and d > end:
+            continue
+        if str(r.get("result")) == "ok":
+            c[str(r.get("post") or "（没记岗位）")] += 1
+    return c.most_common(top)
+
+
+def today_line(rows=None, today=None):
+    rows = rows if rows is not None else load()
+    today = today or datetime.date.today()
+    a = agg(rows, today, today)
+    return "%s 确认 %d ｜ 跳过 %d ｜ 读取 %d ｜ 人头 %d" % (
+        today.isoformat(), a["ok"], a["skip"], a["total"], a["people"])
+
+
+# ------------------------------------------------------------------ 审计
+def reason_cat(r):
+    """把一条跳过记录归到一个粗类里（报告用，不改变账本）。"""
+    reason = str(r.get("reason") or "")
+    stage = str(r.get("stage") or "")
+    if stage == "scan":
+        return "卡片阶段跳过"
+    if stage == "right_full":
+        return "右侧已满/无位"
+    if stage == "verify":
+        return "校验阶段"
+    if stage == "unread":
+        return "读不出"
+    if "期望城市" in reason:
+        return "城市不符"
+    if "加分" in reason or "加权" in reason:
+        return "关键词/加权分不够"
+    if "必要条件" in reason:
+        return "必要条件不符"
+    if "已沟通" in reason or "沟通过" in reason:
+        return "已沟通"
+    if "性别" in reason:
+        return "性别不符"
+    if "年龄" in reason:
+        return "年龄不符"
+    if "学历" in reason:
+        return "学历不符"
+    if "经验" in reason:
+        return "经验不符"
+    if "薪资" in reason:
+        return "薪资不符"
+    if "活跃" in reason:
+        return "活跃度不符"
+    if "重复" in reason or "打过" in reason:
+        return "重复/已打过"
+    return "其它"
+
+
+def skip_breakdown(rows, start=None, end=None):
+    """跳过原因粗分类计数。返回 [(类, 数量)]，按数量降序。"""
+    c = collections.Counter()
+    for r in rows:
+        d = _day_of(r)
+        if d is None:
+            continue
+        if start is not None and d < start:
+            continue
+        if end is not None and d > end:
+            continue
+        if str(r.get("result")) == "ok":
+            continue
+        c[reason_cat(r)] += 1
+    return c.most_common()
+
+
+def _kw_base(tok):
+    """去掉引擎附加的「（供应商质量）」标签，便于和配置词表对齐。"""
+    t = str(tok or "").strip()
+    return t.split("（")[0].strip()
+
+
+_HIT_RE = re.compile(r"(\d+)个：(.+)$")
+_WEIGHTED_RE = re.compile(r"加权 \d+ 分 = (.+?)（要求")
+_ITEM_RE = re.compile(r"([^、()（）]+?)(?:\((\d+)\))?(?:、|$)")
+_ZERO_RE = re.compile(r"一条没中")
+_READ_RE = re.compile(r"读了 (\d+) 字")
+_NEAR_RE = re.compile(r"加分只 (\d+) 分（要求 (\d+) 分）")
+
+
+def keyword_audit(rows, days=7, today=None):
+    """按岗位审计关键词：确认率、零命中、差一分、死词、可疑词。
+
+    只读账本 + config.json，不改任何配置。返回 [dict]。
+    """
+    today = today or datetime.date.today()
+    start = today - datetime.timedelta(days=days - 1)
+    try:
+        cfg = json.load(io.open(os.path.join(APP_DIR, "config.json"),
+                                encoding="utf-8"))
+        profiles = (cfg.get("greet") or {}).get("post_profiles") or {}
+    except Exception:
+        profiles = {}
+
+    stat = collections.defaultdict(lambda: {
+        "reads": 0, "ok": 0, "skip": 0, "zero": 0, "near1": 0,
+        "city": 0, "short": 0, "used": collections.Counter(),
+        "okw": collections.Counter()})
+    for r in rows:
+        d = _day_of(r)
+        if d is None or d < start or d > today:
+            continue
+        p = str(r.get("post") or "?")
+        s = stat[p]
+        s["reads"] += 1
+        if str(r.get("result")) == "ok":
+            s["ok"] += 1
+            m = _HIT_RE.search(str(r.get("hits") or ""))
+            if m:
+                for tok in m.group(2).split("、"):
+                    base = _kw_base(tok)
+                    if base:
+                        s["used"][base] += 1
+                        s["okw"][base] += 1
+            continue
+        s["skip"] += 1
+        reason = str(r.get("reason") or "")
+        if _ZERO_RE.search(reason):
+            s["zero"] += 1
+            m = _READ_RE.search(reason)
+            if m and int(m.group(1)) < 100:
+                s["short"] += 1
+        if "期望城市" in reason:
+            s["city"] += 1
+        m = _NEAR_RE.search(reason)
+        if m and int(m.group(2)) >= 2 and int(m.group(1)) == int(m.group(2)) - 1:
+            s["near1"] += 1
+        m = _WEIGHTED_RE.search(reason)
+        if m:
+            for mm in _ITEM_RE.finditer(m.group(1)):
+                base = _kw_base(mm.group(1))
+                if base and base != "无":
+                    s["used"][base] += 1
+
+    out = []
+    for p, s in stat.items():
+        if s["reads"] < 20:
+            continue
+        conf = profiles.get(p) or {}
+        configured = [str(x) for x in (conf.get("keywords") or [])]
+        dead = [k for k in configured if not s["used"].get(_kw_base(k))]
+        suspicious = []
+        for k in configured:
+            kk = str(k).strip()
+            if len(kk) <= 1 or re.fullmatch(r"[\d.\-+~]{1,4}", kk):
+                suspicious.append(kk)
+        top = [(k, s["okw"][k], s["used"][k])
+               for k, _n in s["okw"].most_common(5)]
+        out.append({
+            "post": p, "reads": s["reads"], "ok": s["ok"], "skip": s["skip"],
+            "rate": s["ok"] * 100.0 / max(1, s["reads"]),
+            "zero": s["zero"], "zero_pct": s["zero"] * 100.0 / max(1, s["skip"]),
+            "near1": s["near1"], "city": s["city"], "short": s["short"],
+            "configured": len(configured), "dead": dead, "suspicious": suspicious,
+            "top": top,
+        })
+    out.sort(key=lambda x: -x["reads"])
+    return out
+
+
+def near_miss_rows(rows, start=None, end=None):
+    """差一分的人（过必要条件，加分只差一条）。只记录，不自动打招呼。"""
+    out = []
+    for r in rows:
+        d = _day_of(r)
+        if d is None:
+            continue
+        if start is not None and d < start:
+            continue
+        if end is not None and d > end:
+            continue
+        if str(r.get("result")) == "ok":
+            continue
+        reason = str(r.get("reason") or "")
+        m = _NEAR_RE.search(reason)
+        if not m:
+            continue
+        got, req = int(m.group(1)), int(m.group(2))
+        if req < 2 or got != req - 1:
+            continue
+        out.append({"day": d.isoformat(), "post": r.get("post") or "",
+                    "name": r.get("name") or "", "uid": r.get("uid") or "",
+                    "got": got, "need": req, "reason": reason})
+    return out
+
+
+def near_miss_csv_path(day):
+    return os.path.join(LOGDIR, "差一分-%s.csv" % day.strftime("%Y%m%d"))
+
+
+def write_near_miss(rows, today=None, log=None):
+    """把当天的差一分名单写成 CSV（带 BOM，Excel 直接开）。"""
+    today = today or datetime.date.today()
+    items = near_miss_rows(rows, today, today)
+    path = near_miss_csv_path(today)
+    try:
+        os.makedirs(LOGDIR, exist_ok=True)
+        tmp = path + ".tmp_%d" % os.getpid()
+        with io.open(tmp, "w", encoding="utf-8-sig", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["日期", "岗位", "姓名", "uid", "命中", "要求", "原因"])
+            for a in items:
+                w.writerow([a["day"], a["post"], a["name"], a["uid"],
+                            a["got"], a["need"], a["reason"]])
+        os.replace(tmp, path)
+    except Exception as exc:
+        if log:
+            log("[账本] 差一分名单写失败：%s" % exc)
+        return None, 0
+    return path, len(items)
+
+
+def _md_skip_reasons(rows, start, end):
+    out = ["| 跳过原因 | 数量 | 占比 |", "|---|---:|---:|"]
+    items = skip_breakdown(rows, start, end)
+    total = sum(n for _k, n in items)
+    for k, n in items:
+        out.append("| %s | %d | %.1f%% |" % (k, n, n * 100.0 / max(1, total)))
+    out.append("| **合计** | **%d** | 100%% |" % total)
+    return "\n".join(out)
+
+
+def _md_keyword_audit(rows, today, days=7):
+    items = keyword_audit(rows, days=days, today=today)
+    out = ["| 岗位 | 读取 | 确认 | 确认率 | 零命中 | 差1分 | 城市 | 死词/词数 |",
+           "|---|---:|---:|---:|---:|---:|---:|---:|"]
+    for a in items:
+        out.append("| %s | %d | %d | %.1f%% | %d | %d | %d | %d/%d |" % (
+            a["post"], a["reads"], a["ok"], a["rate"], a["zero"],
+            a["near1"], a["city"], len(a["dead"]), a["configured"]))
+    warn = []
+    for a in items:
+        flags = []
+        if a["zero_pct"] >= 50 and a["skip"] >= 50:
+            flags.append("零命中 %.0f%%" % a["zero_pct"])
+        if a["configured"] and len(a["dead"]) * 100.0 / a["configured"] >= 30:
+            flags.append("死词 %d/%d：%s" % (
+                len(a["dead"]), a["configured"], "、".join(a["dead"][:8])))
+        if a["near1"] >= 50:
+            flags.append("差1分 %d" % a["near1"])
+        if a["suspicious"]:
+            flags.append("可疑词 " + "、".join(a["suspicious"][:5]))
+        if flags:
+            warn.append("- **%s**：%s" % (a["post"], "；".join(flags)))
+    if warn:
+        out.append("\n需要处理：")
+        out.extend(warn[:12])
+    return "\n".join(out)
+
+
+# ------------------------------------------------------------------ 渲染
+def _md_table(daily):
+    out = ["| 日期 | 确认 | 跳过 | 总读取 | 去重人头 |",
+           "|---|---:|---:|---:|---:|"]
+    for a in daily:
+        out.append("| %s | %d | %d | %d | %d |" % (
+            a["date"], a["ok"], a["skip"], a["total"], a["people"]))
+    tot_ok = sum(a["ok"] for a in daily)
+    tot_skip = sum(a["skip"] for a in daily)
+    out.append("| **合计** | **%d** | **%d** | **%d** | — |" % (
+        tot_ok, tot_skip, tot_ok + tot_skip))
+    return "\n".join(out)
+
+
+def _md_week_table(weekly):
+    out = ["| 周 | 起止 | 确认 | 跳过 | 总读取 | 有数据天数 |",
+           "|---|---|---:|---:|---:|---:|"]
+    for a in weekly:
+        out.append("| %d-W%02d | %s ~ %s | %d | %d | %d | %d |" % (
+            a["year"], a["week"], a["start"], a["end"],
+            a["ok"], a["skip"], a["total"], a["active"]))
+    tot_ok = sum(a["ok"] for a in weekly)
+    tot_skip = sum(a["skip"] for a in weekly)
+    out.append("| **合计** | — | **%d** | **%d** | **%d** | — |" % (
+        tot_ok, tot_skip, tot_ok + tot_skip))
+    return "\n".join(out)
+
+
+def _md_posts(rows, start, end):
+    out = ["| 岗位 | 确认 |", "|---|---:|"]
+    for p, n in post_rows(rows, start, end):
+        out.append("| %s | %d |" % (p, n))
+    return "\n".join(out)
+
+
+def _csv_text(rows):
+    days = sorted({_day_of(r) for r in rows if _day_of(r)})
+    lines = ["日期,确认,跳过,总读取,去重人头"]
+    for d in days:
+        a = agg(rows, d, d)
+        lines.append("%s,%d,%d,%d,%d" % (d.isoformat(), a["ok"], a["skip"],
+                                         a["total"], a["people"]))
+    return "\n".join(lines) + "\n"
+
+
+def render_daily(rows, today=None, days=14):
+    today = today or datetime.date.today()
+    daily = daily_rows(rows, days=days, today=today)
+    a = daily[-1]
+    nm = len(near_miss_rows(rows, today, today))
+    out = ["# 打招呼日报 %s\n" % today.isoformat(),
+           "口径：确认 = 真的点了「打招呼」并成功；跳过 = 判定后跳过；"
+           "总读取 = 确认 + 跳过。\n",
+           "## 今天\n",
+           "- 确认：**%d**\n- 跳过：**%d**\n- 总读取：**%d**\n- 去重人头：**%d**\n"
+           "- 差一分待复核：**%d**（%s）\n"
+           % (a["ok"], a["skip"], a["total"], a["people"], nm,
+              near_miss_csv_path(today)),
+           "## 最近 %d 天\n" % days, _md_table(daily), ""]
+    start = today - datetime.timedelta(days=days - 1)
+    out.append("## 最近 %d 天跳过原因\n" % days)
+    out.append(_md_skip_reasons(rows, start, today))
+    out.append("")
+    mon = _monday(today)
+    out.append("## 本周岗位分布（%s ~ %s）\n" % (mon.isoformat(),
+                                                (mon + datetime.timedelta(days=6)).isoformat()))
+    out.append(_md_posts(rows, mon, mon + datetime.timedelta(days=6)))
+    out.append("\n---\n*自动生成：statreport.py，每批收尾 + 有新记录时（≤1 分钟）刷新。"
+               "手动在 BOSS 里点的招呼不在账本内。*\n")
+    return "\n".join(out)
+
+
+def render_weekly(rows, today=None, weeks=8):
+    today = today or datetime.date.today()
+    weekly = weekly_rows(rows, weeks=weeks, today=today)
+    cur = weekly[-1]
+    mon = _monday(today)
+    out = ["# 打招呼周报 %d-W%02d（%s ~ %s）\n" % (
+        cur["year"], cur["week"], cur["start"], cur["end"]),
+        "## 本周\n",
+        "- 确认：**%d**\n- 跳过：**%d**\n- 总读取：**%d**\n"
+        % (cur["ok"], cur["skip"], cur["total"]),
+        "## 本周每天\n"]
+    out.append(_md_table(daily_rows(rows, days=today.weekday() + 1, today=today)))
+    out.append("\n## 最近 %d 周\n" % weeks)
+    out.append(_md_week_table(weekly))
+    out.append("\n## 本周岗位分布\n")
+    out.append(_md_posts(rows, mon, mon + datetime.timedelta(days=6)))
+    start7 = today - datetime.timedelta(days=6)
+    out.append("\n## 最近 7 天跳过原因\n")
+    out.append(_md_skip_reasons(rows, start7, today))
+    out.append("\n## 最近 7 天岗位漏斗与关键词体检\n")
+    out.append(_md_keyword_audit(rows, today, days=7))
+    out.append("\n注：『零命中』= 读到的简历正文一条关键词都没中；"
+               "『差1分』= 命中数离本岗 keyword_min_hits 只差一条；"
+               "『死词』= 配置了但最近 7 天一次都没命中（可能不对口、拼错，或这个词是最近才加的）。")
+    if any(a["ok"] and not a["skip"] for a in weekly):
+        out.append("\n注：个别周 skip=0 是旧版账本只记「确认」、没记「跳过」，"
+                   "不代表那一周没读人；总读取 = 确认 + 跳过。")
+    out.append("\n---\n*自动生成：statreport.py，每批收尾 + 有新记录时（≤1 分钟）刷新。*\n")
+    return "\n".join(out)
+
+
+# ------------------------------------------------------------------ 对外
+def write_all(rows=None, log=None, today=None):
+    """生成 CSV + 日报 + 周报。返回路径与摘要。"""
+    rows = rows if rows is not None else load()
+    today = today or datetime.date.today()
+    try:
+        os.makedirs(LOGDIR, exist_ok=True)
+    except Exception:
+        pass
+    paths = {}
+    try:
+        _atomic_write(CSV_PATH, _csv_text(rows), encoding="utf-8-sig")
+        paths["csv"] = CSV_PATH
+    except Exception as exc:
+        if log:
+            log("[账本] CSV 写失败：%s" % exc)
+    nm_path, nm_n = write_near_miss(rows, today=today, log=log)
+    if nm_path:
+        paths["near_miss"] = nm_path
+        paths["near_miss_n"] = nm_n
+    daily_path = os.path.join(LOGDIR, "招呼日报-%s.md" % today.strftime("%Y%m%d"))
+    week = today.isocalendar()
+    weekly_path = os.path.join(
+        LOGDIR, "招呼周报-%d-W%02d.md" % (week[0], week[1]))
+    try:
+        daily_text = render_daily(rows, today=today)
+        weekly_text = render_weekly(rows, today=today)
+        _atomic_write(daily_path, daily_text)
+        paths["daily"] = daily_path
+        _atomic_write(weekly_path, weekly_text)
+        paths["weekly"] = weekly_path
+        # 再放一份「固定名」到程序目录，双击就能看最新，不用翻 logs
+        _atomic_write(os.path.join(APP_DIR, "招呼日报.md"), daily_text)
+        _atomic_write(os.path.join(APP_DIR, "招呼周报.md"), weekly_text)
+        paths["daily_latest"] = os.path.join(APP_DIR, "招呼日报.md")
+        paths["weekly_latest"] = os.path.join(APP_DIR, "招呼周报.md")
+    except Exception as exc:
+        if log:
+            log("[账本] 日报/周报写失败：%s" % exc)
+    paths["line"] = today_line(rows, today)
+    return paths
+
+
+def install(log=print):
+    """启动时写一遍，之后每批收尾 + 每分钟（有新记录时）自动刷新。"""
+    from . import boss_greet as bg
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        return False
+    try:
+        # 2026-12-09 补丁自检实测：启动时这一步独占 4.9 秒（读账本 + 写日报/周报），
+        # 是整条补丁链最慢的一环，且与「界面能不能用」无关。改成后台线程，
+        # 日志照旧落（晚几秒）；BOSS_STATREPORT_DEFER=0 回到同步。
+        import os as _os
+        import threading as _th
+
+        def _write_startup():
+            try:
+                info = write_all(log=log)
+                log("[账本] 今日：%s" % info.get("line"))
+                if info.get("daily"):
+                    log("[账本] 日报 -> %s" % info["daily"])
+                if info.get("weekly"):
+                    log("[账本] 周报 -> %s" % info["weekly"])
+            except Exception as exc:
+                log("[账本] 启动汇总失败（不影响跑批）：%s" % exc)
+
+        if str(_os.environ.get("BOSS_STATREPORT_DEFER", "1")).strip() == "0":
+            _write_startup()
+        else:
+            _th.Thread(target=_write_startup, name="statreport-startup",
+                       daemon=True).start()
+    except Exception as exc:
+        log("[账本] 启动汇总失败（不影响跑批）：%s" % exc)
+
+    if getattr(cls, "_statreport", False):
+        return False
+    orig = getattr(cls, "_run_done", None)
+    if orig is None:
+        return False
+
+    def _run_done(self, *a, **k):
+        try:
+            return orig(self, *a, **k)
+        finally:
+            try:
+                info = write_all()
+                bg.log.info("[账本] 今日：%s", info.get("line"))
+                bg.log.info("[账本] 日报 -> %s", info.get("daily"))
+            except Exception as exc:
+                bg.log.debug("批次收尾刷新账目失败（不影响结果）：%s", exc)
+
+    cls._run_done = _run_done
+    cls._statreport = True
+
+    # 2026-11-29：批次结果那行「本次确认=0」而实际打了 48（批次 204416-77ca）。
+    # 根因：summary.greetings 只在**每个岗位正常收尾**时 += n（_run_all 尾部），
+    # 停批（风控墙/上限/停止）发生在岗位中途，这一岗的 48 次永远没合并进总账；
+    # 而进度文件里 posts[].done 是实时累加的，48 就在那儿。
+    # 这里在写批次结果之前按岗位账目补正，顺带把「原因」从中止分支的 "-" 换成
+    # progress 里的 stop_reason（riskwall 已把真实原因写进去了）。
+    orig_lr = getattr(cls, "_log_run_result", None)
+    if orig_lr is not None and not getattr(orig_lr, "_stat_fix", 0):
+        def _log_run_result_fix(self, outcome, error_type, error_cause, *a, **k):
+            try:
+                sm = getattr(self, "summary", None)
+                data = getattr(getattr(self, "progress", None), "data", None) or {}
+                bid = str(getattr(self, "batch_id", "") or "")
+                # 优先用账本里这一批的确认条数（和「今日确认」同源，续跑/补打都
+                # 不会重复算）；账本读不到才退回 progress 的岗位合计。
+                total = count_batch(bid)
+                how = "账本"
+                if total is None:
+                    how = "岗位账目"
+                    total = 0
+                    for r in (data.get("posts") or []):
+                        if not isinstance(r, dict):
+                            continue
+                        try:
+                            total += int(r.get("done") or 0)
+                        except Exception:
+                            pass
+                g = int(getattr(sm, "greetings", 0) or 0)
+                if sm is not None and g == 0 and total > 0:
+                    sm.greetings = total
+                    bg.log.warning(
+                        "[账本口径] 本批实际打招呼 %d 次（%s）—— 总账计数器停在 0："
+                        "停批发生在岗位中途，这一岗没走收尾、没合并进总账。"
+                        "按%s补正，批次结果与「本批 0 次」提示都用这个数"
+                        % (total, how, how))
+                if (error_cause in (None, "", "-")) and data.get("stop_reason"):
+                    error_cause = data.get("stop_reason")
+            except Exception as exc:
+                try:
+                    bg.log.debug("[账本口径] 补正失败（不影响结果）：%s", exc)
+                except Exception:
+                    pass
+            return orig_lr(self, outcome, error_type, error_cause, *a, **k)
+
+        _log_run_result_fix.__name__ = "_log_run_result"
+        _log_run_result_fix.__doc__ = getattr(orig_lr, "__doc__", None)
+        _log_run_result_fix._stat_fix = 1
+        cls._log_run_result = _log_run_result_fix
+
+    # 长批次中途也能看到最新数字：账本一变就刷新，最多每分钟查一次。
+    # 只有 mtime 变了才重写，空闲时不产生 IO。
+    try:
+        import threading
+
+        def _tick():
+            last = _mtime()
+            while True:
+                time.sleep(60.0)
+                mt = _mtime()
+                if mt and mt > last:
+                    last = mt
+                    try:
+                        write_all()
+                    except Exception:
+                        pass
+
+        if not getattr(cls, "_statreport_ticker", False):
+            t = threading.Thread(target=_tick, name="statreport-tick",
+                                 daemon=True)
+            t.start()
+            cls._statreport_ticker = True
+            log("[账本] 已装：账本一变就刷新（最多每分钟一次）")
+    except Exception as exc:
+        log("[账本] 实时刷新起不来（不影响跑批）：%s" % exc)
+
+    log("[账本] 已装：每批收尾自动刷新日报/周报")
+    return True
+
+
+def _mtime():
+    try:
+        return os.path.getmtime(LEDGER)
+    except Exception:
+        return 0.0
+
+
+def main():
+    try:
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8",
+                                      errors="replace")
+    except Exception:
+        pass
+    rows = load()
+    today = datetime.date.today()
+    print("账本：%s（%d 行）" % (LEDGER, len(rows)))
+    print("\n== 最近 14 天 ==")
+    print(_md_table(daily_rows(rows, days=14, today=today)))
+    print("\n== 最近 8 周 ==")
+    print(_md_week_table(weekly_rows(rows, weeks=8, today=today)))
+    print("\n== 本周岗位 ==")
+    mon = _monday(today)
+    print(_md_posts(rows, mon, mon + datetime.timedelta(days=6)))
+    info = write_all(rows=rows, log=print, today=today)
+    print("\n今日：%s" % info.get("line"))
+    for k in ("csv", "daily", "weekly"):
+        if info.get(k):
+            print("%-6s -> %s" % (k, info[k]))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,248 @@
+# -*- coding: utf-8 -*-
+"""readygate.py —— 开跑前「客户端就绪」硬门禁（2026-11-27）。
+
+背景
+----
+外部 AI 给的止损清单第一条是「换新顺序 + 就绪门禁」。顺序这条**字节码里已经对了**：
+
+    launch_client(cfg, force_restart=True) / _hard_restart(why)
+        → 先杀 boss-zhipin-daemon.exe（它会把客户端再拉起来抢窗口）
+        → 再杀 boss-zhipin.exe
+        → 带 greet.launch_args 重开（--force-renderer-accessibility /
+          --disable-features=CalculateNativeWinOcclusion）
+        → _wait_process_gone → _kill_flagless_dupes → 等树建好
+
+真正缺的是**就绪校验**：`running_client_flags_missing(cfg)` 只在
+`_startup_selfcheck` 里打一行 warning，不拦；于是「在跑的那只是 daemon 自己拉起来
+的裸客户端 / 用户双击开的」这种局面，程序照跑不误，结果 UIA 一个字读不到，整批
+0 个打招呼，还以为是关键词太严。
+
+2026-11-14 10:41（批次 101038-7883）原件：
+    boss-zhipin.exe 进程 8 个 ｜ 有窗口 2 个 ｜ 渲染子窗口 0 个 ｜ 读树 0 条
+    → 等 150 秒判死、岗位提前停；几分钟后同一台机器读得出 144 条字。
+
+本补丁做什么
+------------
+只包 `GreetRunner.greet_scanned(post, target)`（每岗总入口），**每批只在第一个
+岗位动手一次**（`_run_all` 里面重置标记）：
+
+  ① 查 `running_client_flags_missing(cfg)` —— 在跑的主进程缺不缺那两个参数。
+     不缺 → 打一行 `[就绪门禁] 客户端就绪`（带 hwnd），照原样跑。
+  ② 缺 → 按字节码自己的正规路子修：
+         `_kill_flagless_dupes(cfg)`  清掉 daemon 拉起的影子客户端
+         `launch_client(cfg, force_restart=True)`  带参数重开
+         `ensure_client_ready(cfg, budget=120)`  等到「有窗口且读得出字」
+     修完把结果记清楚（新 hwnd / 是否新启动 / 还缺什么）。
+  ③ 修完仍然读不出字（hwnd=0）→ 打 error 级 `[就绪门禁]`，**本岗位直接返回 0**，
+     不点任何人、不硬撑；下一岗会再查一次（标记只对第一批第一个岗生效，
+     所以不会每个岗都重启客户端）。
+
+不碰的东西
+----------
+判定、关键词、必要条件、阈值、词表、筛选、次数、城市、活跃度、点击节奏 —— 全不动。
+只有在「启动参数缺」这一种情形下才会杀/重开客户端，而且用的是字节码现成的函数。
+
+回滚
+----
+`bootstrap.PATCHES` 里删掉 "readygate"（文件留着）；或设 `BOSS_READYGATE=0`。
+"""
+import os
+import time
+
+APP_DIR = os.environ.get("BOSS_APPDIR") or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))
+
+
+def _on():
+    v = str(os.environ.get("BOSS_READYGATE", "1")).strip().lower()
+    return v not in ("0", "false", "off", "no")
+
+
+def _post_name(post):
+    if post is None:
+        return ""
+    if isinstance(post, str):
+        return post.strip()
+    return str(getattr(post, "post_name", "") or "").strip()
+
+
+def install(log=print):
+    """装上就绪门禁。返回 True = 装上了。"""
+    try:
+        from . import boss_greet
+    except Exception as exc:
+        log("[就绪门禁] 装不上（不影响跑批）：%s" % exc)
+        return False
+
+    cls = getattr(boss_greet, "GreetRunner", None)
+    if cls is None:
+        log("[就绪门禁] 找不到 GreetRunner（版本对不上？）")
+        return False
+
+    glog = getattr(boss_greet, "log", None)
+
+    def _say(level, fmt, *args):
+        fn = getattr(glog, level, None) if glog is not None else None
+        for f in (fn, getattr(glog, "info", None), log if callable(log) else None):
+            try:
+                if f is not None:
+                    f(fmt % args if args else fmt)
+                    return
+            except Exception:
+                continue
+
+    # ---- 每批开跑时重置一次标记 ----
+    if not getattr(cls, "_rg_batch_installed", False):
+        _orig_run_all = cls._run_all
+
+        def _run_all_ready(self, *a, **k):
+            self._rg_fixes = 0
+            self._rg_ok_once = False
+            self._rg_done = False
+            return _orig_run_all(self, *a, **k)
+
+        _run_all_ready.__name__ = "_run_all"
+        _run_all_ready.__doc__ = getattr(_orig_run_all, "__doc__", None)
+        cls._run_all = _run_all_ready
+        cls._rg_batch_installed = True
+
+    # ---- 每个岗位开工前都查一遍（每批最多动手修 2 次） ----
+    if not getattr(cls, "_rg_gate_installed", False):
+        _orig_scanned = cls.greet_scanned
+
+        def greet_scanned_ready(self, post, target, *a, **k):
+            if not _on():
+                return _orig_scanned(self, post, target, *a, **k)
+            try:
+                if getattr(self, "dry_run", False):
+                    return _orig_scanned(self, post, target, *a, **k)
+                cfg = getattr(self, "cfg", None)
+                if cfg is None:
+                    return _orig_scanned(self, post, target, *a, **k)
+                pname = _post_name(post) or "（本岗）"
+                t0 = time.time()
+
+                miss = []
+                try:
+                    miss = list(boss_greet.running_client_flags_missing(cfg) or [])
+                except Exception as exc:
+                    _say("info", "[就绪门禁] 查客户端启动参数失败（按齐全处理）：%s", exc)
+
+                if not miss:
+                    if not getattr(self, "_rg_ok_once", False):
+                        self._rg_ok_once = True
+                        _say("info", "[就绪门禁] 客户端就绪：启动参数齐全，本批第一个"
+                                     "岗位「%s」直接开跑", pname)
+                    return _orig_scanned(self, post, target, *a, **k)
+
+                fixes = int(getattr(self, "_rg_fixes", 0) or 0)
+                if fixes >= 2:
+                    _say("warning", "[就绪门禁] 岗位「%s」开工前仍缺启动参数（%s），"
+                                   "本批已经修过 %d 次，不再重开 —— 照原样跑，"
+                                   "读不出字会落到空批救援", pname, "、".join(miss), fixes)
+                    return _orig_scanned(self, post, target, *a, **k)
+                self._rg_fixes = fixes + 1
+
+                _say("warning", "[就绪门禁] 岗位「%s」开工前发现客户端缺启动参数：%s —— "
+                               "这种客户端 UIA 常常一个字读不到（整批 0 个的常见来源），"
+                               "先清影子进程再带参数重开", pname, "、".join(miss))
+                try:
+                    killed = boss_greet._kill_flagless_dupes(cfg)
+                    if killed:
+                        _say("info", "[就绪门禁] 清掉 %d 只不带参数的影子客户端",
+                             int(killed))
+                except Exception as exc:
+                    _say("info", "[就绪门禁] 清影子进程失败（继续重开）：%s", exc)
+                try:
+                    boss_greet.launch_client(cfg, force_restart=True)
+                except Exception as exc:
+                    _say("warning", "[就绪门禁] 带参数重开客户端失败：%s", exc)
+                hwnd = 0
+                try:
+                    hwnd, fresh = boss_greet.ensure_client_ready(
+                        cfg, budget=120.0)
+                    hwnd = int(hwnd or 0)
+                    _say("info", "[就绪门禁] 客户端重开完成：hwnd=%s 新启动=%s"
+                                "（%.0f 秒）", hwnd or "0", bool(fresh),
+                           time.time() - t0)
+                except Exception as exc:
+                    _say("warning", "[就绪门禁] 等客户端就绪失败：%s", exc)
+                left = []
+                try:
+                    left = list(boss_greet.running_client_flags_missing(cfg) or [])
+                except Exception:
+                    pass
+                if hwnd <= 0:
+                    _say("error", "[就绪门禁] 客户端重开后仍然读不出界面（hwnd=0，"
+                                 "还缺 %s）—— 本岗位不打，直接过；请人工看一眼客户端"
+                                 "是不是白屏/没登录", "、".join(left) or "无")
+                    try:
+                        self.summary.details.append(
+                            "%s：客户端没就绪（启动参数缺 %s），本岗位跳过"
+                            % (pname, "、".join(left) or "重开失败"))
+                    except Exception:
+                        pass
+                    return 0
+                _say("info", "[就绪门禁] 客户端已就绪（还缺 %s），岗位「%s」开跑",
+                     "、".join(left) or "无", pname)
+            except Exception as exc:
+                _say("info", "[就绪门禁] 检查失败（按原逻辑跑，不影响跑批）：%s", exc)
+            return _orig_scanned(self, post, target, *a, **k)
+
+        greet_scanned_ready.__name__ = "greet_scanned"
+        greet_scanned_ready.__doc__ = getattr(_orig_scanned, "__doc__", None)
+        cls.greet_scanned = greet_scanned_ready
+        cls._rg_gate_installed = True
+        log("[就绪门禁] 已装：每岗开工前核对客户端启动参数，"
+            "缺了就清影子进程 + 带参数重开（BOSS_READYGATE=0 可关）")
+
+    # ---- 每次换新之后也核一遍（daemon 会抢着拉一只裸的回来） ----
+    if not getattr(cls, "_rg_recycle_installed", False):
+        _orig_recycle = cls._recycle_if_stale
+
+        def _recycle_if_stale_ready(self, *a, **k):
+            out = _orig_recycle(self, *a, **k)
+            try:
+                if not out or not _on():
+                    return out
+                if getattr(self, "dry_run", False):
+                    return out
+                cfg = getattr(self, "cfg", None)
+                if cfg is None:
+                    return out
+                miss = list(boss_greet.running_client_flags_missing(cfg) or [])
+                if not miss:
+                    _say("info", "[就绪门禁] 换新后核对：启动参数齐全，接着跑")
+                    return out
+                _say("warning", "[就绪门禁] 换新后客户端又缺参数：%s —— "
+                               "daemon 抢着拉了一只裸的回来，清掉再等它读得出字",
+                     "、".join(miss))
+                try:
+                    killed = boss_greet._kill_flagless_dupes(cfg)
+                    if killed:
+                        _say("info", "[就绪门禁] 换新后清掉 %d 只影子客户端",
+                             int(killed))
+                except Exception as exc:
+                    _say("info", "[就绪门禁] 换新后清影子进程失败：%s", exc)
+                hwnd = 0
+                try:
+                    hwnd, fresh = boss_greet.ensure_client_ready(cfg, budget=90.0)
+                    hwnd = int(hwnd or 0)
+                except Exception as exc:
+                    _say("warning", "[就绪门禁] 换新后等客户端就绪失败：%s", exc)
+                if hwnd <= 0:
+                    _say("error", "[就绪门禁] 换新后客户端读不出界面（hwnd=0）—— "
+                                 "后面的岗位会再查一次")
+                else:
+                    _say("info", "[就绪门禁] 换新后客户端已就绪：hwnd=%s", hwnd)
+            except Exception as exc:
+                _say("info", "[就绪门禁] 换新后核对失败（不影响跑批）：%s", exc)
+            return out
+
+        _recycle_if_stale_ready.__name__ = "_recycle_if_stale"
+        _recycle_if_stale_ready.__doc__ = getattr(_orig_recycle, "__doc__", None)
+        cls._recycle_if_stale = _recycle_if_stale_ready
+        cls._rg_recycle_installed = True
+        log("[就绪门禁] 已装：换新之后核对一次（daemon 抢拉裸客户端会被清掉）")
+
+    return True

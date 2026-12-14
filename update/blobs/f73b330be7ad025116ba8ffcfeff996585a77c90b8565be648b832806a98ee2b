@@ -1,0 +1,250 @@
+# -*- coding: utf-8 -*-
+"""配置跨网络.pyw —— 在「那台电脑」上填只读令牌和邮箱，不用回发布机重打包。
+
+什么时候用
+----------
+同一个局域网：不用打开这个，装完直接能更新/交日志。
+不在同一个网络：双击这个，填两样东西，点保存，再点「立即巡检一次」。
+
+  ① GitHub 只读令牌（更新用）
+     GitHub → Settings → Developer settings → Personal access tokens →
+     Fine-grained tokens → 只选 hujitian/boss-update → Contents = Read-only
+
+  ② 邮箱 SMTP 授权码（日志用，可选）
+     QQ 邮箱 → 设置 → 账户 → POP3/SMTP → 生成授权码
+
+保存前会备份 config.json（.bak_时间戳）；令牌只写本机 config.json，
+不会上传到任何地方；诊断包里的 config.sanitized.json 会把它隐去。
+"""
+import io
+import json
+import os
+import shutil
+import sys
+import time
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+CFG = os.path.join(HERE, "config.json")
+RAW = "https://raw.githubusercontent.com/hujitian/boss-update/main/update"
+GH_PROXY = "https://gh-proxy.com/" + RAW
+
+
+def _load():
+    try:
+        with io.open(CFG, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save(d):
+    if os.path.isfile(CFG):
+        shutil.copy2(CFG, CFG + ".bak_" + time.strftime("%Y%m%d_%H%M%S"))
+    tmp = CFG + ".tmp"
+    with io.open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, CFG)
+
+
+def _smtp_from_ui(v):
+    host = v["host"].strip()
+    to = v["to"].strip()
+    if not host or not to:
+        return {}
+    return {
+        "host": host,
+        "port": int(v["port"] or 465),
+        "ssl": str(v["ssl"]).lower() not in ("0", "false", "no"),
+        "user": v["user"].strip(),
+        "password": v["password"],
+        "to": to,
+        # 没填账号时用收件人当发件人（少数内网 SMTP 才这样用）
+        "sender": v["user"].strip() or to,
+        "subject": "[BOSS日志]",
+    }
+
+
+def _test_update(bearer, say):
+    if not bearer:
+        say("先填 GitHub 只读令牌")
+        return False
+    from rpa_replica import updater
+    for src in (GH_PROXY, RAW):
+        say("测试源：%s" % src)
+        try:
+            man = updater.fetch_manifest(src, timeout=20, bearer=bearer)
+            say("  OK  %s build %s（%d 个文件）"
+                % (man.get("version"), man.get("build"), len(man.get("files") or [])))
+            return True
+        except Exception as exc:
+            say("  失败：%s" % exc)
+    return False
+
+
+def _test_mail(v, say):
+    smtp = _smtp_from_ui(v)
+    if not smtp:
+        say("先填 SMTP 主机和收件邮箱")
+        return False
+    import 日志回传 as ls
+    zp = os.path.join(os.environ.get("TEMP") or ".", "_boss_smtp_test.zip")
+    try:
+        with zipfile.ZipFile(zp, "w") as z:
+            z.writestr("machine.txt", "BOSS 邮件通道测试\n")
+            z.writestr("版本.json", json.dumps(
+                {"version": "test", "build": 0, "patch_stamp": "", "patches": 0},
+                ensure_ascii=False))
+        return ls._send_mail(zp, smtp, log=say)
+    finally:
+        try:
+            os.remove(zp)
+        except Exception:
+            pass
+
+
+def _run_patrol(say):
+    py = os.path.join(os.path.dirname(sys.executable), "python.exe")
+    if not os.path.isfile(py):
+        py = sys.executable
+    p = os.path.join(HERE, "自动巡检.pyw")
+    import subprocess
+    try:
+        r = subprocess.run([py, "-X", "utf8", p, "--once", "--force"],
+                           capture_output=True, text=True, errors="replace",
+                           timeout=240,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        out = ((r.stdout or "") + (r.stderr or "")).strip()
+        for line in out.splitlines()[-12:]:
+            say(line)
+        return r.returncode == 0
+    except Exception as exc:
+        say("巡检出错：%s" % exc)
+        return False
+
+
+def main():
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+
+    root = tk.Tk()
+    root.title("BOSS招聘助手 · 跨网络配置")
+    root.geometry("760x620")
+    cfg = _load()
+    u = cfg.get("update") or {}
+    ship = (cfg.get("logs") or {}).get("ship") or {}
+    smtp = ship.get("smtp") or {}
+
+    pad = {"padx": 10, "pady": 4}
+    ttk.Label(root, text="① GitHub 只读令牌（更新用；只选 boss-update，Contents: Read-only）").pack(
+        anchor="w", **pad)
+    bearer = tk.StringVar(value=str(u.get("token_bearer") or ""))
+    e1 = ttk.Entry(root, textvariable=bearer, show="*")
+    e1.pack(fill="x", padx=10)
+
+    ttk.Label(root, text="② 邮箱 SMTP（日志用；QQ/163 填授权码，不是登录密码）").pack(
+        anchor="w", **pad)
+    f = tk.Frame(root, padx=10)
+    f.pack(fill="x")
+    v = {
+        "host": tk.StringVar(value=str(smtp.get("host") or "smtp.qq.com")),
+        "port": tk.StringVar(value=str(smtp.get("port") or 465)),
+        "user": tk.StringVar(value=str(smtp.get("user") or "")),
+        "password": tk.StringVar(value=str(smtp.get("password") or "")),
+        "to": tk.StringVar(value=str(smtp.get("to") or "")),
+        "ssl": tk.BooleanVar(value=bool(smtp.get("ssl", True))),
+    }
+    rows = [("SMTP 主机", "host", 20), ("端口", "port", 8),
+            ("账号", "user", 26), ("授权码", "password", 26), ("收件邮箱", "to", 26)]
+    for i, (label, key, width) in enumerate(rows):
+        ttk.Label(f, text=label, width=10).grid(row=i, column=0, sticky="w", pady=2)
+        show = "*" if key == "password" else ""
+        ttk.Entry(f, textvariable=v[key], width=width, show=show).grid(
+            row=i, column=1, sticky="w", pady=2)
+    ttk.Checkbutton(f, text="SSL（465 端口勾上；587 用 STARTTLS 时取消）",
+                    variable=v["ssl"]).grid(row=5, column=1, sticky="w", pady=2)
+
+    status = tk.Text(root, height=14, wrap="word")
+    status.pack(fill="both", expand=True, padx=10, pady=8)
+    status.configure(state="disabled")
+
+    def say(text):
+        status.configure(state="normal")
+        status.insert("end", "%s %s\n" % (time.strftime("%H:%M:%S"), text))
+        status.see("end")
+        status.configure(state="disabled")
+        root.update_idletasks()
+
+    def do_save():
+        tok = bearer.get().strip()
+        d = _load()
+        d.setdefault("update", {})["token_bearer"] = tok
+        sh = d.setdefault("logs", {}).setdefault("ship", {})
+        s = _smtp_from_ui({k: var.get() for k, var in v.items()})
+        if s:
+            sh["smtp"] = s
+        else:
+            sh.pop("smtp", None)
+        try:
+            _save(d)
+            say("已保存到 config.json（旧文件已备份 .bak_时间戳）")
+            messagebox.showinfo("已保存", "配置已写入。\n点「立即巡检一次」验证更新和日志。")
+        except Exception as exc:
+            say("保存失败：%s" % exc)
+            messagebox.showerror("保存失败", str(exc))
+
+    def do_test_update():
+        say("—— 测试更新源 ——")
+        _test_update(bearer.get().strip(), say)
+
+    def do_test_mail():
+        say("—— 测试邮件 ——")
+        _test_mail({k: var.get() for k, var in v.items()}, say)
+
+    def do_patrol():
+        say("—— 立即巡检一次 ——")
+        _run_patrol(say)
+
+    bar = tk.Frame(root, padx=10)
+    bar.pack(fill="x", pady=(0, 8))
+    for text, cb in (("测试更新源", do_test_update), ("发测试邮件", do_test_mail),
+                     ("保存", do_save), ("立即巡检一次", do_patrol)):
+        ttk.Button(bar, text=text, command=cb).pack(side="left", padx=(0, 8))
+    ttk.Button(bar, text="关闭", command=root.destroy).pack(side="right")
+
+    say("同局域网不用填，直接关掉。跨网络：填①或②，保存后点「立即巡检一次」。")
+    say("令牌只写本机 config.json；诊断包会隐去，不会发给别人。")
+    # 2026-11-30：远程排查先看这两行 —— 最近一批谁跑的、传没传出去
+    try:
+        lb = os.path.join(HERE, "logs", "最近批次.md")
+        if os.path.isfile(lb):
+            for line in io.open(lb, encoding="utf-8", errors="replace").read().splitlines()[:12]:
+                if line.strip():
+                    say(line[:160])
+    except Exception:
+        pass
+    try:
+        sj = os.path.join(HERE, ".update", "batchship_state.json")
+        if os.path.isfile(sj):
+            d = json.load(io.open(sj, encoding="utf-8"))
+            say("上次自动上传：批次 %s / %s" % (d.get("last_batch") or "-",
+                                              d.get("last_msg") or "-"))
+    except Exception:
+        pass
+    try:
+        root.update_idletasks()
+        w = max(760, root.winfo_reqwidth())
+        h = max(620, root.winfo_reqheight())
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        root.geometry("%dx%d" % (min(w, sw - 80), min(h, sh - 120)))
+    except Exception:
+        pass
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

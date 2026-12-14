@@ -1,0 +1,685 @@
+# -*- coding: utf-8 -*-
+"""docroot.py —— 筛选链路的「根」修正（缺陷③，2026-12-06）。
+
+现场
+----
+操作者原话：「根治各种筛选问题」「我选择了专业，但是上面却显示不出来」
+「要考虑到各种分辨率和屏幕尺寸对我们打招呼稳定性的影响」。
+
+2026-12-06 实机实测（客户区 2582x1562 / 1600x1000 / 1280x900，每档都是
+最小化→还原真重建后的新鲜树，用 treeguard.fresh_el 逐档确认）：
+
+  ① 冻结的 `filter_ui.doc()` 是这么写的（反汇编逐条核对）：
+
+         root = uia.find_window(main)                 # ← 主窗口根
+         for e in _walk(root, 0, 10):
+             if e.control_type == 'Document' and (e.name or '') == '推荐牛人':
+                 _doc_cache[key] = e
+                 return e
+         return None
+
+     本机主窗口（`Chrome_WidgetWin_0`）的 UIA 树**永久塌成 6~7 个节点、0 个
+     Document**，`element_from_handle(main)` 拿到的就是它 —— 于是 `doc()` 在
+     三档宽度上**全部返回 None**。
+
+  ② 名字条件本身没坏：活根（渲染子窗 `Chrome_RenderWidgetHostHWND`）上有两颗
+     Document —— `BOSS直聘`（14 个直接子节点）和 **`推荐牛人`（84 个直接子节点、
+     81 个 Text）**。「筛选·16」和「筛选条件」的**直接父节点就是这颗 推荐牛人
+     Document**（BFS 深度 5，祖先链 `Document:推荐牛人 ← Pane ← Document:BOSS直聘
+     ← Pane ← Document:BOSS直聘`）。所以冻结代码「只看 Document 直接子节点」这个
+     假设是成立的，唯一的病根就是**根选错了**。
+
+  ③ 连带塌掉的面积（`filter_ui` 69 个模块级函数里**只有 `doc` 一个**碰
+     `find_window`，其余全部经 `doc()` 漏斗）：
+
+         filter_ui 冻结：_all_texts / _deep_texts / chip_count / parse /
+             open_drawer / drawer_open / close_drawer / clear_all / confirm_ex /
+             apply_spec / _age_label / _drawer_point / _confirm_rect /
+             drawer_painted / dismiss_toast / dismiss_upgrade_card
+         补丁层：clickxy.parse / clickxy.close_drawer / filterpos._title_anchor /
+             filterguard._diag / majorcommit._count
+         → 实测 `chip_count` 三档宽度**恒为 0**，`clickxy.parse` 直接抛
+           「读不到「推荐牛人」页面」，`filterpos` 整条定位链返回 (None, None)。
+
+  ④ 还有两个**不经过 `doc()`**、自己拿主根的补丁层函数，同样永久失效：
+         `profpick._nodes`（专业弹层的全部读数；`majorcommit` 也调它）
+         `agedrift._ensure_drawer`（年龄兜底开抽屉）
+
+  ⑤ 窄窗口的第二重坑：客户区 1280 时徽标「筛选·16」**被筛选行挤出视口**，
+     Chromium 给它的 BoundingRectangle 是屏幕 (0,0,0,0)（相对客户区 (11,11,11,11)，
+     零宽高）。冻结的 `_all_texts` 有 `r[2] > r[0] and r[3] > r[1]` 这道过滤，
+     就算根修好了也会把它筛掉 → `chip_count` 又变回 0，而 0 在调用方眼里等于
+     「一条条件都没设」（`majorcommit` 会按「专业未设」记账）。
+
+这个补丁做什么
+--------------
+  ① **只在筛选链路上换根**：`filter_ui.doc` / `profpick._nodes` /
+     `agedrift._ensure_drawer` 这三个入口在执行期间，把 `uia.find_window`
+     临时换成「主根读不到 Document 就改读渲染子窗」的版本，出来立刻还原。
+     —— **不全局改 `uia.find_window`**：treeguard 的 `main_dead` 判定和
+     treealive 的「树死了就重建」判定都依赖「主根就是死的」这个事实，全局换根
+     会把它们一起改掉，那是另一件事，不在这里做。
+  ② `chip_count` 读不到徽标时（原来直接当 0），补一次**不看矩形有效性**的
+     徽标扫描：先 Document 直接子节点，再全后代（只认工具栏带内或矩形退化的），
+     按名字读出 N。同时挂一个 `filter_ui.chip_probe(main)`，把
+     「读到了 N / 徽标被挤出视口 / 真没徽标 / 读不到页面」四种状态分开报，
+     调用方要区分时用它。
+  ③ 正常路径零改动：主根能读到 Document 的机器上，`find_window` 原样返回，
+     `chip_count` 走原函数，一个字节都不变。
+
+闸门与红线
+----------
+  · 只读 UIA，**不点击、不动窗口、不动鼠标键盘、不杀进程、不重开客户端**；
+  · 不碰验证码/登录态，不碰接口，不改词表/阈值/次数；
+  · `BOSS_DOCROOT=0` 整个不装；`BOSS_DOCROOT_CHIP=0` 只装换根、不改 chip_count
+    （用来单独回滚徽标那一刀）；删 `bootstrap.PATCHES` 里的 "docroot" 回滚。
+
+2026-12-11 提速（真机日志批次 101759-ca4a 的「勾选 44.2s / 确定 33.4s」）
+-----------------------------------------------------------------------
+`doc()` 在冻结代码里按 `int(main)` 缓存 Document，页面重渲染后缓存元素**可能**
+失效，这时 `doc()` 会重新走 `uia.find_window`。原来 `_child_root` 每次都：
+枚举渲染子窗 → 对每个候选跑一遍 `count_descendants`（整树 FindAll）→ 选节点
+最多的那个。实测 672 节点 0.66 秒；慢客户端 2917 节点就是 2.5~3 秒。一次筛选
+有二十多次 doc()，只要其中一部分走到换根，就是几十秒的可测固定成本。
+
+现在只缓存「哪个渲染子窗 + 它的节点数」：
+  · 同一主窗 20 秒内复用上次认准的渲染子窗（`_KID`），命中时仍按 hwnd 重新
+    取元素并验证 Document，失效就清缓存、退回完整枚举；
+  · 只有一个候选子窗时不再数节点；节点数只用于诊断日志，按子窗缓存 5 分钟；
+  · 换根结果与旧逻辑一致（多候选仍按节点数取最大）；其他补丁的挂点、
+    `uia.find_window` 的临时替换/还原、chip_count 口径一个字节都没改。
+  · 真机核对：`docroot.STATE["kid_hit"] / ["kid_scan"] / ["node_reads"]`
+    可以直接看出命中与整树 FindAll 的次数。
+"""
+import ctypes
+import time
+
+from . import patchutil as pu
+
+RENDER_CLASSES = ("Chrome_RenderWidgetHostHWND",)
+CHILD_TTL = 20.0          # 渲染子窗根的缓存秒数
+TOOLBAR_BAND = 200        # 工具栏带：窗口顶往下 200 像素
+WALK_LIMIT = 10           # 与冻结 doc() 的 _walk(root, 0, 10) 保持一致
+
+STATE = {
+    "ctx": 0,              # 换根上下文进入次数
+    "swapped": 0,          # find_window 实际换根次数
+    "kid_hit": 0,          # 渲染子窗缓存命中次数（2026-12-11 提速）
+    "kid_scan": 0,         # 渲染子窗重新枚举次数
+    "node_reads": 0,       # 真正跑整树 FindAll 数节点的次数
+    "said": 0,             # 已经响亮报过几次（最多 3 次）
+    "miss": 0,             # 换根也找不到能读到 Document 的根
+    "child_hwnd": 0,
+    "child_nodes": -1,
+    "chip_calls": 0,
+    "chip_fix": 0,         # 原函数读 0、被本补丁救回来的次数
+    "chip_offscreen": 0,
+    "chip_unreadable": 0,
+    "chip_nonum": 0,       # 徽标在、但这个客户端版本压根不显示条数
+    "last_probe": None,    # 最近一次 chip_count 里 chip_probe 的完整结论（免得调用方重读树）
+    "last_why": "",
+}
+
+_LOG = [None]
+_ORIG_FIND_WINDOW = [None]
+_DEPTH = [0]
+_CHILD = {"hwnd": 0, "el": None, "t": 0.0, "nodes": -1}
+# 2026-12-11 提速：渲染子窗解析结果缓存。
+# 现场证据：`doc()` 一次 6.7 秒，而 `_child_root` 每次都要枚举子窗 + 对每个
+# 候选跑一遍整树 FindAll 数节点（实测 672 节点 0.66s；慢客户端 2917 节点
+# 就是 2.5~3s）。这是每次换根都固定多出来的成本，和点击/OCR 无关。
+# 这里只缓存「哪个渲染子窗 + 它有几个节点」，命中时仍然按 hwnd 重新取元素并
+# 验证 Document，页面真的没了就退回完整枚举。换根结果与原来完全一致。
+_KID = {"hwnd": 0, "kid": 0, "nodes": -1, "t": 0.0}
+_NODES = {}                # 子窗 hwnd -> (节点数, 时间)；纯诊断，缓存 5 分钟
+KID_TTL = CHILD_TTL        # 渲染子窗缓存秒数（与 live_root 的 20 秒一致）
+NODE_TTL = 300.0
+
+
+def _say(msg, *a):
+    pu.say(_LOG[0], msg, *a)
+
+
+def _on(name, default=True):
+    return pu.env_on(name, default)
+
+
+# ------------------------------------------------------------------ 读根
+def _has_doc(el):
+    """这棵根上有没有 Document（实测 find(Document) 约 5 毫秒）。"""
+    try:
+        return el.find("Document") is not None
+    except Exception:
+        return False
+
+
+def _nodes_of(el):
+    try:
+        from . import uia as U
+        return int(U.count_descendants(el))
+    except Exception:
+        return -1
+
+
+def _render_children(hwnd):
+    """主窗口下面的渲染子窗口句柄（按类名筛）。读不到一律返回空表。"""
+    out = []
+    try:
+        from . import w32u
+        u32 = w32u.u32()
+    except Exception:
+        return out
+    kids = []
+
+    def cb(k, _):
+        kids.append(int(k))
+        return True
+
+    try:
+        u32.EnumChildWindows(ctypes.c_void_p(int(hwnd)), w32u.WNDENUMPROC(cb), 0)
+    except Exception:
+        return out
+    for k in kids:
+        try:
+            buf = ctypes.create_unicode_buffer(256)
+            u32.GetClassNameW(ctypes.c_void_p(k), buf, 256)
+        except Exception:
+            continue
+        if buf.value in RENDER_CLASSES:
+            out.append(k)
+    return out
+
+
+def _node_count(kid, k):
+    """节点数只用于诊断日志：按子窗 hwnd 缓存 5 分钟，避免每次 doc() 都数整树。"""
+    now = time.time()
+    hit = _NODES.get(k)
+    if hit is not None and now - hit[1] < NODE_TTL:
+        return hit[0]
+    if len(_NODES) > 32:
+        _NODES.clear()
+    STATE["node_reads"] += 1
+    n = _nodes_of(kid)
+    _NODES[k] = (n, now)
+    return n
+
+
+def _child_root(hwnd):
+    """主根读不到 Document 时，找渲染子窗口当根。返回 element 或 None。
+
+    2026-12-11：先查缓存（同一主窗 20 秒内复用上次认准的渲染子窗），命中时
+    只重新取元素 + 验证 Document，不再枚举子窗、也不再数整树节点。验证不过
+    （页面重建/子窗换了）就清缓存走完整枚举，结果与旧逻辑一致。
+    """
+    orig = _ORIG_FIND_WINDOW[0]
+    if orig is None:
+        return None
+    try:
+        h = int(hwnd or 0)
+    except Exception:
+        h = 0
+    now = time.time()
+    c = _KID
+    if h and c["hwnd"] == h and c["kid"] and now - c["t"] < KID_TTL:
+        kid = None
+        try:
+            kid = orig(c["kid"])
+        except Exception:
+            kid = None
+        if kid is not None and _has_doc(kid):
+            STATE["kid_hit"] += 1
+            STATE["child_hwnd"] = c["kid"]
+            STATE["child_nodes"] = c["nodes"]
+            return kid
+        c.update({"hwnd": 0, "kid": 0, "nodes": -1, "t": 0.0})
+
+    STATE["kid_scan"] += 1
+    cands = []
+    for k in _render_children(hwnd):
+        try:
+            kid = orig(k)
+        except Exception:
+            continue
+        if kid is None or not _has_doc(kid):
+            continue
+        cands.append((k, kid))
+    if not cands:
+        return None
+    if len(cands) == 1:
+        # 只有一个候选：选它不需要比节点数，省掉一次整树 FindAll。
+        k, kid = cands[0]
+        n = _node_count(kid, k) if STATE["said"] < 3 else -1
+    else:
+        best = None
+        for k, kid in cands:
+            n = _node_count(kid, k)
+            if best is None or n > best[0]:
+                best = (n, kid, k)
+        n, kid, k = best
+    STATE["child_hwnd"] = k
+    STATE["child_nodes"] = n
+    if h:
+        c.update({"hwnd": h, "kid": k, "nodes": n, "t": now})
+    return kid
+
+
+def live_root(hwnd):
+    """能读到 Document 的根：主窗口根不行就换渲染子窗口（带 20 秒缓存）。
+
+    公开出来是给验收脚本和别的补丁用的；本补丁自己的三个挂点走的是
+    `_find_window_live`（临时换掉 `uia.find_window`），不直接调它。
+    """
+    orig = _ORIG_FIND_WINDOW[0]
+    if orig is None:
+        try:
+            from . import uia as U
+            orig = U.find_window
+        except Exception:
+            return None
+    try:
+        h = int(hwnd or 0)
+    except Exception:
+        return None
+    if not h:
+        return None
+    now = time.time()
+    c = _CHILD
+    if c["hwnd"] == h and c["el"] is not None and now - c["t"] < CHILD_TTL:
+        return c["el"]
+    try:
+        el = orig(h)
+    except Exception:
+        el = None
+    if el is not None and _has_doc(el):
+        return el
+    kid = _child_root(h)
+    if kid is None:
+        STATE["miss"] += 1
+        STATE["last_why"] = "主根和渲染子窗都读不到 Document（hwnd=%s）" % h
+        return el
+    c.update({"hwnd": h, "el": kid, "t": now, "nodes": STATE["child_nodes"]})
+    return kid
+
+
+def _find_window_live(hwnd):
+    """临时顶替 `uia.find_window`：主根读不到 Document 就改读渲染子窗。
+
+    主根能读到 Document 时**原样返回**，一个字节都不改。
+    """
+    orig = _ORIG_FIND_WINDOW[0]
+    el = orig(hwnd)
+    if el is None or _has_doc(el):
+        return el
+    kid = _child_root(hwnd)
+    if kid is None:
+        STATE["miss"] += 1
+        STATE["last_why"] = "hwnd=%s 主根无 Document，渲染子窗也没有" % (hwnd,)
+        return el
+    STATE["swapped"] += 1
+    if STATE["said"] < 3:
+        STATE["said"] += 1
+        _say("[筛选根] 主窗口根读不到 Document（hwnd=%s），已改读渲染子窗口 "
+             "hwnd=%s（%s 个节点）—— 只读，不动窗口、不抢前台、不重开客户端。"
+             % (hwnd, STATE["child_hwnd"], STATE["child_nodes"]))
+    return kid
+
+
+class _LiveRoot(object):
+    """把 `uia.find_window` 临时换成换根版，出来立刻还原（可重入）。"""
+
+    def __enter__(self):
+        _DEPTH[0] += 1
+        if _DEPTH[0] == 1:
+            try:
+                from . import uia as U
+            except Exception:
+                _DEPTH[0] -= 1
+                return self
+            self._mod = U
+            self._old = U.find_window
+            U.find_window = _find_window_live
+            STATE["ctx"] += 1
+        return self
+
+    def __exit__(self, *exc):
+        _DEPTH[0] = max(0, _DEPTH[0] - 1)
+        if _DEPTH[0] == 0 and getattr(self, "_mod", None) is not None:
+            try:
+                self._mod.find_window = self._old
+            except Exception:
+                pass
+            self._mod = None
+        return False
+
+
+# ------------------------------------------------------------------ 徽标
+def _win_top(main):
+    try:
+        from . import w32u
+        from ctypes import wintypes
+        u32 = w32u.u32()
+        r = wintypes.RECT()
+        u32.GetWindowRect(ctypes.c_void_p(int(main)), ctypes.byref(r))
+        return int(r.top)
+    except Exception:
+        return 0
+
+
+def _badge_from_children(d):
+    """Document 直接子节点里的「筛选·N」（冻结 _all_texts 的口径，但不看矩形）。"""
+    try:
+        kids = d.children or []
+    except Exception:
+        return None
+    for c in kids:
+        try:
+            if c.control_type != "Text":
+                continue
+            nm = (c.name or "").strip()
+            if not nm.startswith("筛选·"):
+                continue
+            r = c.rect
+        except Exception:
+            continue
+        return (nm, r, "children")
+    return None
+
+
+def _badge_from_descendants(d, top):
+    """全后代里的「筛选·N」。只认工具栏带内的，或矩形退化的（被挤出视口）。"""
+    try:
+        els = d.find_all("Text") or []
+    except Exception:
+        return None
+    for c in els:
+        try:
+            nm = (c.name or "").strip()
+            if not nm.startswith("筛选·"):
+                continue
+            r = c.rect
+        except Exception:
+            continue
+        deg = True
+        try:
+            deg = not (r[2] > r[0] and r[3] > r[1])
+        except Exception:
+            deg = True
+        if deg:
+            return (nm, r, "descendants")
+        try:
+            if float(r[1]) <= top + TOOLBAR_BAND:
+                return (nm, r, "descendants")
+        except Exception:
+            continue
+    return None
+
+
+def _entry_present(d, top):
+    """工具栏有没有「筛选」入口（**不管带不带条数**）。
+
+    2026-12-07 实机（probe\\_toolbar.py / \\_toolbar2.py）：这个客户端版本上
+    工具栏徽标就是纯文本「筛选」—— uia 全树 1585 个节点里只有 1 个名字以
+    「筛选」开头、全树 0 个名字含「·」、3 个纯数字节点矩形全是 (0,0,0,0)。
+    也就是说徽标**根本不显示条数**。原来 chip_probe 把它归进 state="none"
+    （「一条条件都没设」），调用方（majorcommit）就拿 0 当真值用，
+    每岗都判「工具栏只认 0 条 → 专业没提交」→ 白重做 2 轮 → 记成「专业未设」。
+
+    所以必须把「有入口但没数字」和「连入口都没有」分开。
+    """
+    try:
+        kids = d.children or []
+    except Exception:
+        kids = []
+    for c in kids:
+        try:
+            if c.control_type != "Text":
+                continue
+            nm = (c.name or "").strip()
+        except Exception:
+            continue
+        if nm == "筛选" or (nm.startswith("筛选") and "·" not in nm):
+            return nm
+    try:
+        els = d.find_all("Text") or []
+    except Exception:
+        els = []
+    for c in els:
+        try:
+            nm = (c.name or "").strip()
+            if not (nm == "筛选" or (nm.startswith("筛选") and "·" not in nm)):
+                continue
+            r = c.rect
+        except Exception:
+            continue
+        deg = True
+        try:
+            deg = not (r[2] > r[0] and r[3] > r[1])
+        except Exception:
+            deg = True
+        if deg:
+            return nm
+        try:
+            if float(r[1]) <= top + TOOLBAR_BAND:
+                return nm
+        except Exception:
+            continue
+    return None
+
+
+def chip_probe(main=None):
+    """读工具栏徽标，把五种状态分开报。
+
+    返回 dict：
+        state  "ok"         徽标读到了，矩形正常
+               "offscreen"  徽标读到了，但矩形退化（被挤出视口），按名字取 N
+               "nonum"      「筛选」入口在，但**不带条数**（这个客户端版本不显示 N）
+                             → 条数**不可读**，绝不能当 0 用
+               "none"       页面上连「筛选」入口都没有
+               "unreadable" 读不到「推荐牛人」Document（主根和渲染子窗都没有）
+        n      条件条数（nonum / unreadable / none 时为 0）
+        name   徽标原文
+        rect   徽标矩形（屏幕坐标）
+        degenerate  矩形是否零宽高
+        where  "children" / "descendants" / ""
+        why    人话原因
+    """
+    out = {"state": "unreadable", "n": 0, "name": "", "rect": None,
+           "degenerate": False, "where": "", "why": ""}
+    try:
+        from . import filter_ui as fu
+    except Exception as exc:
+        out["why"] = "filter_ui 导入失败：%r" % (exc,)
+        return out
+    try:
+        d = fu.doc(main)
+    except Exception as exc:
+        out["why"] = "doc() 抛 %r" % (exc,)
+        return out
+    if d is None:
+        out["why"] = ("读不到「推荐牛人」Document（主根和渲染子窗都没有）：%s"
+                      % (STATE.get("last_why") or ""))
+        return out
+    top = _win_top(main if main is not None else _safe_main(fu))
+    hit = _badge_from_children(d)
+    if hit is None:
+        hit = _badge_from_descendants(d, top)
+    if hit is None:
+        entry = _entry_present(d, top)
+        if entry:
+            out["state"] = "nonum"
+            out["name"] = entry
+            out["why"] = ("工具栏有「%s」入口但**不带条数** —— 这个客户端版本不显示 N，"
+                          "条数不可读（不是「一条都没设」）" % entry)
+            return out
+        out["state"] = "none"
+        out["why"] = "Document 里既没有「筛选·N」也没有「筛选」入口"
+        return out
+    nm, r, where = hit
+    out["name"] = nm
+    out["where"] = where
+    try:
+        out["rect"] = tuple(int(x) for x in r)
+    except Exception:
+        out["rect"] = None
+    deg = True
+    try:
+        deg = not (r[2] > r[0] and r[3] > r[1])
+    except Exception:
+        deg = True
+    out["degenerate"] = bool(deg)
+    try:
+        out["n"] = int(nm.split("·")[1])
+    except Exception:
+        # 有筛选入口但徽标数字无法解析是不可读，不是“明确 0 条”。
+        out["state"] = "unreadable"
+        out["n"] = 0
+        out["why"] = "徽标名字读不出数字：%r" % (nm,)
+        return out
+    if deg:
+        out["state"] = "offscreen"
+        out["why"] = ("徽标「%s」被挤出视口（rect=%s 零宽高），按名字读出 %d 条"
+                      % (nm, out["rect"], out["n"]))
+    else:
+        out["state"] = "ok"
+        out["why"] = "徽标「%s」正常" % nm
+    return out
+
+
+def _safe_main(fu):
+    try:
+        return fu.find_main()
+    except Exception:
+        return 0
+
+
+# ------------------------------------------------------------------ 挂点
+def _wrap_doc(fu, log):
+    orig = getattr(fu, "doc", None)
+    if not callable(orig) or getattr(orig, "_docroot", False):
+        return False
+
+    def doc(*a, **kw):
+        with _LiveRoot():
+            return orig(*a, **kw)
+
+    doc.__name__ = getattr(orig, "__name__", "doc")
+    doc.__doc__ = getattr(orig, "__doc__", None)
+    doc._docroot = True
+    fu.doc = doc
+    return True
+
+
+def _wrap_chip_count(fu, log):
+    orig = getattr(fu, "chip_count", None)
+    if not callable(orig) or getattr(orig, "_docroot", False):
+        return False
+
+    def chip_count(*a, **kw):
+        STATE["chip_calls"] += 1
+        n = orig(*a, **kw)
+        try:
+            n = int(n)
+        except Exception:
+            n = 0
+        if n:
+            STATE["last_probe"] = {"state": "ok", "n": n, "why": "原函数直接读到"}
+            return n                      # 原函数读到了：正常路径，零改动
+        info = chip_probe(a[0] if a else kw.get("main"))
+        STATE["last_probe"] = info
+        if info["state"] in ("ok", "offscreen"):
+            STATE["chip_fix"] += 1
+            if info["state"] == "offscreen":
+                STATE["chip_offscreen"] += 1
+                if STATE["chip_offscreen"] <= 2:
+                    _say("[筛选根] %s —— 原 chip_count 读成 0，已按名字读回 %d 条。"
+                         % (info["why"], info["n"]))
+            return int(info["n"])
+        if info["state"] == "unreadable":
+            STATE["chip_unreadable"] += 1
+            if STATE["chip_unreadable"] <= 2:
+                _say("[筛选根] chip_count 读不到页面（不是「0 条」）：%s"
+                     % info["why"])
+        elif info["state"] == "nonum":
+            STATE["chip_nonum"] += 1
+            if STATE["chip_nonum"] <= 2:
+                _say("[筛选根] %s —— chip_count 这次返回的 0 **不是「一条都没设」**，"
+                     "调用方不要拿它当判据（用 chip_state() 取结论）。" % info["why"])
+        return n
+
+    chip_count.__name__ = getattr(orig, "__name__", "chip_count")
+    chip_count.__doc__ = getattr(orig, "__doc__", None)
+    chip_count._docroot = True
+    fu.chip_count = chip_count
+    return True
+
+
+def chip_state():
+    """最近一次 chip_count 里 chip_probe 的结论（**不重读树**）。
+
+    2026-12-07：`chip_count` 的返回值是冻结契约，只能是 int >= 0，语义上分不开
+    「真的 0 条」和「徽标没数字 / 读不到页面」。调用方（majorcommit）要判
+    「这个 0 能不能当判据」，就得看 state。这里把上一次 probe 的 dict 直接给出去，
+    省掉再读一遍树（`doc()` 实测要 6.7 秒，读两遍就是 13 秒）。
+
+    没跑过 chip_count 时返回 None。
+    """
+    return STATE.get("last_probe")
+
+
+def _wrap_module_fn(mod_name, fn_name, log):
+    """给补丁层模块的一个函数套上换根上下文（它内部自己调 uia.find_window）。"""
+    try:
+        mod = __import__("rpa_replica.%s" % mod_name, fromlist=["x"])
+    except Exception as exc:
+        _say("[筛选根] %s 导入失败，跳过：%r" % (mod_name, exc))
+        return False
+    orig = getattr(mod, fn_name, None)
+    if not callable(orig) or getattr(orig, "_docroot", False):
+        return False
+
+    def wrapped(*a, **kw):
+        with _LiveRoot():
+            return orig(*a, **kw)
+
+    wrapped.__name__ = getattr(orig, "__name__", fn_name)
+    wrapped.__doc__ = getattr(orig, "__doc__", None)
+    wrapped._docroot = True
+    setattr(mod, fn_name, wrapped)
+    return True
+
+
+def install(log=None):
+    """装补丁。已装过或开关关掉返回 False。"""
+    _LOG[0] = log
+    try:
+        from . import filter_ui as fu
+        from . import uia as U
+    except Exception as exc:
+        _say("[筛选根] filter_ui / uia 导入失败，整条不装：%r" % (exc,))
+        return False
+    if getattr(fu, "_docroot", False):
+        return False
+    if not _on("BOSS_DOCROOT", True):
+        return False
+    _ORIG_FIND_WINDOW[0] = U.find_window
+
+    done = []
+    if _wrap_doc(fu, log):
+        done.append("filter_ui.doc")
+    if _on("BOSS_DOCROOT_CHIP", True):
+        if _wrap_chip_count(fu, log):
+            done.append("filter_ui.chip_count")
+        fu.chip_probe = chip_probe
+        done.append("filter_ui.chip_probe")
+        fu.chip_state = chip_state
+        done.append("filter_ui.chip_state")
+    for mod_name, fn_name in (("profpick", "_nodes"),
+                              ("agedrift", "_ensure_drawer")):
+        if _wrap_module_fn(mod_name, fn_name, log):
+            done.append("%s.%s" % (mod_name, fn_name))
+
+    fu._docroot = True
+    _say("[筛选根] 已装：%s —— 主根读不到 Document 时改读渲染子窗口（只读，"
+         "不动窗口/不抢前台/不重开客户端）；chip_count 读不到徽标不再当 0。"
+         % "、".join(done))
+    return True

@@ -1,0 +1,113 @@
+# -*- coding: utf-8 -*-
+"""speedprobe.py —— 定位「慢在哪」的临时探针（只在有标记文件时加载）。
+
+做法：把 UIA 的元素读取（name/rect/children/find/find_all…）和鼠标动作
+（click/move_to/wheel…）逐个包一层计时。进程退出时打一份汇总：
+
+    [测速] 调用次数  总耗时   平均    项目
+            12345   38.2s   3.1ms   uia.name
+
+只统计，不改行为。开：在 logs 目录建一个空文件 .speedprobe；关：删掉它。
+"""
+import atexit
+import os
+import threading
+import time
+
+STATS = {}
+_LOCK = threading.Lock()
+
+
+def _add(name, dt):
+    with _LOCK:
+        row = STATS.get(name)
+        if row is None:
+            STATS[name] = [1, dt]
+        else:
+            row[0] += 1
+            row[1] += dt
+
+
+def _wrap_call(name, fn):
+    def _f(*a, **k):
+        t0 = time.perf_counter()
+        try:
+            return fn(*a, **k)
+        finally:
+            _add(name, time.perf_counter() - t0)
+    _f.__name__ = getattr(fn, "__name__", name)
+    return _f
+
+
+def _wrap_prop(name, prop):
+    fget = prop.fget
+    if fget is None:
+        return prop
+    return property(_wrap_call(name, fget), prop.fset, prop.fdel, prop.__doc__)
+
+
+def _summary(log):
+    rows = sorted(STATS.items(), key=lambda kv: -kv[1][1])
+    total = sum(v[1] for v in STATS.values())
+    try:
+        log("[测速] 合计 %.1f 秒；按项目排序（次数 / 总秒 / 均毫秒）：" % total)
+        for name, (n, s) in rows[:18]:
+            log("   %-28s %6d  %8.1fs  %7.2fms"
+                % (name, n, s, 1000.0 * s / max(1, n)))
+    except Exception:
+        pass
+
+
+def install(log=print):
+    from . import uia, win32
+
+    for name in ("find", "find_all", "find_all_cond", "invoke", "set_value",
+                 "get_value", "set_focus", "release"):
+        fn = getattr(uia.Element, name, None)
+        if callable(fn) and not getattr(fn, "_sp", False):
+            w = _wrap_call("uia." + name, fn)
+            w._sp = True
+            setattr(uia.Element, name, w)
+
+    for name in ("name", "rect", "control_type", "class_name", "automation_id",
+                 "children", "center", "is_offscreen", "pid"):
+        prop = getattr(uia.Element, name, None)
+        if isinstance(prop, property) and prop.fget is not None \
+                and not getattr(prop.fget, "_sp", False):
+            w = _wrap_prop("uia." + name, prop)
+            w.fget._sp = True
+            setattr(uia.Element, name, w)
+
+    for name in ("count_descendants", "count_matching"):
+        fn = getattr(uia, name, None)
+        if callable(fn) and not getattr(fn, "_sp", False):
+            w = _wrap_call("uia." + name, fn)
+            w._sp = True
+            setattr(uia, name, w)
+
+    for name in ("click", "move_to", "wheel", "press", "type_text",
+                 "set_foreground", "paste_text", "double_click"):
+        fn = getattr(win32, name, None)
+        if callable(fn) and not getattr(fn, "_sp", False):
+            w = _wrap_call("win32." + name, fn)
+            w._sp = True
+            setattr(win32, name, w)
+
+    atexit.register(lambda: _summary(log))
+    log("[测速] 探针已装（只统计不改行为）")
+
+
+def maybe_install(log=print):
+    """有 logs\\.speedprobe 标记才装。"""
+    base = os.environ.get("BOSS_APPDIR") or os.getcwd()
+    if not os.path.isfile(os.path.join(base, "logs", ".speedprobe")):
+        return False
+    try:
+        install(log=log)
+        return True
+    except Exception as exc:
+        try:
+            log("[测速] 装不上：%s" % exc)
+        except Exception:
+            pass
+        return False

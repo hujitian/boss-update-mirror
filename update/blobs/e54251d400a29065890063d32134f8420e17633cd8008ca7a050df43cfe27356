@@ -1,0 +1,135 @@
+# -*- coding: utf-8 -*-
+"""卸载 BOSS招聘助手。
+
+为什么要分两段：卸载器自己就住在安装目录里（runtime\pythonw.exe），
+进程没退出就删不掉 runtime 下的 dll/exe。所以这里先用系统 cmd 起一个
+在安装目录之外的清理进程，让它循环重试 rmdir，等本进程退出后把整目录删干净。
+"""
+import ctypes
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import tkinter as tk
+from tkinter import messagebox
+
+APP = "BOSS招聘助手"
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)                      # 安装目录
+TEMP = os.environ.get("TEMP") or "C:\\"
+LOCK = os.path.join(TEMP, "_boss_uninstall.lock")
+DESKTOP = os.path.join(os.environ.get("USERPROFILE") or os.path.expanduser("~"),
+                       "Desktop")
+SM = os.path.join(os.environ.get("APPDATA") or "",
+                  "Microsoft", "Windows", "Start Menu", "Programs", APP)
+STARTUP = os.path.join(os.environ.get("APPDATA") or "",
+                       "Microsoft", "Windows", "Start Menu", "Programs", "Startup")
+REG = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\%s" % APP
+
+
+def drop(path):
+    try:
+        if os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+        elif os.path.exists(path):
+            os.remove(path)
+        return not os.path.exists(path)
+    except Exception:
+        return False
+
+
+def tail_bat():
+    """写 %TEMP% 下的清理 bat：每隔 2 秒重试 rd 整目录，最多 60 次。
+
+    bat 用系统 ANSI 代码页（中文机器=cp936）写：cmd 按当前代码页逐行解析 bat，
+    编码对不上会把引号吃掉。cmd /c 直接传长命令行时，外层引号又会跟路径里的
+    引号打架（实测报「文件名、目录名或卷标语法不正确」），所以必须落成文件。
+
+    2026-11-30 真机测试修正：原来不管删没删掉都跑满 60 轮（约 2 分钟），
+    用户卸载后立刻重装，清理 bat 会把刚解压的文件又删光（实测 3601 个文件
+    全没了）。现在目录一消失就 goto 退出，并在结束时删掉锁文件；安装器看到
+    锁文件会先等它结束。
+    """
+    try:
+        cp = "cp%d" % ctypes.windll.kernel32.GetACP()
+    except Exception:
+        cp = "cp936"
+    bat = os.path.join(TEMP, "_boss_uninstall.bat")
+    body = ("@echo off\r\n"
+            "ping -n 4 127.0.0.1 >nul\r\n"
+            "for /l %%%%i in (1,1,60) do (\r\n"
+            "  rd /s /q \"%s\" >nul 2>&1\r\n"
+            "  if not exist \"%s\" goto done\r\n"
+            "  ping -n 2 127.0.0.1 >nul\r\n"
+            ")\r\n"
+            ":done\r\n"
+            "del /q \"%s\" >nul 2>&1\r\n" % (ROOT, ROOT, LOCK))
+    with open(bat, "w", encoding=cp, errors="replace", newline="") as fh:
+        fh.write(body)
+    return bat
+
+
+def main():
+    auto = "--yes" in sys.argv          # 自测用：跳过所有弹窗
+    root = None
+    if not auto:
+        root = tk.Tk()
+        root.withdraw()
+        if not messagebox.askyesno(
+                "卸载 %s" % APP,
+                "将删除程序文件、快捷方式和注册表项。\n\n"
+                "注意：安装目录里的账本（app\\logs）和简历库（app\\简历库）\n"
+                "也会一起删掉，要留就先备份。\n\n确定卸载？"):
+            return 0
+
+    report = []
+    ok = drop(os.path.join(DESKTOP, APP + ".lnk"))
+    report.append("桌面快捷方式：%s" % ("已删" if ok else "没找到"))
+    ok2 = drop(os.path.join(DESKTOP, "更新与日志.lnk"))
+    report.append("桌面「更新与日志」：%s" % ("已删" if ok2 else "没找到"))
+    ok3 = drop(os.path.join(DESKTOP, "问题上传.lnk"))
+    report.append("桌面「问题上传」：%s" % ("已删" if ok3 else "没找到"))
+    ok = drop(os.path.join(SM))
+    report.append("开始菜单：%s" % ("已删" if ok else "没找到"))
+    ok = drop(os.path.join(STARTUP, "BOSS自动巡检.lnk"))
+    report.append("开机自启（自动巡检）：%s" % ("已删" if ok else "没找到"))
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG, 0,
+                            winreg.KEY_SET_VALUE) as k:
+            winreg.DeleteKey(k, "")
+        report.append("注册表卸载项：已删")
+    except Exception:
+        report.append("注册表卸载项：没找到")
+
+    # 只用 CREATE_NO_WINDOW（0x200）。此前 DETACHED_PROCESS|CREATE_NO_WINDOW
+    # 互斥 flag 同传是未定义行为：cmd 本体无窗口，但它拉的 ping 每个都新建
+    # 可见控制台，用户桌面每秒闪一个黑窗（2026-11-29 实测）。
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        with open(LOCK, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump({"root": ROOT, "pid": os.getpid(), "ts": time.time()}, fh)
+        subprocess.Popen(["cmd", "/c", tail_bat()],
+                         cwd=TEMP, creationflags=flags)
+        report.append("安装目录：已排入清理（本窗口关掉后自动删）")
+    except Exception as exc:
+        try:
+            os.remove(LOCK)
+        except Exception:
+            pass
+        report.append("清理进程没起来（请手动删 %s）：%s" % (ROOT, exc))
+
+    if auto:
+        with open(os.path.join(TEMP, "_boss_uninstall.log"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("\n".join(report) + "\n")
+        return 0
+
+    messagebox.showinfo("卸载 %s" % APP, "\n".join(report))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

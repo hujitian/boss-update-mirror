@@ -1,0 +1,310 @@
+# -*- coding: utf-8 -*-
+r"""treesnap —— UIA 整树读的合并缓存（底层读放大治理）。
+
+为什么
+------
+`profpick._all(hwnd)` 是整棵树（实测 220~413 个节点，健康 1.5~1.7 秒，
+客户端退化为 7~8 秒）。补丁层里几十处调用各读一遍：同一个动作里
+「读芯片 → 读网格 → 读抽屉 → 再读一次核对」，加上各处重试，实际读次数
+远大于「看到一次界面就该读一次」。
+
+做法（只读层，不动判定/词条/阈值/点击）
+------------------------------------
+- 同一个 hwnd 的 `_all` 结果在 TTL（默认 180ms）内复用，列表做浅拷贝；
+- 任何输入动作（点击/滚轮/invoke/弹层开合）立刻作废旧快照；
+- 窗口矩形变了也作废；
+- 多线程同 key 并发时只让一个线程真读，其余等它（single-flight）；
+- 统计命中率与省下的读时间，`BOSS_TREESNAP_LOG=1` 每 120 秒打一行。
+
+回滚：删 "treesnap"，或 BOSS_TREESNAP=0（BOSS_TREESNAP_MS 改 TTL，默认 180）。
+"""
+import os
+import threading
+import time
+
+_LOCK = threading.Lock()
+_CACHE = {}          # hwnd -> (ts, nodes, gen)
+_GEN = {"n": 0}
+_WAIT = {}           # hwnd -> threading.Event
+STATS = {"calls": 0, "hits": 0, "reads": 0, "read_s": 0.0, "saved_s": 0.0}
+_LAST_LOG = {"t": 0.0}
+_TTL = {"ms": 180}
+_READ_S = {"avg": 0.0}
+_installed = False
+# 专业弹层开着时完全不走缓存：网格/芯片在滑动动画里变，缓存哪怕 180ms 都可能
+# 让「点完门类读到的还是上一屏」（2026-12-09 实机：两趟保存后加不回电子信息类）。
+_PICK = {"open": False}
+
+
+def _on():
+    try:
+        return str(os.environ.get("BOSS_TREESNAP", "1")).strip() != "0"
+    except Exception:
+        return True
+
+
+def _ttl():
+    try:
+        return max(0, min(2000, int(os.environ.get("BOSS_TREESNAP_MS", "300")))) / 1000.0
+    except Exception:
+        return 0.300
+
+
+def _pick_ttl():
+    """弹层开着时的 TTL：只有 120ms —— 只合并「同一次动作里连着的几次读」，
+    点一下立即作废（数字小一点，滑入动画里也不会拿到上一屏）。"""
+    try:
+        return max(0, min(1000, int(os.environ.get("BOSS_TREESNAP_PICK_MS", "120")))) / 1000.0
+    except Exception:
+        return 0.120
+
+
+def _bump():
+    _GEN["n"] += 1
+    return _GEN["n"]
+
+
+def _say(msg):
+    try:
+        import logging
+        logging.getLogger("rpa_replica.boss_greet").info(msg)
+    except Exception:
+        try:
+            print(msg)
+        except Exception:
+            pass
+
+
+def install(log=print):
+    global _installed
+    if _installed:
+        return True
+    if not _on():
+        log("[读快照] BOSS_TREESNAP=0，本次不接管")
+        return False
+    try:
+        from rpa_replica import profpick as pp
+        from rpa_replica import filter_ui as fu
+        from rpa_replica import win32 as w32
+    except Exception as exc:
+        log("[读快照] 装不上（不影响跑批）：%s" % exc)
+        return False
+
+    orig_all = getattr(pp, "_all", None)
+    if orig_all is None or getattr(orig_all, "_treesnap", False):
+        return True
+    ttl = _ttl()
+    _TTL["ms"] = int(ttl * 1000)
+
+    def all_cached(main):
+        key = int(main or 0)
+        now = time.monotonic()
+        STATS["calls"] += 1
+        eff_ttl = _pick_ttl() if _PICK["open"] else ttl
+        if eff_ttl <= 0:
+            t0 = time.monotonic()
+            try:
+                return orig_all(main)
+            finally:
+                dt = time.monotonic() - t0
+                STATS["reads"] += 1
+                STATS["read_s"] += dt
+                _READ_S["avg"] = STATS["read_s"] / max(1, STATS["reads"])
+        with _LOCK:
+            ent = _CACHE.get(key)
+            if (ent is not None and _GEN["n"] == ent[2]
+                    and (now - ent[0]) <= eff_ttl):
+                STATS["hits"] += 1
+                STATS["saved_s"] += _READ_S["avg"]
+                _maybe_log()
+                return list(ent[1])
+            ev = _WAIT.get(key)
+            if ev is None:
+                ev = threading.Event()
+                _WAIT[key] = ev
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            ev.wait(eff_ttl + 2.0)
+            with _LOCK:
+                ent = _CACHE.get(key)
+                if (ent is not None and _GEN["n"] == ent[2]
+                        and (time.monotonic() - ent[0]) <= eff_ttl + 0.5):
+                    STATS["hits"] += 1
+                    STATS["saved_s"] += _READ_S["avg"]
+                    return list(ent[1])
+            return orig_all(main)          # 等不到就自己读
+        t0 = time.monotonic()
+        try:
+            data = orig_all(main)
+        finally:
+            dt = time.monotonic() - t0
+            with _LOCK:
+                _WAIT.pop(key, None)
+                _GEN["n"] += 1
+                g = _GEN["n"]
+                _CACHE[key] = (time.monotonic(), data, g)
+                STATS["reads"] += 1
+                STATS["read_s"] += dt
+                n = STATS["reads"]
+                _READ_S["avg"] = STATS["read_s"] / max(1, n)
+            ev.set()
+        return data
+
+    all_cached._treesnap = True
+    all_cached.__name__ = "_all"
+    pp._all = all_cached
+
+    # ---- 输入动作立刻作废旧快照 ----------------------------------------
+    def _wrap(fn, obj, name, after=True):
+        try:
+            orig = getattr(obj, name)
+        except Exception:
+            return False
+        if getattr(orig, "_treesnap_bump", False):
+            return True
+
+        def w(*a, **k):
+            _bump()
+            if after:
+                try:
+                    return orig(*a, **k)
+                finally:
+                    _bump()
+            return orig(*a, **k)
+
+        w._treesnap_bump = True
+        try:
+            w.__name__ = name
+        except Exception:
+            pass
+        setattr(obj, name, w)
+        return True
+
+    for name in ("_click_rect", "_wheel", "_save_picker", "_close_picker",
+                 "_open_picker", "_add_one", "_remove"):
+        _wrap(None, pp, name)
+    _wrap(None, fu, "click")
+    _wrap(None, w32, "click")
+
+    # ---- 专业弹层开/关：开着就整段绕开缓存 ------------------------------
+    try:
+        o_open = pp._open_picker
+        o_close = pp._close_picker
+        o_save = pp._save_picker
+
+        def _open_w(*a, **k):
+            _PICK["open"] = True
+            try:
+                return o_open(*a, **k)
+            except Exception:
+                raise
+
+        def _close_w(*a, **k):
+            out = o_close(*a, **k)
+            _PICK["open"] = not bool(out)
+            return out
+
+        def _save_w(*a, **k):
+            out = o_save(*a, **k)
+            # 存失败说明弹层还开着 —— 缓存继续关着，别让下一读拿到旧网格
+            _PICK["open"] = not bool(out)
+            return out
+
+        for fn, nm in ((_open_w, "_open_picker"), (_close_w, "_close_picker"),
+                       (_save_w, "_save_picker")):
+            fn.__name__ = nm
+            setattr(pp, nm, fn)
+    except Exception:
+        pass
+
+    # Element.invoke 也算输入
+    try:
+        from rpa_replica import uia as _uia
+        orig_inv = getattr(_uia.Element, "invoke")
+        if not getattr(orig_inv, "_treesnap_bump", False):
+            def inv(self, *a, **k):
+                _bump()
+                try:
+                    return orig_inv(self, *a, **k)
+                finally:
+                    _bump()
+            inv._treesnap_bump = True
+            _uia.Element.invoke = inv
+    except Exception:
+        pass
+
+    # ---- 窗口移动/缩放也要作废 -----------------------------------------
+    try:
+        orig_win_tb = getattr(pp, "_win_tb", None)
+        if orig_win_tb is not None:
+            _RECT = {"v": None}
+
+            def win_tb_watch(main):
+                out = orig_win_tb(main)
+                try:
+                    cur = tuple(int(x) for x in (out or ()))
+                except Exception:
+                    cur = None
+                if cur != _RECT["v"]:
+                    _RECT["v"] = cur
+                    _bump()
+                return out
+            pp._win_tb = win_tb_watch
+    except Exception:
+        pass
+
+    _installed = True
+    # 看门日志：不靠命中路径触发，每 60 秒只要有新读就记一行（用于判断值不值）
+    try:
+        import threading as _th
+
+        def _watch():
+            last_calls = -1
+            while True:
+                time.sleep(60)
+                s = stats()
+                if s["calls"] != last_calls:
+                    last_calls = s["calls"]
+                    _say("[读快照] 累计 %d 次读请求：命中 %d（%.0f%%），真读 %d 次共 %.1fs，"
+                         "省 %.1fs" % (s["calls"], s["hits"], s["hit_rate"] * 100,
+                                       s["reads"], s["read_s"], s["saved_s"]))
+
+        _th.Thread(target=_watch, name="treesnap-watch", daemon=True).start()
+    except Exception:
+        pass
+    log("[读快照] 已装：同窗口 %dms 内复用整树读，点击/滚轮/invoke/窗移立刻作废；"
+        "每 120 秒记一行命中率（BOSS_TREESNAP_LOG=0 关）" % _TTL["ms"])
+    return True
+
+
+def stats():
+    d = dict(STATS)
+    d["ttl_ms"] = _TTL["ms"]
+    d["hit_rate"] = (d["hits"] / d["calls"]) if d["calls"] else 0.0
+    return d
+
+
+def _maybe_log():
+    try:
+        s = stats()
+        if s["calls"] < 40:
+            return
+        now = time.time()
+        # 默认每 120 秒记一行（有读就该看得见）；BOSS_TREESNAP_LOG=0 关，
+        # BOSS_TREESNAP_LOG=60 改间隔秒数。
+        try:
+            iv = int(str(os.environ.get("BOSS_TREESNAP_LOG", "120")).strip() or "120")
+        except Exception:
+            iv = 120
+        if iv <= 0:
+            return
+        if now - _LAST_LOG["t"] < iv:
+            return
+        _LAST_LOG["t"] = now
+        _say("[读快照] 累计 %d 次读请求：命中 %d（%.0f%%），真读 %d 次共 %.1fs，"
+             "省 %.1fs" % (s["calls"], s["hits"], s["hit_rate"] * 100,
+                           s["reads"], s["read_s"], s["saved_s"]))
+    except Exception:
+        pass

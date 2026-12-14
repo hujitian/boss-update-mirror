@@ -1,0 +1,257 @@
+# -*- coding: utf-8 -*-
+"""inputgate.py —— 活树不在可见窗口上时，本进程不发任何物理鼠标输入（缺陷⑨-B，2026-12-06）。
+
+现场
+----
+`rootfind` 已经把脱离（活根不是可见主窗的后代）判出来，并且拒了
+`win32.click / double_click / wheel` 和 `filter_ui.click`。但实查源码发现**还有三处
+自带物理输入**，它们根本不经过 `win32.click`，`rootfind` 的闸门拦不到：
+
+  · `agedrift.py:311 _drag`      —— `SetCursorPos` + `mouse_event` 真拖年龄滑杆
+    （它是 `set_age_range` 里的**嵌套函数**，外面包不住，只能从 WinDLL 这一层拦）
+  · `profpick.py:685 _wheel`     —— `fu.user32` 的 `mouse_event` 滚专业列表
+  · `stallwatch.py:284 _click_at`—— `ctypes.windll.user32` 的 `SetCursorPos` +
+    `mouse_event`，点「点此处刷新」横幅
+
+另外冻结 `win32` 自己也不走 `mouse_event`：`win32._mouse_event`（win32.py:574）用的是
+**SendInput**（`_send_inputs` + `INPUT_MOUSE`），`win32.move_to`（win32.py:564）用的是
+`_user32.SetCursorPos`。
+
+脱离时这些点击会按「活树上的坐标」打到屏幕上**别的东西**上 —— 活树在不可见窗口里，
+它的坐标和看得见的画面对不上。
+
+这个补丁做什么
+--------------
+  ① 把本进程能拿到的**每一个 user32 对象**上的 `mouse_event` / `SetCursorPos` 换成带闸门的
+     版本。实测本进程里有 3 个不同的 WinDLL 对象（`ctypes.windll.user32` 与
+     `win32._user32` 是同一个、`w32u.u32()`、`filter_ui.user32` 与 `agedrift.user32`
+     是同一个），三个都要打。
+  ② `win32._mouse_event`（SendInput 鼠标路）单独包一层。
+  ③ `stallwatch._click_at` / `profpick._wheel` 单独包一层，脱离时**老实返回 False**
+     （不让调用方以为点成了）。
+  ④ 闸门就是 `rootfind.click_ok()`：只有**确凿**判出脱离才拦；拿不到主窗、枚举失败、
+     rootfind 不在、任何异常 —— **一律放行**（绝不因为闸门自己出问题而把正常机器搞瘫）。
+
+故意不拦的
+----------
+  · **键盘**（`SendInput` 的键盘路、`key_down/key_up`、`press`、`hotkey`、`post_key`）
+    —— 和 `rootfind` 同一口径：留给程序自己的恢复流程（F5 之类）。
+  · `PostMessage` 类（`filter_ui.click` 已由 `rootfind` 拦；`win32.post_message` 是通用
+    窗口消息，打到没有网页内容的主窗上不会有效果）。
+  · `SetCursorPos` 被拦时**返回 True**（假装指针动了）：所有调用方都不看返回值，
+    返回 False 反而可能让上层进重试循环。真正保证安全的是 `mouse_event` 也被拦了。
+
+局限（写清楚，别当它万能）
+--------------------------
+  · 只覆盖**装补丁时已经存在**的 user32 对象；装完之后别的模块自己
+    `ctypes.WinDLL("user32")` 新建的对象不在覆盖范围内。
+  · 已经把函数对象取到局部变量里的调用（`fn = u32.mouse_event`）绕得过去。
+  · `agedrift._drag` 是嵌套函数，包不住 —— 靠 ① 的 WinDLL 层保证不发物理输入；
+    它自己会按像素复核结果，拖不动就报 `fail`，不会假装成功。
+
+闸门与回滚
+----------
+  · `BOSS_INPUTGATE=0` 整个不装；删 `bootstrap.PATCHES` 里的 "inputgate" 同效。
+  · `BOSS_ROOTFIND=0` 时不装（没有找根器就没有判据）。
+"""
+import ctypes
+import time
+
+from . import patchutil as pu
+
+LOUD_GAP = 20.0
+
+STATE = {
+    "checks": 0,            # 闸门被问了几次
+    "blocks": 0,            # 拦下几次
+    "blocks_mouse_event": 0,
+    "blocks_setcursorpos": 0,
+    "blocks_sendinput_mouse": 0,
+    "blocks_call_site": 0,
+    "errors": 0,            # 闸门自己抛错几次（抛错一律放行）
+    "loud": 0,
+    "last_why": "",
+    "last_where": "",
+}
+
+_LOG = [None]
+_LOUD_T = [0.0]
+_PATCHED = []          # 已经打过的 (对象 id, 名字)，仅用于诊断
+_INSTALLED = [False]   # install() 幂等标记
+
+
+def _on(name, default=True):
+    return pu.env_on(name, default)
+
+
+def _say(msg, *a):
+    pu.say(_LOG[0], msg, *a)
+
+
+def _loud(msg, *a):
+    now = time.time()
+    if STATE["loud"] and now - _LOUD_T[0] < LOUD_GAP:
+        return
+    _LOUD_T[0] = now
+    STATE["loud"] += 1
+    _say(msg, *a)
+
+
+def _gate():
+    """(能不能发物理鼠标输入, 原因)。判不出来一律 True。"""
+    STATE["checks"] += 1
+    try:
+        from . import rootfind as rf
+        ok, why = rf.click_ok()
+    except Exception:
+        STATE["errors"] += 1
+        return True, ""
+    if ok:
+        return True, ""
+    return False, str(why or "")
+
+
+def _block(where, counter, msg):
+    STATE["blocks"] += 1
+    STATE[counter] = STATE.get(counter, 0) + 1
+    STATE["last_why"] = msg
+    STATE["last_where"] = where
+    _loud("[输入闸] 拒绝%s：%s —— 客户端画面和可读树不在同一个窗口上，物理点击会打到"
+          "屏幕上别的东西。请把 BOSS 客户端窗口恢复正常后再跑；本补丁不杀进程、"
+          "不自己重开客户端、不动窗口。", where, msg)
+
+
+def report():
+    return dict(STATE)
+
+
+# ------------------------------------------------------------------ WinDLL 层
+def _dlls():
+    """本进程里所有能拿到的 user32 对象（去重）。"""
+    out = []
+    seen = set()
+
+    def add(o):
+        if o is None or id(o) in seen:
+            return
+        seen.add(id(o))
+        out.append(o)
+
+    try:
+        add(ctypes.windll.user32)
+    except Exception:
+        pass
+    for mod, attr in (("win32", "_user32"), ("w32u", None),
+                      ("filter_ui", "user32"), ("agedrift", "user32")):
+        try:
+            m = __import__("rpa_replica.%s" % mod, fromlist=["x"])
+            if attr is None:
+                fn = getattr(m, "u32", None)
+                add(fn() if callable(fn) else None)
+            else:
+                add(getattr(m, attr, None))
+        except Exception:
+            continue
+    return out
+
+
+def _patch_primitive(obj, name, label):
+    try:
+        orig = getattr(obj, name, None)
+    except Exception:
+        return False
+    if orig is None or getattr(orig, "_inputgate", False):
+        return False
+    counter = "blocks_mouse_event" if name == "mouse_event" \
+        else "blocks_setcursorpos"
+    # SetCursorPos 返回 True（假装指针动了）：调用方都不看返回值，返回 False 反而可能
+    # 触发重试循环；真正保证不发输入的是 mouse_event 也被拦。
+    fake = True if name == "SetCursorPos" else None
+
+    def wrapped(*a, **k):
+        ok, why = _gate()
+        if not ok:
+            _block(label, counter, why)
+            return fake
+        return orig(*a, **k)
+
+    wrapped.__name__ = name
+    wrapped.__doc__ = getattr(orig, "__doc__", None)
+    wrapped._inputgate = True
+    try:
+        setattr(obj, name, wrapped)
+    except Exception:
+        return False
+    return True
+
+
+# ------------------------------------------------------------------ 模块层
+def _wrap_module_fn(mod, name, label, ret):
+    try:
+        m = __import__("rpa_replica.%s" % mod, fromlist=["x"])
+    except Exception as exc:
+        _say("[输入闸] %s 导入失败，跳过：%r", mod, exc)
+        return False
+    orig = getattr(m, name, None)
+    if not callable(orig) or getattr(orig, "_inputgate", False):
+        return False
+
+    def wrapped(*a, **k):
+        ok, why = _gate()
+        if not ok:
+            _block(label, "blocks_call_site", why)
+            return ret
+        return orig(*a, **k)
+
+    wrapped.__name__ = name
+    wrapped.__doc__ = getattr(orig, "__doc__", None)
+    wrapped._inputgate = True
+    setattr(m, name, wrapped)
+    return True
+
+
+def install(log=None):
+    """装补丁。开关关掉 / 已经装过 / 什么都没挂上 → 返回 False。"""
+    _LOG[0] = log
+    if not _on("BOSS_INPUTGATE", True):
+        _say("[输入闸] BOSS_INPUTGATE=0，不装")
+        return False
+    if not _on("BOSS_ROOTFIND", True):
+        _say("[输入闸] BOSS_ROOTFIND=0（没有找根器就没有判据），不装")
+        return False
+    if _INSTALLED[0]:
+        _say("[输入闸] 已经装过，跳过")
+        return False
+
+    done = []
+    for obj in _dlls():
+        for name, label in (("mouse_event", "鼠标事件（mouse_event）"),
+                            ("SetCursorPos", "移动指针（SetCursorPos）")):
+            key = (id(obj), name)
+            if key in _PATCHED:
+                continue
+            try:
+                if _patch_primitive(obj, name, label):
+                    _PATCHED.append(key)
+                    done.append("user32#%d.%s" % (len(_PATCHED), name))
+            except Exception as exc:
+                _say("[输入闸] 打 %s 失败：%r", name, exc)
+
+    for mod, name, label, ret in (
+            ("win32", "_mouse_event", "鼠标事件（SendInput 鼠标路）", None),
+            ("stallwatch", "_click_at", "卡死看门狗的横幅点击", False),
+            ("profpick", "_wheel", "专业列表滚轮", False)):
+        try:
+            if _wrap_module_fn(mod, name, label, ret):
+                done.append("%s.%s" % (mod, name))
+        except Exception as exc:
+            _say("[输入闸] 挂 %s.%s 失败：%r", mod, name, exc)
+
+    if not done:
+        _say("[输入闸] 什么都没挂上（user32 / win32 / stallwatch / profpick 都没找到）")
+        return False
+    _INSTALLED[0] = True
+    _say("[输入闸] 已装：%s —— 只在「活树不在可见主窗上」时拦物理鼠标输入；键盘照旧"
+         "（留给程序自己的恢复流程）；判不出来一律放行。BOSS_INPUTGATE=0 可关。"
+         % "、".join(done))
+    return True

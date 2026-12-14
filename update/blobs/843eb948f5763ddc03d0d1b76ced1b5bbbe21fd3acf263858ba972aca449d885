@@ -1,0 +1,312 @@
+# -*- coding: utf-8 -*-
+r"""切岗提速 + 修掉「搜索框清不掉」。
+
+两件事，都是 2026-12-07 实机量出来的（probe\_dd_open_cost_log.txt /
+_dd_search_log.txt / _dd_live_log.txt）：
+
+① **修 `BossLocator.clear_post_search`** —— 它现在是坏的。
+   实测：set_value('失效分析') 过滤成 1 行 → 调 clear_post_search() 返回 **True**，
+   但列表**还是 1 行**、没恢复；只有 set_value('') 才能恢复（5 行，首行回到第一个岗）。
+   后果很硬：任何路径只要用过下拉搜索框再只调 clear_post_search()，下拉就永久停在
+   过滤态，后面 post_items() 读 1 行、collect_post_names() 读不全 → 岗位凭空丢失。
+   现在：原版照调，再补一次 set_value('') 并**核对真的恢复**，没恢复就返回 False
+   （让调用方知道没清干净），不假装成功。
+
+② **切岗先走搜索框，失败才滚**。
+   实测一次 scroll_post_list() 6.10s、post_items() 1.35s；postguard 的 scroll_jump
+   切一岗平均 ~15 次滚 → 数十秒。而下拉的搜索框 Edit「请输入职位名称」
+   (1301,198)-(1913,249) 是通的：set_value 之后列表从 5 行变 1 行，**一次读 + 一次点**。
+
+   坑（已实测）：命中高亮的那段不在行 Text 的 name 里 → 读回来的行名**缺了搜索词**。
+       目标「失效分析工程师（FA/医美设备方向）— 深圳 _ 深圳 14-19K」
+       读到「        工程师（FA/医美设备方向）— 深圳 _ 深圳 14-19K」
+   所以按全名精确匹配永远对不上（postguard 注释里「43 次过滤 30 次剩 0」就是它）。
+   这里按「目标名去掉搜索词后与行名**完全相等**」匹配 —— 这是精确判据，
+   不会点错岗。**只认这一条**；后缀/子串那种模糊口径一律不认，宁可退回滚动。
+   搜索词从短到长试（2/3/4/6/8/12 字 + 全名 + 城市），0 行才往长加；
+   实测不需要「唯一词」—— 3 行里也只有 1 行能对上。
+
+红线：不碰词表/阈值/次数/筛选/点击节奏/登录态；不点「确定」；不打招呼。
+      搜索框是 BOSS 客户端自己的岗位下拉搜索，不改任何筛选条件。
+回滚：把 bootstrap.PATCHES 里的 "postfast" 删掉；或 BOSS_POSTFAST=0。
+"""
+import os
+import time
+
+# 下拉搜索框的名字（占位符）。实测 Edit name='请输入职位名称'
+EDIT_NAME = "请输入职位名称"
+# 下拉列表容器在屏幕上的范围（实测 List(1283,256)-(1931,590)），用来兜底找 Edit
+DD_BOX = (1270, 180, 1945, 610)
+# 满窗行数（实测恒定 5 行，无滚动条）
+FULL_ROWS = 5
+
+STATE = {"search_ok": 0, "search_miss": 0, "clear_fixed": 0, "clear_failed": 0,
+         "last_why": ""}
+
+# 搜不到过的岗位名：第二次起直接走滚动，不再把词梯白试一遍。
+# 实测（probe\_pf_accept_log.txt E 段）：一个不存在的岗位名要 37.9s —— 8 个词全试完
+# （每个词 0.7s + 读一次行）再退回滚动。客户端改个岗位名就每次烧 38 秒，太贵。
+# 名单是死的（一个号就那十几个岗），记住没命中过的名字没有误伤风险：
+# 真出现了新岗位，postguard 的 collect_post_names 会刷新名单，但这里不会自动清；
+# 所以每次进程重启（install）都清空，够用。
+MISS = set()
+
+
+def _on():
+    return str(os.environ.get("BOSS_POSTFAST", "1") or "1").strip() not in (
+        "0", "false", "no", "off")
+
+
+def _log(log, msg):
+    try:
+        log("[切岗提速] " + msg)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- 找搜索框
+def _hwnd(loc):
+    for k in ("hwnd", "_hwnd"):
+        v = getattr(loc, k, None)
+        if v:
+            return int(v)
+    try:
+        return int(loc.window())
+    except Exception:
+        return 0
+
+
+def _find_edit(loc):
+    """下拉里的搜索框。返回 (rect, element) 或 (None, None)。"""
+    hwnd = _hwnd(loc)
+    if not hwnd:
+        return None, None
+    try:
+        from . import uia
+        root = uia.find_window(hwnd)
+        if root is not None:
+            el = root.find(control_type="Edit", name=EDIT_NAME)
+            if el is not None:
+                return tuple(int(x) for x in el.rect), el
+    except Exception:
+        pass
+    # 兜底：整树扫，只认落在下拉矩形里的 Edit
+    try:
+        from . import profpick as pp
+        for n, r, e in pp._all(hwnd):
+            try:
+                ct = str(e.control_type or "")
+            except Exception:
+                ct = ""
+            if ct != "Edit":
+                continue
+            if not (r[0] >= DD_BOX[0] and r[2] <= DD_BOX[2]
+                    and r[1] >= DD_BOX[1] and r[3] <= DD_BOX[3]):
+                continue
+            return tuple(int(x) for x in r), e
+    except Exception:
+        pass
+    return None, None
+
+
+def _rows(loc):
+    try:
+        return [((getattr(it, "name", "") or "").strip(), it)
+                for it in (loc.post_items() or [])]
+    except Exception:
+        return []
+
+
+def _set(edit, text):
+    try:
+        edit.set_value(text)
+        return True
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- 清搜索框
+def _clear_search(loc, log=print):
+    """把搜索框真正清空，并核对列表恢复。返回 True = 真的清干净了。"""
+    r, e = _find_edit(loc)
+    if e is None:
+        return False                       # 下拉没开 / 找不到框，交给上层
+    if not _set(e, ""):
+        return False
+    time.sleep(0.45)
+    rows = _rows(loc)
+    if len(rows) >= FULL_ROWS:
+        return True
+    # 没恢复：关掉重开一次（下拉重开天然是未过滤态）
+    try:
+        loc.close_post_dropdown()
+    except Exception:
+        pass
+    time.sleep(0.35)
+    try:
+        if not loc.open_post_dropdown():
+            return False
+    except Exception:
+        return False
+    time.sleep(0.45)
+    rows = _rows(loc)
+    return len(rows) >= FULL_ROWS
+
+
+# ---------------------------------------------------------------- 搜索词
+def _term_ladder(target):
+    title = target.split(" _ ")[0].strip()
+    out = []
+    for k in (2, 3, 4, 6, 8, 12):
+        if k <= len(title):
+            t = title[:k]
+            if t not in out:
+                out.append(t)
+    if title and title not in out:
+        out.append(title)
+    if " _ " in target:
+        tail = target.split(" _ ", 1)[1].strip()
+        if tail and tail not in out:
+            out.append(tail)
+    return out
+
+
+def _match(target, term, rows):
+    """只认「目标名去掉搜索词后与行名完全相等」。返回行元素或 None。"""
+    want = target.replace(term, "", 1)
+    hits = [it for nm, it in rows if nm and nm == want]
+    return hits[0] if len(hits) == 1 else None
+
+
+# ---------------------------------------------------------------- 主入口
+def find_by_search(loc, target, log=print):
+    """用搜索框找岗位行。找到返回元素（下拉保持打开，交给调用方点），否则 None。"""
+    if target in MISS:
+        STATE["last_why"] = "上次搜索就没命中，直接走滚动"
+        return None
+    r, e = _find_edit(loc)
+    if e is None:
+        # 下拉没开（或搜索框还没渲染）：开一次再找。postguard 的 scroll_jump 自己
+        # 会 close+open，但别的调用方不一定保证下拉是开着的。
+        try:
+            if not loc.open_post_dropdown():
+                STATE["last_why"] = "下拉打不开"
+                return None
+        except Exception as exc:
+            STATE["last_why"] = "open_post_dropdown 抛 %r" % (exc,)
+            return None
+        time.sleep(0.5)
+        r, e = _find_edit(loc)
+    if e is None:
+        STATE["last_why"] = "找不到搜索框"
+        return None
+    if not _clear_search(loc, log):
+        STATE["last_why"] = "搜索框清不干净"
+        return None
+    r, e = _find_edit(loc)
+    if e is None:
+        STATE["last_why"] = "清完找不到搜索框"
+        return None
+    for term in _term_ladder(target):
+        if not _set(e, term):
+            continue
+        time.sleep(0.7)
+        rows = _rows(loc)
+        if not rows:
+            continue
+        it = _match(target, term, rows)
+        if it is not None:
+            STATE["search_ok"] += 1
+            _log(log, "搜索框命中「%s」（词 %r，%d 行）" % (target[:34], term, len(rows)))
+            return it
+    STATE["search_miss"] += 1
+    MISS.add(target)
+    STATE["last_why"] = "词梯试完没命中"
+    return None
+
+
+# ---------------------------------------------------------------- install
+def install(log=print):
+    if not _on():
+        return False
+    MISS.clear()
+    try:
+        from . import boss_greet as bg
+    except Exception:
+        return False
+    loc_cls = getattr(bg, "BossLocator", None)
+    run_cls = getattr(bg, "GreetRunner", None)
+    if loc_cls is None or run_cls is None:
+        return False
+    done = False
+
+    # ① 修 clear_post_search
+    orig_clear = getattr(loc_cls, "clear_post_search", None)
+    if callable(orig_clear) and not getattr(orig_clear, "_postfast", False):
+        def clear_post_search(self, *a, **k):
+            try:
+                orig_clear(self, *a, **k)
+            except Exception:
+                pass
+            ok = _clear_search(self, log)
+            if ok:
+                STATE["clear_fixed"] += 1
+            else:
+                STATE["clear_failed"] += 1
+                _log(log, "搜索框没清干净（列表没恢复成 %d 行）" % FULL_ROWS)
+            return bool(ok)
+        clear_post_search.__name__ = "clear_post_search"
+        clear_post_search.__doc__ = getattr(orig_clear, "__doc__", None)
+        clear_post_search._postfast = True
+        loc_cls.clear_post_search = clear_post_search
+        done = True
+
+    # ② 切岗先走搜索框
+    orig_find = getattr(run_cls, "_scroll_find_post", None)
+    if callable(orig_find) and not getattr(orig_find, "_postfast", False):
+        def scroll_find_post(self, target, rounds=0, *a, **k):
+            loc = getattr(self, "loc", None)
+            if loc is not None and target:
+                try:
+                    it = find_by_search(loc, target, log)
+                except Exception as exc:
+                    it = None
+                    _log(log, "搜索框路线抛 %r，退回滚动" % (exc,))
+                if it is not None:
+                    return it
+                _log(log, "搜索框没找到「%s」（%s），退回滚动"
+                     % (str(target)[:30], STATE.get("last_why") or ""))
+            return orig_find(self, target, rounds, *a, **k)
+        scroll_find_post.__name__ = "_scroll_find_post"
+        scroll_find_post.__doc__ = getattr(orig_find, "__doc__", None)
+        scroll_find_post._postfast = True
+        scroll_find_post._ctx = getattr(orig_find, "_ctx", None)
+        run_cls._scroll_find_post = scroll_find_post
+        done = True
+
+    if done:
+        try:
+            run_cls._postfast = 1
+        except Exception:
+            pass
+    return done
+
+
+def uninstall():
+    """把标志位清掉（真要回滚就删 PATCHES 里的 "postfast"）。"""
+    try:
+        from . import boss_greet as bg
+        for cls, name in ((getattr(bg, "BossLocator", None), "clear_post_search"),
+                          (getattr(bg, "GreetRunner", None), "_scroll_find_post")):
+            fn = getattr(cls, name, None) if cls is not None else None
+            if fn is not None and getattr(fn, "_postfast", False):
+                try:
+                    delattr(fn, "_postfast")
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    STATE.update({"search_ok": 0, "search_miss": 0, "clear_fixed": 0,
+                  "clear_failed": 0, "last_why": ""})
+    MISS.clear()
+    return True

@@ -1,0 +1,777 @@
+# -*- coding: utf-8 -*-
+"""treealive.py —— 补丁 91：树活着 + 几何稳定 双校验（2026-12-05）。
+
+现场（诊断包 HUJUNTAO-20261204-231819 / 20261205-001012）
+------------------------------------------------------
+① 23:48:02「客户端快卡了（树 6318 节点、读按钮中位 3.68 秒）」→ 岗中整只重启 →
+   23:50:04「白屏自救：客户端重开了但仍然读不出界面（可能停在扫码页或被杀软拦了）」
+   → 第 38 步卡 306 秒零推进 → 停整批。日志里那句「可能停在扫码页或被杀软拦了」
+   是猜的。真实原因本机当场复现过：
+
+       BOSS 主进程命令行 = "…\\boss-zhipin.exe"（没有 --force-renderer-accessibility）
+       → UIA 全树只有 6 个 Pane 节点，一个字都读不到
+
+   Chromium/Electron 的无障碍树是**启动时**决定的：没带这个参数启动的客户端，
+   后面发多少 WM_GETOBJECT 都救不回来（`boss_greet.wake_a11y` 实测无效），
+   只能带参数重开。现有 readygate 只在「每岗开工前」和 `_recycle_if_stale` 之后
+   查启动参数；**岗中重启（_hard_restart / _restart_if_degraded / recover_blank_client）
+   之后没有任何人复查**，所以重启回来的那只如果是裸的，整批就死在那儿。
+
+② 几何漂移：BOSS 自己记住窗口尺寸（设置里「主窗口尺寸 1282 x 810」），岗中重启后
+   回来是 1280x808 窗口化，而这一批是按最大化 1920x1032 标定的（屏幕档案
+   22:40:57 记的是 [-8,-8,1928,1040] / 客户区 [0,0,1920,1032]）。窗口尺寸一变，
+   元素矩形、基准坐标、`scale.client` 全变，navback/screenfit 的换算跟着歪。
+
+③ 消息页卡住点不动：navback/navscan/step19back 在「读不到字」时一律拒点（不盲点），
+   树一死，这三条路同时断掉 —— 操作者看到的「卡在消息页不知道点一下推荐」。
+
+这个补丁做什么（只校验 + 用字节码现成的正规路子修，不改任何判定）
+------------------------------------------------------------------
+  · `probe()`：实测 UIA 节点数、窗口矩形/显示状态、主进程启动参数缺什么。
+  · `ensure()`：
+      树死（节点 < 60）→ 先 `boss_greet.wake_a11y` 试一次；仍然死 → 清影子进程
+      + `launch_client(cfg, force_restart=True)` + `ensure_client_ready(budget=90)`
+      带参数重开（每批最多 2 次，冷却 60 秒）。
+      几何漂移（与本批基线差 > 8px 或最大化状态变了）→ 摆回基线：基线是最大化
+      就 `ShowWindow(SW_MAXIMIZE)`，否则 `SetWindowPos` 回基线矩形；摆完复测节点数。
+      都修不好 → 落 `logs\\树死-<时间>.json`（主进程命令行、全部 boss 进程、窗口清单、
+      节点数、几何、屏幕、最近 40 行应用日志）+ 一条 error 级日志，把「可能停在
+      扫码页」这种猜测换成实测结论。
+  · 挂点（都是「事后复查」，不改原流程）：
+      模块函数 `launch_client` / `_relaunch_client` / `recover_blank_client` 返回后；
+      `GreetRunner._hard_restart` / `_restart_if_degraded` / `_revive_client` /
+      `_recycle_if_stale` 返回后；`_run_all` 开批记几何基线。
+  · `navback._recover` 拒点/失败后：先 `ensure()`，修好再让它重试一次（每岗每 30 秒
+    最多一次）—— 这条就是「卡在消息页不知道点推荐」的正面修法。
+
+闸门
+----
+  · dry_run / 停止按钮 / summary.aborted / 锁屏 / 暂停：一律不动手（只记日志）；
+  · 不点界面、不点筛选、不点打招呼、不碰词表/阈值/次数/点击节奏；
+  · 重开客户端只用字节码自己的 `launch_client(force_restart=True)`，不自己杀进程；
+  · 登录/验证页不判「树死」（那种页面本来就节点少）—— 先看 STOP 标记，命中就放过。
+
+回滚：`bootstrap.PATCHES` 删 "treealive"；或 `BOSS_TREEALIVE=0`；
+      几何摆正单独关：`BOSS_TREEALIVE_GEOM=0`；强制最大化：`BOSS_GEOM=maximize`。
+"""
+import ctypes
+import json
+import os
+import time
+
+from . import patchutil as pu
+
+MIN_NODES = 60            # 实测：正常页面 174~6318 个节点；裸客户端只有 6 个
+GEOM_TOL = 8              # 窗口矩形漂移超过 8px 就算漂
+MAX_RELAUNCH = 2          # 每批最多带参数重开几次
+RELAUNCH_COOLDOWN = 60.0  # 两次重开至少隔 60 秒
+NAV_RETRY_COOLDOWN = 30.0  # navback 失败后复查的冷却
+COLD_START_GRACE = 25.0   # 客户端刚起来这么多秒内不判树死（页面还没画完）
+
+STATE = {"base": None, "fixes": 0, "last_fix": 0.0, "last_nav": 0.0,
+         "busy": False, "said": 0}
+
+STOP_MARKS = ("APP扫码", "扫码登录", "使用招聘者身份登录", "自动登录该设备",
+              "异常访问行为", "完成以下验证", "验证码", "短信验证",
+              "安全验证", "完成验证后即可正常使用", "请完成验证")
+
+
+def _on():
+    return pu.env_on("BOSS_TREEALIVE", True)
+
+
+def _geom_on():
+    return pu.env_on("BOSS_TREEALIVE_GEOM", True)
+
+
+def _say(log, msg, *a):
+    pu.say(log, msg, *a)
+
+
+# --------------------------------------------------------------- 窗口/进程
+# 2026-12-05 抽公共件：句柄、DPI 上下文、读/写矩形、夹回屏幕全部在 wingeom，
+# 这里只留别名 —— 之前这一段是自己 new 的一份 user32 + 自己一套结构体，
+# 跟 geokeep/winfix/clickxy 各写一遍，读写坐标混用才把窗口摆到屏幕外。
+from . import w32u as _w32u                      # noqa: E402
+from . import wingeom as _wg                     # noqa: E402
+
+_user32 = _w32u.u32                              # 私有 user32（argtypes 在 w32u 配）
+_Aware = _wg.aware
+_screen_rect = _wg.screen_rect
+_rect_of = _wg.rect_of
+_enum_windows = _wg.enum_windows
+_placement = _wg.placement
+
+
+def find_main_window():
+    """BOSS 主窗：可见、未最小化、Chrome_WidgetWin_0、面积最大且 ≥600x400。
+
+    标题不作判据 —— winbind 已实据「真正显示页面的顶层窗口标题常是空串，
+    标题写 BOSS直聘 的常常只有几十像素」。
+    """
+    best = None
+    for hwnd, title, cls, pid, r in _enum_windows():
+        if cls != "Chrome_WidgetWin_0":
+            continue
+        w, h = r[2] - r[0], r[3] - r[1]
+        if w < 600 or h < 400:
+            continue
+        show, _n = _placement(hwnd)
+        if show == 2:            # SW_SHOWMINIMIZED
+            continue
+        area = w * h
+        if best is None or area > best[0]:
+            best = (area, hwnd, r, show)
+    if best is None:
+        return 0, None, 0
+    return best[1], best[2], best[3]
+
+
+def _boss_procs():
+    """[(pid, cmdline, create_time)]，读不到就空表。"""
+    try:
+        import psutil
+    except Exception:
+        return []
+    out = []
+    try:
+        for p in psutil.process_iter(["name", "cmdline", "create_time"]):
+            try:
+                info = p.info or {}
+                nm = str(info.get("name") or "").lower()
+                if "boss-zhipin" not in nm and "boss" not in nm:
+                    continue
+                out.append((int(p.pid), " ".join(info.get("cmdline") or []),
+                            float(info.get("create_time") or 0.0)))
+            except Exception:
+                continue
+    except Exception:
+        return []
+    return out
+
+
+def _nodes(hwnd):
+    """UIA 全树节点数；读不到返回 -1。"""
+    try:
+        from . import uia
+        uia.co_initialize()
+        uia.ensure_dpi_aware()
+        el = uia.find_window(int(hwnd))
+        if el is None:
+            return -1
+        return int(uia.count_descendants(el))
+    except Exception:
+        return -1
+
+
+def _texts(hwnd, limit=400):
+    try:
+        from . import uia
+        el = uia.find_window(int(hwnd))
+        if el is None:
+            return []
+        out = []
+        for e in el.find_all(control_type="Text") or []:
+            try:
+                nm = (e.name or "").strip()
+            except Exception:
+                nm = ""
+            if nm:
+                out.append(nm)
+            if len(out) >= limit:
+                break
+        return out
+    except Exception:
+        return []
+
+
+A11Y_FLAG = "--force-renderer-accessibility"
+OCCLUSION_FLAG = "--disable-features=CalculateNativeWinOcclusion"
+
+
+def _main_procs():
+    """[(pid, cmdline, create_time)] —— 只取不带 --type= 的主进程（渲染/工具子进程不算）。"""
+    out = []
+    for pid, cmd, ct in _boss_procs():
+        if "--type=" in cmd:
+            continue
+        if "boss-zhipin" not in cmd.lower() and "boss" not in cmd.lower():
+            continue
+        if "daemon" in cmd.lower():
+            continue
+        out.append((pid, cmd, ct))
+    return out
+
+
+def flag_state():
+    """实测主进程带没带辅助功能参数 + 客户端几岁。返回 dict，不抛。"""
+    mains = _main_procs()
+    miss = [pid for pid, cmd, _ct in mains if A11Y_FLAG not in cmd]
+    now = time.time()
+    ages = [max(0.0, now - ct) for _pid, _cmd, ct in mains if ct > 0]
+    return {"mains": mains, "missing": miss,
+            "has_a11y": bool(mains) and not miss,
+            "age": min(ages) if ages else -1.0}
+
+
+def probe(hwnd=None, cfg=None):
+    """实测现场。返回 dict（任何一项读不到都不抛）。"""
+    if not hwnd:
+        hwnd, rect, show = find_main_window()
+    else:
+        rect, show = None, 0
+        try:
+            for h, _t, _c, _p, r in _enum_windows():
+                if h == int(hwnd):
+                    rect = r
+                    break
+            show = _placement(int(hwnd))[0]
+        except Exception:
+            pass
+    info = {"hwnd": int(hwnd or 0), "rect": rect, "show": int(show or 0),
+            "nodes": -1, "texts": 0, "flags_missing": [], "stop_marks": [],
+            "main_pids": [], "has_a11y": False, "client_age": -1.0,
+            "t": time.strftime("%Y-%m-%d %H:%M:%S")}
+    if info["hwnd"]:
+        info["nodes"] = _nodes(info["hwnd"])
+        tx = _texts(info["hwnd"], 200)
+        info["texts"] = len(tx)
+        info["stop_marks"] = [m for m in STOP_MARKS if any(m in t for t in tx)]
+    try:
+        fs = flag_state()
+        info["main_pids"] = [p for p, _c, _t in fs["mains"]]
+        info["has_a11y"] = bool(fs["has_a11y"])
+        info["flags_missing"] = [A11Y_FLAG] if fs["missing"] else []
+        info["client_age"] = float(fs["age"])
+    except Exception:
+        pass
+    try:
+        if cfg is not None:
+            from . import boss_greet as bg
+            extra = list(bg.running_client_flags_missing(cfg) or [])
+            for f in extra:
+                if f not in info["flags_missing"]:
+                    info["flags_missing"].append(f)
+    except Exception:
+        pass
+    return info
+
+
+# --------------------------------------------------------------- 取证
+def _logs_dir():
+    appdir = os.environ.get("BOSS_APPDIR") or os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__)))
+    d = os.path.join(appdir, "logs")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+
+def _tail_log(n=40):
+    d = _logs_dir()
+    try:
+        files = sorted([f for f in os.listdir(d)
+                        if f.startswith("app-") and f.endswith(".log")])
+        if not files:
+            return []
+        with open(os.path.join(d, files[-1]), "rb") as f:
+            data = f.read().decode("utf-8", "replace").splitlines()
+        return data[-n:]
+    except Exception:
+        return []
+
+
+def dump_forensics(why, info, log=None):
+    """树死/几何修不好时落一份人能直接看的现场。"""
+    try:
+        desk = _user32().GetDesktopWindow()
+        doc = {
+            "why": why,
+            "probe": info,
+            "screen": list(_rect_of(desk) or (0, 0, 0, 0)),
+            "boss_procs": [{"pid": pid, "cmd": cmd,
+                            "age": (round(time.time() - ct, 1) if ct else -1)}
+                           for pid, cmd, ct in _boss_procs()],
+            "windows": [{"hwnd": h, "title": t, "cls": c, "pid": p, "rect": r}
+                        for h, t, c, p, r in _enum_windows()
+                        if c == "Chrome_WidgetWin_0" or "BOSS" in (t or "")],
+            "app_log_tail": _tail_log(40),
+        }
+        name = "树死-%s.json" % time.strftime("%Y%m%d-%H%M%S")
+        p = os.path.join(_logs_dir(), name)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(doc, f, ensure_ascii=False, indent=1)
+        if log is not None:
+            _say(log, "[树活] 现场已留证：logs\\%s", name)
+        return p
+    except Exception as exc:
+        if log is not None:
+            _say(log, "[树活] 留证失败（不影响跑批）：%s", exc)
+        return ""
+
+
+# --------------------------------------------------------------- 修复
+def _gate(runner):
+    """dry_run / 停止 / 锁屏 / 暂停：一律不动手。"""
+    if runner is None:
+        return True
+    try:
+        if getattr(runner, "dry_run", False):
+            return False
+    except Exception:
+        pass
+    try:
+        if getattr(getattr(runner, "summary", None), "aborted", False):
+            return False
+    except Exception:
+        pass
+    try:
+        from . import pausereal
+        if pausereal._paused(runner):
+            return False
+    except Exception:
+        pass
+    try:
+        from . import boss_greet as bg
+        if bg.desktop_locked():
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def _cfg_of(runner):
+    for src in (runner, getattr(runner, "cfg", None)):
+        try:
+            c = getattr(src, "cfg", None) or src
+            if c is not None and hasattr(c, "get"):
+                return c
+        except Exception:
+            continue
+    return None
+
+
+def _relaunch(cfg, log):
+    """按字节码自己的正规路子带参数重开（先清影子进程）。"""
+    from . import boss_greet as bg
+    try:
+        killed = bg._kill_flagless_dupes(cfg)
+        if killed:
+            _say(log, "[树活] 清掉 %d 只不带参数的影子客户端", int(killed))
+    except Exception as exc:
+        _say(log, "[树活] 清影子进程失败（继续重开）：%s", exc)
+    try:
+        bg.launch_client(cfg, force_restart=True)
+    except Exception as exc:
+        _say(log, "[树活] 带参数重开失败：%s", exc)
+        return 0
+    try:
+        hwnd, fresh = bg.ensure_client_ready(cfg, budget=90.0)
+        _say(log, "[树活] 重开完成：hwnd=%s 新启动=%s", int(hwnd or 0), bool(fresh))
+        return int(hwnd or 0)
+    except Exception as exc:
+        _say(log, "[树活] 等客户端就绪失败：%s", exc)
+        return 0
+
+
+def _restore_geom(base, log, hwnd=None):
+    """把窗口摆回本批基线。base = (hwnd, rect, show)。
+
+    重启后 hwnd 会换，所以摆正一律用**当前**主窗，base 里那个只当参考。
+    坐标一律按物理像素读写（见 wingeom.aware）；目标超出屏幕先夹回屏幕内，
+    摆完复测，对不上就不再硬摆 —— 宁可不摆，也不能把窗口越摆越大。
+    """
+    _bh, rect, show = base
+    if not hwnd:
+        hwnd = find_main_window()[0] or _bh
+    if not hwnd:
+        _say(log, "[树活] 摆回窗口失败：屏上找不到主窗")
+        return False
+    try:
+        if show == 3:                            # 基线是最大化
+            _wg.show(int(hwnd), _wg.SW_MAXIMIZE)
+        elif rect:
+            # 2026-12-05 实机：窗口正被 BOSS 最大化着（show=3）时直接 SetWindowPos
+            # 是白干 —— Windows 会把最大化窗口的矩形按屏幕外框算，摆完复测永远
+            # 对不上，还会被记成「缩放/权限？」这种误导性原因。先还原再摆。
+            cur_show, _cur_rect = _wg.placement(int(hwnd))
+            if cur_show == _wg.SW_MAXIMIZE:
+                _wg.show(int(hwnd), _wg.SW_RESTORE)
+                time.sleep(0.4)
+            want, moved = _wg.clamp(rect)
+            if moved:
+                _say(log, "[树活] 基线 %s 超出屏幕 %s —— 夹到 %s"
+                          "（窗口比屏幕大时右下角点不到）",
+                     tuple(int(x) for x in rect), _wg.screen_rect(), want)
+            _wg.move(int(hwnd), want)
+        time.sleep(0.8)
+        if show != 3 and rect:
+            now = _wg.rect_of(int(hwnd))
+            want2 = tuple(int(x) for x in rect)
+            if now and any(abs(int(now[k]) - want2[k]) > GEOM_TOL
+                           for k in range(4)):
+                after_show, _ = _wg.placement(int(hwnd))
+                if after_show == _wg.SW_MAXIMIZE:
+                    _say(log, "[树活] 摆完窗口又被 BOSS 最大化（%s）—— 不再硬摆，"
+                              "下一轮直接认这套几何当基线", now)
+                else:
+                    _say(log, "[树活] 摆完复测不一致：想要 %s 实际 %s（缩放/权限？）"
+                              "—— 不再硬摆，交给下一轮基线", want2, now)
+                return False
+        return True
+    except Exception as exc:
+        _say(log, "[树活] 摆回窗口失败：%s", exc)
+        return False
+
+
+def _geom_drift(info, base):
+    if not base or not info.get("rect"):
+        return False
+    if int(info.get("show") or 0) != int(base[2]):
+        return True
+    r, b = info["rect"], base[1]
+    if not b:
+        return False
+    return any(abs(int(r[i]) - int(b[i])) > GEOM_TOL for i in range(4))
+
+
+def _adopt_if_maximized(hwnd, rect, show, why, log):
+    """窗口被 BOSS 最大化、基线却是普通窗口：直接认这套，不摆回去。
+
+    2026-12-05 实机：基线 (0,0,2560,1600) show=1，BOSS 自己最大化成
+    (-11,-11,2571,1551) show=3。摆回去两次都白费（每次还多等 0.8 秒复测，
+    日志里还留了两条误导性的「缩放/权限？」），最后照样认了新几何。
+    最大化本身是稳定几何（winmode/screenfit 都认），那就第一次就认。
+    """
+    base = STATE["base"]
+    if not base or int(base[2] or 0) == _wg.SW_MAXIMIZE:
+        return False
+    if int(show or 0) != _wg.SW_MAXIMIZE:
+        return False
+    STATE["base"] = (hwnd, rect, show)
+    _say(log, "[树活] %s：窗口被 BOSS 最大化成 %s（基线 %s show=%s）"
+              "—— 直接认这套当基线，不跟它来回摆", why, rect, base[1], base[2])
+    return True
+
+
+def settle(why, log=None, samples=4, gap=3.0, max_restore=2):
+    """重启/拉起之后再盯几秒几何。
+
+    实测（2026-12-05 01:24）：BOSS 启动时是 1922x1214@(319,163)，几秒后自己
+    按它记住的「主窗口尺寸 1282x810」改成 1281x809@(213,109)。只查一次会漏掉，
+    于是坐标基准悄悄换了一套。摆回基线最多 max_restore 次；BOSS 再推回来就
+    **改基线**（不跟它打架 —— winmode/screenfit 本来就认窗口化，硬摆只会来回抖）。
+    """
+    if not (_on() and _geom_on()):
+        return True
+    base = STATE["base"]
+    if not base:
+        return True
+    restores = 0
+    for _i in range(max(1, int(samples))):
+        time.sleep(max(0.5, float(gap)))
+        try:
+            hwnd, rect, show = find_main_window()
+            if not hwnd:
+                continue
+            info = {"rect": rect, "show": show}
+            if not _geom_drift(info, base):
+                continue
+            if _adopt_if_maximized(hwnd, rect, show, why, log):
+                return True
+            if restores >= max_restore:
+                STATE["base"] = (hwnd, rect, show)
+                _say(log, "[树活] %s：窗口被 BOSS 自己改回 %s（已摆正 %d 次仍被推回）"
+                          "—— 改用新几何当基线，不再硬摆（winmode/screenfit 认窗口化）",
+                     why, rect, restores)
+                return True
+            _say(log, "[树活] %s：窗口变成 %s show=%s（基线 %s show=%s）—— 摆回基线"
+                      "（第 %d 次）", why, rect, show, base[1], base[2], restores + 1)
+            _restore_geom(base, log, hwnd=hwnd)
+            restores += 1
+        except Exception as exc:
+            _say(log, "[树活] 盯几何出错（不影响跑批）：%s", exc)
+            return True
+    if restores:
+        hwnd, rect, show = find_main_window()
+        if hwnd and not _geom_drift({"rect": rect, "show": show}, base):
+            _say(log, "[树活] %s：几何已稳在基线 %s", why, rect)
+    return True
+
+
+def ensure(why, log=None, runner=None, cfg=None, allow_relaunch=True):
+    """树死/几何漂移就修。返回 True = 现在树是活的且几何和基线一致。"""
+    if not _on():
+        return True
+    if STATE["busy"]:
+        return True
+    STATE["busy"] = True
+    try:
+        if not _gate(runner):
+            return True
+        cfg = cfg or _cfg_of(runner)
+        info = probe(cfg=cfg)
+        if not info["hwnd"]:
+            _say(log, "[树活] %s：屏上没有 BOSS 主窗（交给原来的换新/兜底阶梯）", why)
+            return False
+        if info["stop_marks"]:
+            _say(log, "[树活] %s：认出登录/验证页（%s）—— 节点少是正常的，不判树死",
+                 why, "、".join(info["stop_marks"][:3]))
+            return True
+
+        dead = 0 <= info["nodes"] < MIN_NODES
+        drift = _geom_drift(info, STATE["base"]) if _geom_on() else False
+        if not dead and not drift:
+            return True
+
+        if dead and 0 <= info.get("client_age", -1.0) < COLD_START_GRACE:
+            # 刚拉起来几秒，页面还没画完 —— 这时候判死会连环重开。
+            _say(log, "[树活] %s：客户端才启动 %.0f 秒，树 %s 个节点是冷启动，"
+                      "先不判死", why, info["client_age"], info["nodes"])
+            return True
+
+        if drift and not dead:
+            if _adopt_if_maximized(info["hwnd"], info["rect"], info["show"],
+                                   why, log):
+                return True
+            _say(log, "[树活] %s：窗口几何漂了（现 %s show=%s，基线 %s show=%s）"
+                      "—— 摆回基线", why, info["rect"], info["show"],
+                 (STATE["base"] or (0, None, 0))[1], (STATE["base"] or (0, None, 0))[2])
+            _restore_geom(STATE["base"], log, hwnd=info["hwnd"])
+            info2 = probe(info["hwnd"], cfg=cfg)
+            if info2["nodes"] >= MIN_NODES or info2["nodes"] < 0:
+                _say(log, "[树活] 摆回后节点 %s，界面可读", info2["nodes"])
+                return True
+            info = info2
+            dead = 0 <= info["nodes"] < MIN_NODES
+            if not dead:
+                return True
+
+        # ---- 树死 ----
+        if info["has_a11y"]:
+            _say(log, "[树活] %s：UIA 树只有 %s 个节点（阈值 %d），但主进程 %s **带着** "
+                      "辅助功能参数 —— 不是参数问题，先唤醒再判断",
+                 why, info["nodes"], MIN_NODES, info["main_pids"])
+        else:
+            _say(log, "[树活] %s：UIA 树只有 %s 个节点（阈值 %d），主进程 %s **没带** "
+                      "%s —— 这只客户端是裸启动的，发 WM_GETOBJECT 救不回来，"
+                      "只能带参数重开",
+                 why, info["nodes"], MIN_NODES, info["main_pids"] or "（找不到主进程）",
+                 A11Y_FLAG)
+        try:
+            from . import boss_greet as bg
+            bg.wake_a11y(info["hwnd"])
+        except Exception:
+            pass
+        n2 = _nodes(info["hwnd"])
+        if n2 >= MIN_NODES:
+            _say(log, "[树活] 唤醒后节点 %s，救回来了", n2)
+            return True
+
+        if not allow_relaunch:
+            dump_forensics(why, info, log)
+            return False
+        if cfg is None:
+            _say(log, "[树活] 拿不到 cfg，没法重开 —— 只留证")
+            dump_forensics(why, info, log)
+            return False
+        now = time.time()
+        if STATE["fixes"] >= MAX_RELAUNCH or now - STATE["last_fix"] < RELAUNCH_COOLDOWN:
+            _say(log, "[树活] 本批已重开 %d 次（冷却 %.0f 秒）—— 不再重开，留证",
+                 STATE["fixes"], RELAUNCH_COOLDOWN)
+            dump_forensics(why, info, log)
+            return False
+        STATE["fixes"] += 1
+        STATE["last_fix"] = now
+        hwnd = _relaunch(cfg, log)
+        info3 = probe(hwnd or None, cfg=cfg)
+        if info3["nodes"] >= MIN_NODES:
+            _say(log, "[树活] 带参数重开后节点 %s，界面可读（hwnd=%s）",
+                 info3["nodes"], info3["hwnd"])
+            if _geom_on() and STATE["base"]:
+                if _geom_drift(info3, STATE["base"]):
+                    _restore_geom(STATE["base"], log, hwnd=info3["hwnd"])
+            return True
+        _say(log, "[树活] 带参数重开后仍然只有 %s 个节点 —— 不是参数问题，"
+                  "可能停在扫码页或被杀软拦了；现场已留证", info3["nodes"])
+        dump_forensics(why, info3, log)
+        return False
+    except Exception as exc:
+        _say(log, "[树活] 复查出错（不影响跑批）：%s", exc)
+        return True
+    finally:
+        STATE["busy"] = False
+
+
+# --------------------------------------------------------------- 挂点
+def _wrap_module_fn(bg, name, why, log):
+    orig = getattr(bg, name, None)
+    if not callable(orig) or getattr(orig, "_treealive", False):
+        return False
+
+    def wrapped(*a, **k):
+        out = orig(*a, **k)
+        try:
+            cfg = a[0] if a else None
+            # 这里允许带参数重开：STATE["busy"] 挡住重入，COLD_START_GRACE 挡住
+            # 「刚拉起来页面还没画完」被误判成树死。
+            ensure(why, log=log, cfg=cfg if hasattr(cfg, "get") else None,
+                   allow_relaunch=True)
+            settle(why, log=log)
+        except Exception:
+            pass
+        return out
+
+    wrapped.__name__ = name
+    wrapped.__doc__ = getattr(orig, "__doc__", None)
+    wrapped._treealive = True
+    setattr(bg, name, wrapped)
+    return True
+
+
+def _wrap_runner(cls, name, why, log):
+    orig = getattr(cls, name, None)
+    if not callable(orig) or getattr(orig, "_treealive", False):
+        return False
+
+    def wrapped(self, *a, **k):
+        out = orig(self, *a, **k)
+        try:
+            ensure(why, log=log, runner=self)
+            settle(why, log=log)
+        except Exception:
+            pass
+        return out
+
+    wrapped.__name__ = name
+    wrapped.__doc__ = getattr(orig, "__doc__", None)
+    wrapped._treealive = True
+    setattr(cls, name, wrapped)
+    return True
+
+
+def _wrap_run_all(cls, log):
+    orig = getattr(cls, "_run_all", None)
+    if not callable(orig) or getattr(orig, "_treealive_base", False):
+        return False
+
+    def wrapped(self, *a, **k):
+        try:
+            hwnd, rect, show = find_main_window()
+            if hwnd:
+                mode = str(os.environ.get("BOSS_GEOM", "") or "").strip().lower()
+                if mode == "maximize":
+                    _wg.show(int(hwnd), _wg.SW_MAXIMIZE)
+                    time.sleep(0.8)
+                    hwnd, rect, show = find_main_window()
+                STATE["base"] = (hwnd, rect, show)
+                STATE["fixes"] = 0
+                STATE["last_fix"] = 0.0
+                STATE["last_nav"] = 0.0
+                _say(log, "[树活] 本批几何基线：hwnd=%s rect=%s show=%s（重启后按这个摆回去）",
+                     hwnd, rect, show)
+                # BOSS 会在启动几秒后按它自己记住的窗口尺寸改回去，
+                # 开批先盯 6 秒，把「稳下来之后」的那套几何当基线。
+                for _i in range(2):
+                    time.sleep(3.0)
+                    h2, r2, s2 = find_main_window()
+                    if h2 and (r2 != rect or s2 != show):
+                        _say(log, "[树活] 开批 6 秒内窗口自己变了：%s show=%s → 改用这套当基线",
+                             r2, s2)
+                        STATE["base"] = (h2, r2, s2)
+                        rect, show = r2, s2
+        except Exception as exc:
+            _say(log, "[树活] 记几何基线失败（不影响跑批）：%s", exc)
+        return orig(self, *a, **k)
+
+    wrapped.__name__ = "_run_all"
+    wrapped.__doc__ = getattr(orig, "__doc__", None)
+    wrapped._treealive_base = True
+    setattr(cls, "_run_all", wrapped)
+    return True
+
+
+def _wrap_navback(log):
+    """navback 拒点/失败后：先确保树活着、几何没漂，再让它重试一次。"""
+    try:
+        from . import navback
+    except Exception:
+        return False
+    orig = getattr(navback, "_recover", None)
+    if not callable(orig) or getattr(orig, "_treealive", False):
+        return False
+
+    def wrapped(self, why, log_=None, bg=None, wait=None, slot="nav"):
+        lg = log_ if log_ is not None else log
+        out = orig(self, why, lg, bg, wait=wait, slot=slot)
+        if out:
+            return out
+        try:
+            now = time.time()
+            if now - STATE["last_nav"] < NAV_RETRY_COOLDOWN:
+                return out
+            STATE["last_nav"] = now
+            if not ensure("回推荐失败后复查", log=lg, runner=self):
+                return out
+            _say(lg, "[树活] 树/几何修好了，让回推荐再试一次")
+            return orig(self, why, lg, bg, wait=wait, slot=slot)
+        except Exception as exc:
+            _say(lg, "[树活] 回推荐复查出错（照原结果）：%s", exc)
+            return out
+
+    wrapped.__name__ = "_recover"
+    wrapped.__doc__ = getattr(orig, "__doc__", None)
+    wrapped._treealive = True
+    navback._recover = wrapped
+    return True
+
+
+def install(log=print):
+    if not _on():
+        _say(log, "[树活] BOSS_TREEALIVE=0：本补丁不装")
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        _say(log, "[树活] 装不上（不影响跑批）：%s", exc)
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        _say(log, "[树活] 找不到 GreetRunner（版本对不上？）")
+        return False
+
+    done = []
+    for name, why in (("launch_client", "拉起客户端后"),
+                      ("_relaunch_client", "重开客户端后"),
+                      ("recover_blank_client", "白屏自救后")):
+        try:
+            if _wrap_module_fn(bg, name, why, log):
+                done.append(name)
+        except Exception as exc:
+            _say(log, "[树活] 包 %s 失败：%s", name, exc)
+    for name, why in (("_hard_restart", "整只重启后"),
+                      ("_restart_if_degraded", "岗中重启后"),
+                      ("_revive_client", "救客户端后"),
+                      ("_recycle_if_stale", "换新后")):
+        try:
+            if _wrap_runner(cls, name, why, log):
+                done.append(name)
+        except Exception as exc:
+            _say(log, "[树活] 包 %s 失败：%s", name, exc)
+    try:
+        if _wrap_run_all(cls, log):
+            done.append("几何基线")
+    except Exception as exc:
+        _say(log, "[树活] 记基线挂点失败：%s", exc)
+    try:
+        if _wrap_navback(log):
+            done.append("回推荐失败复查")
+    except Exception as exc:
+        _say(log, "[树活] 包 navback 失败：%s", exc)
+
+    _say(log, "[树活] 已挂：%s（树 <%d 节点判死、带参数重开每批最多 %d 次、"
+              "几何漂 >%dpx 摆回基线；登录/验证页不判死；BOSS_TREEALIVE=0 可关）",
+         "、".join(done) or "无", MIN_NODES, MAX_RELAUNCH, GEOM_TOL)
+    return bool(done)

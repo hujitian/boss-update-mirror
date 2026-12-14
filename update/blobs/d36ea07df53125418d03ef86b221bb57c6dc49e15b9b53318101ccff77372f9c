@@ -1,0 +1,190 @@
+# -*- coding: utf-8 -*-
+"""cardretry.py —— 半张卡补读（2026-11-24 01:2x）。
+
+现场问题（run8 板卡 / IPQC / run7 QE 真机日志，按人名统计）
+--------------------------------------------------------
+    板卡IQC  判定 256 张；「正文还没画全」  34 人（44 次，中位 168 字）→ 之后补读回来 19 人，丢 15 人
+    IPQC     判定  25 张；                   11 人（14 次，中位 161 字）→ 补回 5 人，丢 6 人
+    QE       判定 784 张；                   91 人（108 次，中位 145 字）→ 补回 59 人，丢 32 人
+    合计：短读 136 人，丢掉 53 人（39%）。这些人**根本没被判过**（不是判错，是没判），
+    等于每 100 个候选人白丢 4~7 个 —— 比任何阈值调优都亏。
+
+为什么丢
+--------
+`CARD_TEXT_MIN = 200`。低于 200 字时 `_greet_approved` 记一次 `short_tries` 就
+`continue`，等下一屏再读；同一个人短读两次之后**直接拿半张卡去判**（必然判不过）。
+而 `_card_of` 有**两层缓存**：
+
+  1. `self._card_memo[id(btn)]`          —— 逐按钮的记忆
+  2. `self.loc._read_cache[(x0,y0,x1,y1)]` —— 整屏批量读出来的文本表
+
+半张卡的文本被这两层记住之后，**再读一百次也还是 76 字**（日志里同一人连读两次
+都是 76 字，就是这个原因）。所以补读必须先把这两层撕掉。
+
+怎么修
+------
+只包 `GreetRunner._card_of` 这一个读卡入口（`_greet_approved` / `_scan_cards` 都走它）：
+
+1. 正常读；够 280 字 → 原样返回，一次都不多花；
+2. 200~280 字（软线）→ 撕缓存等 0.12 秒再读一次；字数没变就原样返回；
+3. 不够 200 字（硬线）→ 撕掉这张卡的两层缓存，**等 0.12 秒原地再读一次**；
+4. 还是不够、但字数变多了 → 再等 0.30 秒读第三次；
+5. 字数一个字都没变 → DOM 没在画，直接放弃（不空等）。
+
+**不滚屏、不动窗口、不改判定、不碰关键词/阈值** —— 只是把「缓存里的半张卡」
+换成「屏幕上现在的全文」。日志里 76→390 字那种，多花 0.3 秒就能救回来。
+
+软线是 2026-11-24 08:3x 加的：run15 IPQC 199 个「一条没中」里有 62 人只读到
+<280 字（208/221/260/266），而满卡是 300~500 字 —— 少一条关键词就从「中 2 条」
+掉成「中 1 条」，正好被 2 条闸门挡掉。软线只补一次 0.12 秒，字数没变就走。
+
+回滚：从 `bootstrap.PATCHES` 里去掉 "cardretry" 即可（文件留着）。
+"""
+import time
+
+STATE = {"short": 0, "soft": 0, "soft_skip": 0, "fixed": 0, "gave_up": 0,
+         "gained": 0, "spent": 0.0}
+
+# 两次等待（秒）。第一次短：多数卡只差几十个字，重画一下就全了。
+WAITS = (0.12, 0.30)
+
+# 两级门槛（2026-11-24 08:3x）：
+#   硬线 CARD_TEXT_MIN=200 —— 低于它 `_greet_approved` 会判「正文还没画全」直接跳过；
+#   软线 SOFT_MIN=280       —— 200~280 这段原来不补读，直接拿去判关键词。
+# run15 IPQC 实测：199 个「一条没中」里 62 人读到的字 <280（208/221/260/266…），
+# 而正常满卡是 300~500 字。这段最可能是正文尾巴没画出来 —— 少一条关键词就从
+# 「中 2 条」掉成「中 1 条」，正好被 2 条闸门挡住。软线只补读一次（0.12 秒），
+# 字数没变就走人，不会拖慢判人。
+SOFT_MIN = 280
+SOFT_WAITS = (0.12,)
+
+
+def _scrub(self, btn, items, mod, log):
+    """撕掉这张卡的两层缓存：逐按钮记忆 + 整屏读文本表。
+
+    返回撕掉了几个（0 = 一个都没撕到）。撕不到就别再等 0.12 秒了 —— 再读一百次
+    还是缓存里那半张卡，纯浪费时间（软线卡占判人总数的三成多，白等 0.12 秒
+    一人一次也很可观）。撕不掉的原因只记一次 debug，不刷屏。
+    """
+    dropped = 0
+    try:
+        memo = getattr(self, "_card_memo", None)
+        if isinstance(memo, dict) and memo.pop(id(btn), None) is not None:
+            dropped += 1
+    except Exception:
+        pass
+    try:
+        loc = getattr(self, "loc", None)
+        cache = getattr(loc, "_read_cache", None)
+        if isinstance(cache, dict):
+            item = loc.card_item_for(btn, items)
+            rect = mod._safe_rect(item) if item is not None else None
+            if rect:
+                if cache.pop(tuple(int(v) for v in rect), None) is not None:
+                    dropped += 1
+    except Exception as exc:
+        try:
+            log("[补读] 撕缓存失败（照常重读）：%s" % exc)
+        except Exception:
+            pass
+    return dropped
+
+
+def _report(log):
+    try:
+        log("[补读] 累计：短读 %d 次、软线 %d 次（其中缓存没命中直接放行 %d 次），"
+            "补回 %d 次，放弃 %d 次，多读到 %d 字，多花 %.1f 秒"
+            % (STATE["short"], STATE["soft"], STATE["soft_skip"], STATE["fixed"],
+               STATE["gave_up"], STATE["gained"], STATE["spent"]))
+    except Exception:
+        pass
+
+
+def install(log=print):
+    try:
+        from . import boss_greet
+    except Exception as exc:
+        log("[补读] 装不上（不影响跑批）：%s" % exc)
+        return False
+
+    cls = getattr(boss_greet, "GreetRunner", None)
+    if cls is None:
+        log("[补读] 找不到 GreetRunner（版本对不上？）")
+        return False
+    orig = getattr(cls, "_card_of", None)
+    if orig is None:
+        log("[补读] GreetRunner 上没有 _card_of")
+        return False
+    if getattr(orig, "_cardretry", False):
+        return False
+
+    text_min = int(getattr(boss_greet, "CARD_TEXT_MIN", 200))
+
+    def _card_of_retry(self, btn, items=None):
+        card = orig(self, btn, items)
+        have = len(card or "")
+        if have >= SOFT_MIN:
+            return card
+
+        # 200~280：软线，只补读一次，字数没变立刻放弃
+        if have >= text_min:
+            STATE["soft"] += 1
+            if not _scrub(self, btn, items, boss_greet, log):
+                # 两层缓存里都没有这张卡 → 刚才那次就是活读，不是缓存里的旧半张，
+                # 再读一遍只会得到一样的字。直接走人，不白等 0.12 秒。
+                STATE["soft_skip"] += 1
+                return card
+            t0 = time.time()
+            time.sleep(SOFT_WAITS[0])
+            card2 = orig(self, btn, items)
+            STATE["spent"] += time.time() - t0
+            now = len(card2 or "")
+            if now > have:
+                STATE["gained"] += now - have
+                if now >= SOFT_MIN:
+                    STATE["fixed"] += 1
+                    if STATE["fixed"] <= 3 or STATE["fixed"] % 20 == 0:
+                        log("[补读·软] %d 字 → %d 字（0.12 秒）" % (have, now))
+                return card2
+            return card
+
+        t0 = time.time()
+        STATE["short"] += 1
+        best = card or ""
+        fixed = False
+        prev = have
+        for wait in WAITS:
+            _scrub(self, btn, items, boss_greet, log)
+            time.sleep(wait)
+            card2 = orig(self, btn, items)
+            now = len(card2 or "")
+            if now > len(best):
+                best = card2
+            if now >= text_min:
+                fixed = True
+                break
+            if now == prev:
+                # 一个字都没多：DOM 根本没在画，再等也是白等
+                break
+            prev = now
+
+        STATE["spent"] += time.time() - t0
+        if fixed:
+            STATE["fixed"] += 1
+            STATE["gained"] += len(best) - have
+            if STATE["fixed"] <= 3 or STATE["fixed"] % 20 == 0:
+                log("[补读] %d 字 → %d 字（等了 %.2f 秒）"
+                    % (have, len(best), time.time() - t0))
+        else:
+            STATE["gave_up"] += 1
+        if STATE["short"] % 25 == 0:
+            _report(log)
+        return best
+
+    _card_of_retry.__name__ = "_card_of"
+    _card_of_retry.__doc__ = getattr(orig, "__doc__", None)
+    _card_of_retry._cardretry = True
+    cls._card_of = _card_of_retry
+    log("[补读] 已装：不足 %d 字的卡会撕缓存原地重读（最多等 %.2f 秒，不滚屏）；"
+        "200~%d 字的软线卡补读一次" % (text_min, sum(WAITS), SOFT_MIN))
+    return True

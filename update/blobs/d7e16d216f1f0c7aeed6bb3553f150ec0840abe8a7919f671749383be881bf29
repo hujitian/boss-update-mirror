@@ -1,0 +1,89 @@
+# -*- coding: utf-8 -*-
+"""pagediag.py —— 一次性把「岗位设置」页的控件树打进 launcher.log（诊断用）。"""
+import io
+import os
+import sys
+
+DONE = {"v": False}
+
+
+def _dump(app, log=print):
+    nb = getattr(app, "nb", None)
+    if nb is None:
+        return
+    out = []
+    try:
+        tabs = nb.tabs()
+    except Exception:
+        tabs = ()
+    for t in tabs:
+        try:
+            name = str(nb.tab(t, "text")).strip()
+        except Exception:
+            name = "?"
+        w = nb.nametowidget(str(t))
+        out.append("== 页签 %r cls=%s reqh=%s h=%s" % (
+            name, w.winfo_class(), w.winfo_reqheight(), w.winfo_height()))
+        if "岗位设置" not in name:
+            continue
+        stack = [(w, 0)]
+        n = 0
+        while stack and n < 400:
+            cur, d = stack.pop()
+            n += 1
+            try:
+                kids = cur.winfo_children()
+            except Exception:
+                continue
+            out.append("%s- %s %s h=%s reqh=%s visible=%s" % (
+                "  " * min(d, 6), cur.winfo_class(),
+                str(cur)[-28:], cur.winfo_height(), cur.winfo_reqheight(),
+                cur.winfo_ismapped()))
+            for k in reversed(kids):
+                stack.append((k, d + 1))
+    txt = "\n".join(out)
+    log("[pagediag]\n%s" % txt)
+    try:
+        p = os.path.join(os.environ.get("BOSS_APPDIR", "."), "logs",
+                         "pagediag.txt")
+        with io.open(p, "w", encoding="utf-8") as fh:
+            fh.write(txt + "\n")
+    except Exception:
+        pass
+
+
+def install(log=print):
+    """挂在 ui_theme.apply 后面（类定义完才有得包），首次导航重建后 dump 一次。"""
+    from rpa_replica import ui_theme
+
+    if getattr(ui_theme, "_pagediag_wrapped", False):
+        return False
+    orig = ui_theme.apply
+
+    def apply2(root, scale=1.0, *a, **k):
+        out = orig(root, scale, *a, **k)
+        try:
+            mod = sys.modules.get("__main__")
+            cls = getattr(mod, "BossGreetApp", None) if mod is not None else None
+            if cls is not None and not getattr(cls, "_pagediag", False):
+                base = getattr(cls, "_sync_nav", None)
+                if base is not None:
+                    def sync_nav(self, *a, **k):
+                        first = not DONE["v"]
+                        res = base(self, *a, **k)
+                        if first:
+                            DONE["v"] = True
+                            self.root.after(3000,
+                                            lambda: _dump(self, log=log))
+                        return res
+
+                    cls._sync_nav = sync_nav
+                    cls._pagediag = True
+                    log("[pagediag] 已挂（启动后 3 秒 dump 岗位设置页控件树）")
+        except Exception as exc:
+            log("[pagediag] 挂载失败（不影响主程序）：%s" % exc)
+        return out
+
+    ui_theme.apply = apply2
+    ui_theme._pagediag_wrapped = True
+    return True

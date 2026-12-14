@@ -1,0 +1,466 @@
+# -*- coding: utf-8 -*-
+"""recover.py —— 人手动过之后，把现场摆回来（2026-11-26）。
+
+用户原话（2026-11-26）：「要想各种的办法，比如重启，比如说有时候我动了一下，
+或者动了好几下，你就恢复不了了。这些情况你都要去想办法把它做到啊。」
+
+先看现场证据（都有日志，不是我猜的）
+------------------------------------
+① 11-24 00:03：切岗两次都报「找不到顶部岗位选择器」。第一次失败后的现场是
+       窗口=2582x1562@(-11,-11)；最大化=True          ← 好
+   切岗加固「还原窗口 → 清下拉/搜索 → 回推荐页 → F5」重试之后，第二次失败现场变成
+       窗口=1923x1215@(318,162)；最大化=False         ← 被还原成小窗了
+   同一时刻日志还写着「客户端已是最大化，坐标点击按最大化基准算」——**说的和做的不一致**，
+   于是按比例算出来的坐标全落在错处：切岗点空、F5 进不去、筛选按钮 Rect 跑到 (2057,242)。
+   11-24 一整天「切岗加固·换现场」重试 18 次、失败 16 次、「最大化=False」出现 30 次。
+   同一台机器上一直是最大化（2582x1562）的批次都是 50/50 正常。
+
+② 11-25 12:57「读列表读不回来（客户端卡住了）—— 本岗位先停」；11-23「自救没成功
+   （窗口还是不在），本岗位先停」——人被摸一下、窗口被挪走/关掉之后，程序手里
+   没有一条「重新找窗口 → 铺满 → 回推荐页 → 等列表」的通用路子，只能收工。
+
+这个补丁做什么
+--------------
+不动判定、不碰词/阈值/配置，只在**已经要失败/要收工**的那一刻，用字节码里现成的
+原语把现场摆正（全是原版自己的方法，没有新造手势）：
+
+    _recover_scene(post, why)
+      ① 窗口：winfix.maximize_client()（自己重新枚举客户端窗口，不信任旧 hwnd）
+      ② 面板：_detail_open() 还开着 → _close_detail()
+      ③ 残留：loc.close_post_dropdown() + loc.clear_post_search()（各两轮）
+      ④ 回推荐页：_goto_recommend()
+      ⑤ 列表回顶：_scroll_top()
+      ⑥ 丢读缓存：_drop_read_cache()
+      ⑦ 等列表稳：_wait_list_ready()
+      ⑧ 岗位对齐：手里有岗位对象就 `_ensure_post_opened()`（它自己不收参数）
+      ⑨ 最后一级（可选，默认关）：屏幕还是读不出字 → _restart_if_degraded(post, why=…)
+         重开一只客户端。**2026-11-26 两次真机事故后默认关闭**：这版字节码重启完
+         `_rehome_after_revive(post)` 扶不回岗位，岗位名变 "" → `[STOP:OTHER]` 停整批；
+         本来是「这一岗收工」，重启反而把整批带停。要试得设 BOSS_RECOVER_RESTART=1。
+
+挂在哪
+------
+  · `_unstick_empty_list`：原三级阶梯之前先看一眼现场 —— 窗口没铺满 / 详情面板开着 /
+    界面读不出字，就先摆正；摆正成功 → 返回 True，主循环接着扫（不用收工）。
+  · `_wait_post_selector`：等选择器之前先保证窗口铺满；等了还没有 → 轻摆正一次再等一次。
+    这条直接对着 ① 那个「还原成小窗之后再也找不到选择器」的坑。
+    **但原流程刚换过客户端（`_last_restart_at` 在 120 秒内）时一律不插手** ——
+    那时候它正在 `_rehome_after_revive` 回岗，抢窗口/跑阶梯会把回岗打偏 → 整批停手。
+
+闸门（都是在真机上吃过亏才加的）
+--------------------------------
+  · 每岗最多摆正 3 次、两次之间至少 15 秒（避免跟人抢窗口）；
+  · 锁屏 / BOSS 未响应 / 用户点了停止 / dry-run 一律不动；
+  · 只在「本来就要失败」的路上动手，正常运行一个额外调用都不加；
+  · 重启客户端默认**关闭**（`BOSS_RECOVER_RESTART=1` 才开，且每岗只 1 次）——
+    这版字节码岗中重启回家站不上，会把单岗收工升级成整批停手。
+
+回滚：bootstrap.PATCHES 里删掉 "recover"。
+"""
+import ctypes
+import os
+import time
+
+BUDGET_PER_POST = 3
+COOLDOWN = 15.0
+# 原流程刚换过客户端之后，给它这么久缓过来，别跟着再重启一次
+RESTART_SPACING = 120.0
+
+STATE = {"post": None, "used": 0, "total": 0, "win": 0, "panel_fix": 0,
+         "restarts": 0, "last": 0.0, "busy": False}
+
+
+def _say(log, msg, *a):
+    try:
+        text = (msg % a) if a else msg
+    except Exception:
+        text = msg
+    for fn in (getattr(log, "info", None), log if callable(log) else None):
+        try:
+            if fn is not None:
+                fn(text)
+                return
+        except Exception:
+            continue
+
+
+def _post_key(post):
+    """岗位名。对象上有 post_name 就只认它 —— 不许退回 str(post)。
+
+    2026-11-26 01:19 真机事故：原流程重启完之后 `post_name` 已经被抹成 ""，但
+    `str(post)` 还有内容，旧写法就把它当成了「有名字的岗」放行，于是拿着这个岗
+    去 `_restart_if_degraded` → 日志打 `岗位「」` → `_rehome_after_revive` 回不去
+    → `[STOP:OTHER]` 停整批。名字是空的就是空岗，宁可不动。
+    """
+    if post is None:
+        return ""
+    try:
+        name = getattr(post, "post_name", None)
+    except Exception:
+        name = None
+    if name is not None:
+        try:
+            return str(name).strip()
+        except Exception:
+            return ""
+    try:
+        return str(post).strip()
+    except Exception:
+        return ""
+
+
+def _resolve_post(self, post):
+    """拿到「这一岗」的对象。
+
+    为什么非要这个：字节码的 `_restart_if_degraded(post, done, why)` 重启完会调
+    `_rehome_after_revive(post)` 按这个对象回岗。2026-11-26 00:57 真机事故：
+    本补丁从 `_wait_post_selector` 那条路进来时 post=None，重启回来岗位名变成 ""，
+    切岗抛 `'NoneType' object has no attribute 'post_name'`，直接 `[STOP:OTHER]` 停整批。
+    所以：拿不到有名字的岗位对象，就绝不重启。
+    """
+    if post is not None and _post_key(post):
+        return post
+    for name in ("_cur_post", "current_post"):
+        try:
+            cand = getattr(self, name, None)
+        except Exception:
+            cand = None
+        if cand is not None and _post_key(cand):
+            return cand
+    return None
+
+
+def _just_restarted(self):
+    """原流程是不是刚换过客户端（`_last_restart_at` 是它自己的账）。"""
+    try:
+        last = float(getattr(self, "_last_restart_at", 0) or 0)
+    except Exception:
+        return False
+    return bool(last) and (time.time() - last) < RESTART_SPACING
+
+
+
+def _aborted(self):
+    try:
+        return bool(getattr(getattr(self, "summary", None), "aborted", False))
+    except Exception:
+        return False
+
+
+def may_act(self, boss_greet=None):
+    """这一刻允许不允许动现场。"""
+    if getattr(self, "dry_run", False):
+        return False
+    if _aborted(self):
+        return False
+    if getattr(self, "_scroll_blocked_by_hang", False):
+        return False
+    if getattr(self, "_scroll_blocked_by_lock", False):
+        return False
+    fn = getattr(boss_greet, "desktop_locked", None) if boss_greet else None
+    if callable(fn):
+        try:
+            if fn():
+                return False
+        except Exception:
+            pass
+    return True
+
+
+def screen_off(self, boss_greet=None):
+    """现场是不是「不对」：窗口没铺满 / 详情面板开着 / 界面读不出字。
+
+    返回一段中文原因（空串 = 没毛病）。读 UIA 的两项只在真要看的时候才调。
+    """
+    # ① 窗口（只用 Win32，很便宜）
+    try:
+        from . import winfix
+        hwnd = int(self._hwnd_int() or 0)
+        rect = winfix._rect(hwnd) if hwnd else None
+        if not hwnd or not rect or (rect[2] - rect[0]) <= 0 or (rect[3] - rect[1]) <= 0:
+            # 句柄可能是上一只客户端的（原流程刚换新过）—— 重找一只「读得出字」的窗口，
+            # 别拿旧壳子的 0x0 矩形去判「窗口被拖小」，那会误触发整只重启。
+            try:
+                if self._rebind_readable_hwnd():
+                    hwnd = int(self._hwnd_int() or 0)
+                    rect = winfix._rect(hwnd) if hwnd else None
+            except Exception:
+                pass
+        if not hwnd:
+            return "手里没有客户端窗口"
+        try:
+            sw = int(ctypes.windll.user32.GetSystemMetrics(0) or 0)
+        except Exception:
+            sw = 0
+        if rect and sw and not winfix._is_full_screen(rect, sw):
+            return "窗口被拖小/挪走了（%s）" % (winfix._fmt_rect(rect),)
+    except Exception:
+        pass
+    # ② 详情面板
+    try:
+        if self._detail_open():
+            return "详情面板还开着"
+    except Exception:
+        pass
+    # ③ 界面读不读得出字
+    try:
+        if not self._screen_readable():
+            # 同上：刚换过客户端时旧句柄读不出字不代表现场坏了。
+            # 换一只可读的窗口再读一次，还不行才算。
+            try:
+                if self._rebind_readable_hwnd() and self._screen_readable():
+                    return ""
+            except Exception:
+                pass
+            return "界面读不出字（白屏/卡住）"
+    except Exception:
+        pass
+    return ""
+
+
+def _healthy(self):
+    try:
+        return not screen_off(self)
+    except Exception:
+        return False
+
+
+def recover_scene(self, post=None, done=0, why="", log=print, boss_greet=None):
+    """把现场摆正。返回 True = 摆正了（可以接着扫）。
+
+    顺序是「便宜的在前、重的在后」，每一步都单独兜异常，一步坏了不影响后面。
+    """
+    # 重入闸：⑧ 对齐岗位会走 _ensure_post_opened → _wait_post_selector（也是本模块
+    # 包的），那条路失败时会再调一次 _recover_scene。不拦就会自己套自己。
+    if STATE.get("busy"):
+        return False
+    post = _resolve_post(self, post)
+    key = _post_key(post)
+    # 只有「换到一个新的、有名字的岗」才重置额度。
+    # （_wait_post_selector 那条路传 post=None，不能让 "" 把额度清掉。）
+    if key and key != STATE["post"]:
+        STATE["post"] = key
+        STATE["used"] = 0
+    now = time.time()
+    if STATE["used"] >= BUDGET_PER_POST:
+        return False
+    if now - STATE["last"] < COOLDOWN:
+        return False
+    STATE["busy"] = True
+    STATE["last"] = now
+    STATE["used"] += 1
+    STATE["total"] += 1
+    try:
+        return _recover_ladder(self, post, done, why, log, boss_greet)
+    finally:
+        STATE["busy"] = False
+
+
+def _recover_ladder(self, post, done, why, log, boss_greet):
+    """recover_scene 的主体（拆出来是为了 finally 能放心清 busy）。"""
+    key = _post_key(post)
+    off = screen_off(self)
+    _say(log, "[摆正] 岗位「%s」%s%s：第 %d/%d 次摆现场（本来要停在这一步）",
+         key or "?", why or "现场不对",
+         ("［体检：%s］" % off) if off else "", STATE["used"], BUDGET_PER_POST)
+
+    def step(name, fn, *a, **k):
+        try:
+            out = fn(*a, **k)
+            return True, out
+        except Exception as exc:
+            _say(log, "[摆正] %s 没成（继续下一步）：%s", name, exc)
+            return False, None
+
+    # ① 窗口铺满（信任 winfix 自己的窗口枚举，不拿旧 hwnd）
+    try:
+        from . import winfix
+        moved = winfix.maximize_client(0)
+        if moved:
+            STATE["win"] += 1
+            _say(log, "[摆正] 窗口没铺满 → 已最大化（这是「手一动就恢复不了」的头号原因）")
+    except Exception as exc:
+        _say(log, "[摆正] 最大化失败（继续）：%s", exc)
+
+    # ①b 被别的窗口盖住/抢了前台（人 alt-tab 或者点过别的程序）→ 拉回来
+    try:
+        fn = getattr(self, "_ensure_front", None)
+        if callable(fn):
+            fn()
+    except Exception as exc:
+        _say(log, "[摆正] 拉前台失败（继续）：%s", exc)
+
+    # ② 详情面板还开着 → 关掉
+    try:
+        if self._detail_open():
+            ok, _ = step("关详情面板", self._close_detail)
+            if ok:
+                STATE["panel_fix"] += 1
+                _say(log, "[摆正] 详情面板关掉了（人手点开的简历面板会挡掉整个列表）")
+    except Exception:
+        pass
+
+    # ③ 下拉 / 搜索框里的残留
+    try:
+        for _ in range(2):
+            try:
+                self.loc.close_post_dropdown()
+            except Exception:
+                pass
+            try:
+                self.loc.clear_post_search()
+            except Exception:
+                pass
+            time.sleep(0.35)
+    except Exception:
+        pass
+
+    if _healthy(self):
+        _say(log, "[摆正] 现场已正常（没动列表、没碰筛选），接着扫")
+        return True
+
+    # ④ 回推荐页
+    step("回推荐页", self._goto_recommend)
+    # ⑤ 列表回顶
+    step("列表回顶", self._scroll_top)
+    # ⑥ 丢读缓存（半张卡/假空列表多半是缓存）
+    step("丢读缓存", self._drop_read_cache)
+    # ⑦ 等列表稳
+    step("等列表稳", self._wait_list_ready)
+
+    if post is not None:
+        # ⑧ 岗位身份对齐：人手可能把岗位切走了。
+        #    注意：字节码的 `_ensure_post_opened(self)` 不收岗位参数（它自己按
+        #    界面上当前显示的岗位名去确认）。2026-11-26 01:19 传了 post 进去，
+        #    直接 TypeError → 这一步白走。
+        step("对齐岗位", self._ensure_post_opened)
+
+    if _healthy(self):
+        _say(log, "[摆正] 摆回来了（已打 %d 个），接着扫", done)
+        return True
+
+    # ⑨ 最后一级：重开一只客户端（不掉登录）。
+    #    **默认关闭**（BOSS_RECOVER_RESTART 必须是 "1" 才开）。
+    #    原因（2026-11-26 两次真机事故，00:57 与 01:19）：这个版本的字节码重启完
+    #    `_rehome_after_revive(post)` 扶不回岗位，界面上的岗位名变成 ""，接着
+    #    `[STOP:OTHER] 岗中重启后扶不回岗位` 直接停整批 —— 本来只是「这一岗停」，
+    #    重启反而把整批带停。所以摆正只做「不换客户端」的那几级，重启交回原流程。
+    if post is None:
+        _say(log, "[摆正] 手里没有岗位对象 —— 不重启（重启完回不了岗，会把整批带停）")
+    elif os.environ.get("BOSS_RECOVER_RESTART", "0") != "1":
+        _say(log, "[摆正] 重启这一级默认关着（这版字节码重启后扶不回岗位）——"
+                  "按原路收工；要试可以设 BOSS_RECOVER_RESTART=1")
+    elif _just_restarted(self):
+        _say(log, "[摆正] 原流程刚换过客户端（%.0f 秒前），让它自己缓过来，不再重启",
+             time.time() - float(getattr(self, "_last_restart_at", 0) or 0))
+    else:
+        try:
+            if self._restart_if_degraded(post, done, "人手动过之后界面读不出字"):
+                STATE["restarts"] += 1
+                _say(log, "[摆正] 整只重启客户端（不掉登录，第 %d 次）", STATE["restarts"])
+                try:
+                    # `_ensure_post_opened(self)` 不收岗位参数，别传
+                    self._ensure_post_opened()
+                    self._wait_list_ready()
+                except Exception:
+                    pass
+                if _healthy(self):
+                    return True
+        except Exception as exc:
+            _say(log, "[摆正] 重启没成（照旧收工）：%s", exc)
+
+    _say(log, "[摆正] 阶梯全走完还是摆不回来（%s）—— 这一岗按原路收工", why or "现场不对")
+    return False
+
+
+def install(log=print):
+    try:
+        from . import boss_greet
+    except Exception as exc:
+        _say(log, "[摆正] 装不上（不影响跑批）：%s", exc)
+        return False
+
+    cls = getattr(boss_greet, "GreetRunner", None)
+    if cls is None:
+        _say(log, "[摆正] 找不到 GreetRunner，跳过")
+        return False
+
+    # 方法挂到类上（幂等）
+    if not getattr(cls, "_recover_scene", None):
+        def _recover_scene(self, post=None, done=0, why=""):
+            return recover_scene(self, post, done, why, log=log, boss_greet=boss_greet)
+
+        _recover_scene.__doc__ = recover_scene.__doc__
+        cls._recover_scene = _recover_scene
+        cls._screen_off = lambda self: screen_off(self, boss_greet)
+
+    if getattr(cls, "_recover_installed", False):
+        return False
+
+    # ---- ① 空列表/滚不动：先摆正，再走原三级阶梯 ----
+    orig_unstick = cls._unstick_empty_list
+
+    def _unstick_recover(self, post=None, done=0, where="", **kw):
+        try:
+            if may_act(self, boss_greet):
+                off = screen_off(self, boss_greet)
+                if off and self._recover_scene(post, done, off):
+                    return True
+        except Exception as exc:
+            _say(log, "[摆正] 摆正出错（走原路）：%s", exc)
+        if kw:
+            return orig_unstick(self, post, done, where, **kw)
+        return orig_unstick(self, post, done, where)
+
+    _unstick_recover.__name__ = "_unstick_empty_list"
+    _unstick_recover.__doc__ = getattr(orig_unstick, "__doc__", None)
+    _unstick_recover._recover_wrapped = True
+    cls._unstick_empty_list = _unstick_recover
+
+    # ---- ② 等岗位选择器：先保证铺满，失败再摆一次 ----
+    orig_wait_sel = getattr(cls, "_wait_post_selector", None)
+    if orig_wait_sel is not None:
+        def _wait_selector_recover(self, *a, **k):
+            # 原流程刚换过客户端、正在 `_rehome_after_revive` 里等选择器 —— 这时候抢窗口
+            # 或者跑摆正阶梯，会把它的回岗流程打偏。2026-11-26 01:18 现场就是这么走的：
+            # 连滚 30 屏触发整只重启 → 回岗途中本补丁把窗口最大化 + 跑完整摆正阶梯
+            # （还重启了一次）→ 字节码 `_rehome_after_revive` 返回 False →
+            # `[STOP:OTHER] 岗中重启后扶不回岗位` 停整批。回岗是它自己的事，别插手。
+            if _just_restarted(self):
+                _say(log, "[摆正] 原流程刚换过客户端、正在回岗 —— 这一步不插手"
+                          "（免得把回岗流程打偏）")
+                return orig_wait_sel(self, *a, **k)
+            # 便宜检查：本来就是全屏 → maximize_client 直接返回 0，不动窗口
+            try:
+                if may_act(self, boss_greet):
+                    from . import winfix
+                    if winfix.maximize_client(0):
+                        _say(log, "[摆正] 等选择器之前发现窗口没铺满 → 先最大化"
+                                  "（按最大化算的坐标这时候才是对的）")
+            except Exception:
+                pass
+            ok = orig_wait_sel(self, *a, **k)
+            if ok:
+                return ok
+            try:
+                # 这条路拿不到调用方的 post 参数 → 从 runner 自己记的当前岗里找。
+                # 找不到就只做「不动岗位」的轻摆正（绝不重启，见 ⑨ 的注释）。
+                post = _resolve_post(self, None)
+                if may_act(self, boss_greet) and self._recover_scene(
+                        post, 0, "等岗位选择器超时"):
+                    return orig_wait_sel(self, *a, **k)
+            except Exception as exc:
+                _say(log, "[摆正] 选择器重试出错：%s", exc)
+            return ok
+
+        _wait_selector_recover.__name__ = "_wait_post_selector"
+        _wait_selector_recover.__doc__ = getattr(orig_wait_sel, "__doc__", None)
+        cls._wait_post_selector = _wait_selector_recover
+
+    # 装配顺序：recover 要包在 endurance 外面（先摆正，摆不正再续命）。
+    # bootstrap 里 recover 排在 endurance 后面，这里只做记录。
+    cls._recover_installed = True
+    _say(log, "[摆正] 已挂：窗口没铺满 / 详情面板开着 / 界面读不出字 → 自动摆正"
+              "（每岗 %d 次、间隔 %ds）；等岗位选择器超时会再摆一次" %
+         (BUDGET_PER_POST, int(COOLDOWN)))
+    return True

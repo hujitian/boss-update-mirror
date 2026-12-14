@@ -1,0 +1,1130 @@
+# -*- coding: utf-8 -*-
+"""winfix.py —— 「客户端最小化 → Chromium 不渲染」的修复（2026-11-19，11-20 加固）。
+
+现象
+----
+客户端被 launch_client 拉起后是**缩小在任务栏**的状态：IsIconic=True，
+GetWindowRect 返回 (-32000,-32000)。Chromium 认为窗口不可见就停止渲染，
+UIA 树一直是 0 条 —— 等 120 秒也不会自己好。
+
+2026-11-20 实测（本机，清场后用真实跑批同一条路径拉起）：
+    ensure_client_ready 9.5 秒就返回 hwnd（started=True），
+    之后 120 秒 doc() 一直是 None、text_count=0；
+    手动 ShowWindow(hwnd, SW_RESTORE) + 抢前台后几秒读到 149 条文本。
+所以不是「加载慢」，是窗口压根没画。
+
+修法
+----
+· restore_boss_window()：按**进程**认窗口（boss-zhipin.exe 的所有顶层窗，
+  不靠标题 —— Chromium 会建一个空标题的壳窗），把最小化 / 被挪到屏幕外的
+  全部还原；然后按「有标题的真页面优先」抢前台，等 UIA 文本出来，
+  最后把**读得出字的那只**放前台（空壳窗绝不留在前台）。
+· 不最大化。v1.9.3 起 _bring_boss_front 就特意不替用户改窗口大小：
+  年龄滑杆锚点、兜底坐标都是按当前窗口尺寸量/调的，擅自最大化会全部错位。
+· install()：两个时点各还原一次 ——
+    ① 包住 boss_greet.ensure_client_ready：拉起之后**立刻**还原（11-20 新增，
+       这次踩的就是这个坑；旧版只在等岗位选择器时才还原，前面读页面早超时了）；
+    ② 原来的 _wait_post_selector 钩子保留，作为换客户端 / 白屏自救后的兜底。
+
+用法
+----
+    from rpa_replica import winfix
+    winfix.install()          # 跑批之前调一次（bootstrap.install_all 里已含）
+"""
+import ctypes
+import json
+import os
+import time
+
+CLIENT_EXE = "boss-zhipin.exe"
+SW_RESTORE = 9
+# 2026-11-23：SW_RESTORE 的字面意思就是「激活并显示」—— 窗口即使是正常状态，
+# ShowWindow(SW_RESTORE) 也会把它顶到前台。后台跑批时这条会一直抢用户的窗口。
+# SW_SHOWNOACTIVATE(4) 同样能把最小化/跑屏外的窗口摆回来，但**不激活**。
+SW_SHOWNOACTIVATE = 4
+SW_MAXIMIZE = 3
+_RES_STATE = {"logged": False}
+_PID_CACHE = {"at": 0.0, "pids": set()}
+
+
+# ------------------------------------------------------------------ 基础设施
+def _enum_windows():
+    """[(hwnd, pid, class, title)]；拿不到就空表（不拿不确定的信息当证据）。"""
+    try:
+        from . import win32 as _w
+        return list(_w.enum_windows())
+    except Exception:
+        return []
+
+
+def _client_pids(max_age=2.0):
+    """客户端 pid 集合（带 2 秒缓存）。
+
+    `win32.list_pids` 是起一个 tasklist 子进程去查的（约 50~150ms）。
+    后台盯窗一轮里 sweep_ghosts / _restore_minimized_only / singlewin.enforce
+    会各要一次；更要命的是坐标适配 `_point()` 每次点击都要它做 UIA 命中判定 ——
+    不缓存就是「每点一下起一个 tasklist」，白白拖慢每一个人（2026-11-21 实测：
+    一轮 3 次调用只该查 1 次；点击路径同理）。
+    新窗口刚起来时最多晚 2 秒被认出来；启动/重启/杀进程后调 invalidate_pids()
+    立即清缓存。
+    """
+    now = time.time()
+    if now - float(_PID_CACHE["at"] or 0) <= max_age:
+        return set(_PID_CACHE["pids"])
+    try:
+        from . import win32 as _w
+        pids = set(int(p) for p in (_w.list_pids(CLIENT_EXE) or []))
+    except Exception:
+        pids = set()
+    _PID_CACHE["pids"] = pids
+    _PID_CACHE["at"] = now
+    return set(pids)
+
+
+def invalidate_pids():
+    _PID_CACHE["at"] = 0.0
+    _PID_CACHE["pids"] = set()
+
+
+def _rect(hwnd):
+    try:
+        from . import win32 as _w
+        return _w.window_rect(hwnd)
+    except Exception:
+        return None
+
+
+def _visible(hwnd):
+    """True/False/None（None=查不到，别拿它当证据）。"""
+    try:
+        from . import win32 as _w
+        return _w.is_window_visible(hwnd)
+    except Exception:
+        return None
+
+
+def _area(hwnd):
+    try:
+        from . import win32 as _w
+        r = _w.window_normal_rect(hwnd)
+        return max(0, int(r[2]) - int(r[0])) * max(0, int(r[3]) - int(r[1]))
+    except Exception:
+        return 0
+
+
+def _texts_probe(hwnd):
+    """这只窗口的 UIA 文本节点数；**读失败返回 None**。
+
+    None 和 0 必须分开：0 是「真的一个字都没有」（空壳窗），None 是「UIA 这轮
+    没读出来」（树没醒/接口忙）。`sweep_ghosts` 只敢拿 0 当空壳证据 ——
+    拿 None 当 0，就会在 UIA 打嗝的那一秒把真页面藏掉。
+    """
+    try:
+        from . import uia as _uia
+        try:
+            _uia.ensure_dpi_aware()
+        except Exception:
+            pass
+        root = _uia.automation().element_from_handle(int(hwnd))
+        n = 0
+        for _e in root.find_all(control_type="Text", scope="descendants"):
+            n += 1
+            if n >= 400:
+                break
+        return n
+    except Exception:
+        return None
+
+
+def _texts_count(hwnd):
+    """这只窗口的 UIA 文本节点数。读不出来记 0（不影响判定流程）。"""
+    n = _texts_probe(hwnd)
+    return 0 if n is None else n
+
+
+def _client_windows():
+    """客户端进程的所有顶层 Chromium 窗口。"""
+    pids = _client_pids()
+    out = []
+    for row in _enum_windows():
+        try:
+            hwnd, pid, cls, title = row[0], row[1], row[2], row[3]
+        except Exception:
+            continue
+        cls = cls or ""
+        if "Chrome_WidgetWin" not in cls:
+            continue
+        if pids:
+            try:
+                if int(pid) not in pids:
+                    continue
+            except Exception:
+                continue
+        elif "BOSS" not in (title or ""):
+            # 没有 psutil / 拿不到进程表时的保守兜底：只认标题
+            continue
+        out.append((int(hwnd), int(pid) if pid else 0, title or ""))
+    return out
+
+
+def _front_rank(rows):
+    """前台优先级：有标题的真页面 > 窗口大的 > 其它。空壳窗（标题为空）排后面。"""
+    def key(item):
+        hwnd, _pid, title = item
+        return (1 if title.strip() else 0, _area(hwnd))
+    return [int(r[0]) for r in sorted(rows, key=key, reverse=True)]
+
+
+def _foreground(hwnd):
+    """抢前台：优先用 boss_greet 的 _bring_boss_front（AttachThreadInput 绕前台锁，
+    必要时还会把跑到屏幕外的窗口摆回来）；拿不到就退回 win32.set_foreground。"""
+    try:
+        from . import boss_greet as _bg
+        fn = getattr(_bg, "_bring_boss_front", None)
+        if fn is not None:
+            fn(int(hwnd), 0.35)
+            return True
+    except Exception:
+        pass
+    try:
+        from . import win32 as _w
+        _w.set_foreground(int(hwnd))
+        return True
+    except Exception:
+        return False
+
+
+def _renderer_child_count(hwnd):
+    """数一数这只顶层窗下面有多少个 Chromium 渲染子窗。
+    0 = 空壳（永远画不出内容），>0 = 真页面。"""
+    n = 0
+    try:
+        u = ctypes.windll.user32
+        CB = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _cb(child, _lp):
+            nonlocal n
+            n += 1
+            return True
+
+        u.EnumChildWindows(int(hwnd), CB(_cb), 0)
+    except Exception:
+        return 0
+    return n
+
+
+def _dpi_scale():
+    """系统 DPI 比例（96 = 1.0）。先把自己变成 DPI 感知进程，
+    否则 150% 缩放下 GetDpiForSystem 也只会报 96（2026-11-21 实测：
+    未感知 1707x1067/96 → 感知后 2560x1600/144）。"""
+    try:
+        from . import uia as _uia
+        try:
+            _uia.ensure_dpi_aware()
+        except Exception:
+            pass
+    except Exception:
+        pass
+    try:
+        u = ctypes.windll.user32
+        # 优先按客户端**主窗口**所在显示器的 DPI：多显示器混合缩放时，
+        # GetDpiForSystem 给的是「系统 DPI」，不一定是 BOSS 所在那块屏的。
+        # 2026-11-21 再修：不能拿枚举到的第一个窗口（可能是另一块屏上的空壳窗），
+        # 用 _best_window() 选有标题/最大的那个。
+        try:
+            h = _best_window()
+            if h:
+                dpi = int(u.GetDpiForWindow(int(h)))
+                if dpi:
+                    return float(dpi) / 96.0
+        except Exception:
+            pass
+        if hasattr(u, "GetDpiForSystem"):
+            return float(u.GetDpiForSystem()) / 96.0
+    except Exception:
+        pass
+    try:
+        u = ctypes.windll.user32
+        dc = u.GetDC(0)
+        dpi = u.GetDeviceCaps(dc, 88)          # LOGPIXELSX
+        u.ReleaseDC(0, dc)
+        return float(dpi) / 96.0
+    except Exception:
+        return 1.0
+
+
+def _probe(pt, pids=None):
+    """屏幕点上是不是**客户端自己的**控件：返回 (是否命中, 描述)。None=查不了。
+
+    2026-11-21 修：以前只看「有没有控件」，客户端最小化/跑出屏幕时，
+    桌面上的图标也会被当成命中 → 比例/锚点仲裁等于没做。现在按进程号过滤：
+    UIA 元素的 pid 必须在客户端进程集合里，桌面/别的应用一律算落空。
+    """
+    try:
+        from . import uia as _uia
+        try:
+            _uia.ensure_dpi_aware()
+        except Exception:
+            pass
+        el = _uia.automation().element_from_point(int(pt[0]), int(pt[1]))
+        try:
+            ct = (el.control_type or "")
+            nm = (el.name or "")
+            ep = int(getattr(el, "pid", 0) or 0)
+        except Exception:
+            return True, "?"
+        desc = "%s:%s" % (ct or "?", nm[:18] or "-")
+        if pids and (not ep or ep not in pids):
+            return False, "不是客户端控件(pid=%s)%s" % (ep or "?", desc)
+        if not nm and ct in ("Window", "Pane", "Group", "Custom", ""):
+            return False, desc
+        return True, desc
+    except Exception:
+        return None, "-"
+
+
+def _hit(pt, pids=None):
+    return _probe(pt, pids)[0]
+
+
+def _map_point(xy, frame, dpi):
+    """按「控件锚点」把 1920x1080@100% 的基准坐标映射到当前窗口（2026-11-21）。
+
+    frame 可以是 (w, h)（屏幕）或 (l, t, r, b)（客户端窗口矩形）。
+    用窗口矩形比用屏幕准：窗口没铺满整屏、任务栏、多显示器时，
+    右对齐的按钮是贴着**窗口右边**，不是屏幕右边。
+
+    为什么不能一刀切：
+      · 左侧导航是左对齐的 → 物理 x = 窗左 + 基准 x × DPI；
+      · 右上角的按钮是右对齐的 → 物理 x = 窗右 −（1920 − 基准 x）× DPI；
+      · 中间的（搜索框、岗位选择器）跟窗口中线走；
+      · y 绝大多数是上对齐，只有贴底的才按底对齐。
+    阈值按 1920 宽取 35% / 65%，1080 高取 80%。
+    """
+    if len(frame) == 4:
+        wl, wt, wr, wb = [float(v) for v in frame]
+    else:
+        wl, wt = 0.0, 0.0
+        wr, wb = float(frame[0]), float(frame[1])
+    x, y = float(xy[0]), float(xy[1])
+    if x <= 1920 * 0.35:
+        px = wl + x * dpi
+    elif x >= 1920 * 0.65:
+        px = wr - (1920.0 - x) * dpi
+    else:
+        px = (wl + wr) / 2.0 + (x - 960.0) * dpi
+    if y <= 1080 * 0.80:
+        py = wt + y * dpi
+    else:
+        py = wb - (1080.0 - y) * dpi
+    # 别把点算出窗口/屏幕
+    px = min(max(px, wl + 1.0), wr - 2.0)
+    py = min(max(py, wt + 1.0), wb - 2.0)
+    return int(round(px)), int(round(py))
+
+
+def _normal_rect(hwnd):
+    """窗口「还原后」的矩形（最小化时实时矩形是 -32000，只有这个还能用）。
+
+    2026-12-07 实机：客户端最小化后 `_best_window()` 返回 0 —— 实时矩形在
+    (-32000,-32000) 被当成「跑出屏幕」筛掉，于是 DPI 读系统值、`_frame()` 退回整屏、
+    `geokeep._main_hwnd()` 也拿不到窗，点击 fail-open 直接点到桌面上。
+    这就是「最前面没反应，要点好几次」的来源。
+    """
+    try:
+        from . import win32 as _w
+        r = _w.window_normal_rect(int(hwnd))
+        if r and int(r[2]) > int(r[0]) and int(r[3]) > int(r[1]):
+            return (int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+    except Exception:
+        pass
+    return None
+
+
+def _is_iconic(hwnd):
+    try:
+        return bool(ctypes.windll.user32.IsIconic(int(hwnd)))
+    except Exception:
+        return False
+
+
+def _best_window():
+    """挑主窗口：有标题优先，其次面积大。拿不到返回 0。
+
+    不能只按面积 —— 空壳窗有时比用户缩小后的真窗口还大。
+
+    2026-12-07 修：**最小化的窗口也要认**。以前实时矩形在 -32000 就被筛掉，
+    结果客户端一最小化，这里返回 0，上层全部退化成「整屏兜底」，点击点空。
+    现在最小化窗按「还原后的矩形」参与排序，交给 geokeep/repair 去还原。
+    """
+    best = None
+    for h, _p, t in _client_windows():
+        r = _rect(h)
+        iconic = _is_iconic(h)
+        nr = _normal_rect(h) if (iconic or not r) else r
+        if not nr:
+            continue
+        if nr[2] - nr[0] < 200 or nr[3] - nr[1] < 120:
+            continue
+        if not iconic and (nr[0] < -10000 or nr[1] < -10000):
+            continue                      # 真跑到屏幕外：不认（那是残窗）
+        rank = (bool((t or "").strip()), (nr[2] - nr[0]) * (nr[3] - nr[1]))
+        if best is None or rank > best[0]:
+            best = (rank, int(h), nr)
+    return best[1] if best else 0
+
+
+def _frame():
+    """当前客户端主窗口的屏幕矩形；拿不到就退回 (0,0,屏宽,屏高)。
+
+    最小化时用「还原后的矩形」—— 实时矩形是 -32000，拿去算点击落点会飞出屏幕。
+    """
+    try:
+        h = _best_window()
+        if h:
+            r = _normal_rect(h) if _is_iconic(h) else _rect(h)
+            if r:
+                return (r[0], r[1], r[2], r[3])
+    except Exception:
+        pass
+    try:
+        from . import win32 as _w
+        sw, sh = _w.screen_size()
+        return (0, 0, int(sw), int(sh))
+    except Exception:
+        return (0, 0, 1920, 1080)
+
+
+def install_point_adapter(log=print):
+    """多分辨率坐标适配（2026-11-21）。
+
+    原版那 10 个基准坐标是 1920x1080 下的绝对像素，cfg.point() 只按屏幕比例缩放。
+    但 Windows 缩放 150%/200% 时 UI 是按 CSS 像素放的：左/上对齐的控件应该按
+    DPI 缩放，不是按屏幕比例 —— 4K@150% 两者差 30% 以上，点空是迟早的事。
+
+    做法：同时算「比例点」和「DPI 点」，用 UIA ElementFromPoint 判哪个落在
+    **客户端自己的**控件上；锚点默认优先（4K/150% 下只有它是对的），
+    只有「锚点落空、比例命中」才回退比例。环境变量 BOSS_COORD_MODE 可强制。
+    第一次调用时把屏幕/窗口/DPI 和缩放比写进日志与 machine_coord.json（留痕）。
+    """
+    from rpa_replica import boss_greet as bg
+    gc = getattr(bg, "GreetConfig", None)
+    orig = getattr(gc, "point", None) if gc is not None else None
+    if orig is None or getattr(orig, "_winfix_dpi", False):
+        return False
+    seen = set()
+
+    def _point(self, key, screen=None):
+        try:
+            xy = self.coords.get(key)
+        except Exception:
+            xy = None
+        if not xy:
+            return orig(self, key, screen)
+        try:
+            sw, sh = float(screen[0]), float(screen[1])
+        except Exception:
+            return orig(self, key, screen)
+        ratio = (int(round(xy[0] * sw / 1920.0)),
+                 int(round(xy[1] * sh / 1080.0)))
+        dpi = _dpi_scale()
+        if not _RES_STATE["logged"]:
+            _RES_STATE["logged"] = True
+            try:
+                fr = _frame()
+                log("[winfix] 分辨率自检：屏幕=%dx%d 窗口=%dx%d@(%d,%d) "
+                    "DPI=%.2f 缩放=%.0f%%"
+                    % (int(sw), int(sh), int(fr[2] - fr[0]), int(fr[3] - fr[1]),
+                       int(fr[0]), int(fr[1]), dpi, dpi * 100))
+                if dpi < 0.85 or dpi > 4.0:
+                    log("[winfix] 警告：DPI 比例 %.2f 不在 0.85~4.0，坐标可能不准" % dpi)
+                base = os.environ.get("BOSS_APPDIR") or \
+                    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                path = os.path.join(base, "logs", "machine_coord.json")
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump({"screen": [int(sw), int(sh)],
+                               "frame": [int(v) for v in fr],
+                               "dpi": round(dpi, 3),
+                               "scale_pct": int(round(dpi * 100)),
+                               "ts": time.strftime("%Y-%m-%d %H:%M:%S")},
+                              fh, ensure_ascii=False, indent=2)
+            except Exception as exc:
+                log("[winfix] 分辨率自检写盘失败（不影响点击）：%s" % exc)
+        # 调用方拿到的 screen 可能是「没开 DPI 感知时的逻辑尺寸」（150% 下 1707x1067），
+        # 而点击走的是物理坐标。这里以 DPI 感知后的真实屏幕为准重算一次。
+        try:
+            from . import win32 as _w
+            phys = _w.screen_size()
+            if (phys and phys[0] >= 800 and phys[1] >= 600
+                    and (abs(float(phys[0]) - sw) > 8
+                         or abs(float(phys[1]) - sh) > 8)):
+                sw, sh = float(phys[0]), float(phys[1])
+                ratio = (int(round(xy[0] * sw / 1920.0)),
+                         int(round(xy[1] * sh / 1080.0)))
+        except Exception:
+            pass
+        anchor = _map_point(xy, _frame(), dpi)
+        mode = (os.environ.get("BOSS_COORD_MODE") or "auto").lower()
+        if mode == "ratio" or anchor == ratio:
+            pick, why = ratio, "比例"
+        elif mode == "anchor":
+            pick, why = anchor, "锚点(强制)"
+        else:
+            # auto：默认信锚点（左/右/中 + DPI 的理论映射，4K/150% 下才准）。
+            # 只有「锚点落空、比例命中」才退回比例 —— 这时比例是现网验证过的兜底。
+            # 命中必须落在**客户端进程自己的控件**上，桌面图标/别的应用不算。
+            try:
+                pids = _client_pids() or None
+            except Exception:
+                pids = None
+            if not pids:
+                # 进程表拿不到就不仲裁：宁可取锚点（DPI 数学），
+                # 也不要在「未必是客户端的控件」上做决定。
+                pick, why = anchor, "进程表拿不到·不仲裁·取锚点"
+            else:
+                ha, da = _probe(anchor, pids)
+                hr, dr = _probe(ratio, pids)
+                if hr and not ha:
+                    pick, why = ratio, "比例命中/锚点落空[%s|%s]" % (dr, da)
+                elif ha and not hr:
+                    pick, why = anchor, "锚点命中/比例落空[%s|%s]" % (da, dr)
+                elif not ha and not hr:
+                    pick, why = anchor, "两边都没命中·取锚点[%s|%s]" % (da, dr)
+                else:
+                    pick, why = anchor, "未分胜负·取锚点[%s|%s]" % (da, dr)
+        if key not in seen:
+            seen.add(key)
+            log("[winfix] 坐标 %s：基准 %s → 比例 %s / 锚点 %s（按%s）"
+                % (key, tuple(xy), ratio, anchor, why))
+        return pick
+
+    _point._winfix_dpi = True
+    _point.__wrapped__ = orig
+    _point.__doc__ = getattr(orig, "__doc__", None)
+    _point.__name__ = getattr(orig, "__name__", "point")
+    gc.point = _point
+    log("[winfix] 已装：坐标按 DPI/比例双候选 + UIA 命中判定（多分辨率）")
+    return True
+
+
+_BLANK_SINCE = {}          # hwnd -> 第一次被判定为空壳的时间
+
+
+def sweep_ghosts(log=None, need_sibling=True, grace=6.0):
+    """把客户端自带的空壳窗 SW_HIDE 掉（2026-11-21）。
+
+    user 2026-11-20：「开的时候还是会开空白窗口和一个真正的，觉得还是把空白那个
+    窗户尽量去避免」。空壳窗 = 标题为空 + 没有渲染子窗 + 读不出文本。
+
+    安全阀：
+      · need_sibling：只有当**旁边还有一只像真页面的窗口**（有标题 / 读得出字）时才藏，
+        否则冷启动那几秒「只有一只还在加载的真窗口」会被误判成空壳藏掉；
+      · grace：空壳要连续存在 grace 秒才藏。真窗口刚创建、标题还没设上时也会短暂
+        满足空壳条件，一次性扫描直接藏会把它按住。
+    """
+    rows = _client_windows()
+    if not rows:
+        _BLANK_SINCE.clear()
+        return []
+    good = 0
+    for hwnd, _pid, title in rows:
+        if (title or "").strip():
+            good += 1
+        elif (_texts_probe(hwnd) or 0) > 0:
+            good += 1
+    now = time.time()
+    hidden = []
+    cand = set()
+    for hwnd, _pid, title in rows:
+        hwnd = int(hwnd)
+        if (title or "").strip():
+            continue
+        if _visible(hwnd) is False:              # 已经藏过了，别再动
+            continue
+        if _renderer_child_count(hwnd) > 0:
+            continue
+        probe = _texts_probe(hwnd)
+        if probe is None:                        # UIA 这轮没读出来：不敢断定是空壳
+            continue
+        if probe > 0:
+            continue
+        if need_sibling and good <= 0:
+            continue
+        cand.add(hwnd)
+        first = _BLANK_SINCE.setdefault(hwnd, now)
+        if now - first < grace:
+            continue
+        try:
+            ctypes.windll.user32.ShowWindow(hwnd, 0)   # SW_HIDE
+            hidden.append(hwnd)
+            _BLANK_SINCE.pop(hwnd, None)
+        except Exception:
+            pass
+    for k in [k for k in _BLANK_SINCE if k not in cand]:
+        _BLANK_SINCE.pop(k, None)
+    if hidden and log:
+        log("[winfix] 藏掉空壳窗 %s" % hidden)
+    return hidden
+
+
+def _restore_minimized_only():
+    """只把最小化/跑出屏幕的客户端窗口还原，不抢前台（后台线程用，别打扰用户）。"""
+    n = 0
+    u = ctypes.windll.user32
+    for hwnd, _pid, _title in _client_windows():
+        try:
+            iconic = bool(u.IsIconic(hwnd))
+        except Exception:
+            iconic = False
+        r = _rect(hwnd)
+        off = bool(r) and (r[2] <= 0 or r[3] <= 0 or r[0] < -10000 or r[1] < -10000)
+        if not (iconic or off):
+            continue
+        try:
+            u.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+            n += 1
+        except Exception:
+            pass
+        if off and not iconic:
+            try:
+                u.MoveWindow(hwnd, 40, 40, 1280, 808, True)
+            except Exception:
+                pass
+    return n
+
+
+_WATCH = {"stop": None, "thread": None}
+
+
+def start_watcher(interval=3.0, log=print):
+    """后台常驻盯窗口：藏空壳、还原最小化。返回 True=这次起来了。
+
+    为什么加（user 2026-11-21）：「重启了之后还是会出现多窗口、空白窗口、
+    还有个正常的窗口」——一次性扫描抓不到稍后才冒出来的空壳窗。
+    """
+    import threading
+    th = _WATCH.get("thread")
+    if th is not None and th.is_alive():
+        return False
+    stop = threading.Event()
+
+    def loop():
+        seen = set()
+        while not stop.wait(interval):
+            try:
+                for h in sweep_ghosts():
+                    if h not in seen:
+                        seen.add(h)
+                        log("[winfix] 后台盯窗：藏掉空壳 hwnd=%s" % h)
+                n = _restore_minimized_only()
+                if n:
+                    log("[winfix] 后台盯窗：还原了 %d 只最小化窗口" % n)
+            except Exception:
+                pass
+            try:
+                # 单窗硬闸（2026-11-21）：只留一只正确的窗口；重复实例强制结束。
+                # 自带 4 秒节流，不会每 3 秒都杀进程。
+                from . import singlewin as _sw
+                rep = _sw.enforce(log=log)
+                if rep.get("action") in ("enforce", "wait") and \
+                        (rep.get("killed") or rep.get("closed") or rep.get("hidden")):
+                    log("[winfix] 后台盯窗：单窗校验 %s" % rep.get("action"))
+            except Exception:
+                pass
+            try:
+                # 场景识别（2026-11-21）：正常时 12 秒一次，异常时 6 秒一次
+                # （场景识别要读 UIA，和主线程抢 COM，别太勤）
+                from . import scene as _scene
+                _scene.tick(log=log)
+            except Exception:
+                pass
+
+    t = threading.Thread(target=loop, name="winfix-watch", daemon=True)
+    t.start()
+    _WATCH["stop"] = stop
+    _WATCH["thread"] = t
+    log("[winfix] 已装：后台盯窗（每 %.0f 秒扫空壳/最小化）" % interval)
+    return True
+
+
+def stop_watcher():
+    stop = _WATCH.get("stop")
+    if stop is not None:
+        stop.set()
+        _WATCH["stop"] = None
+        _WATCH["thread"] = None
+
+
+# ------------------------------------------------------------------ 对外接口
+def restore_boss_window(wait_text=6.0):
+    """还原最小化/跑出屏幕的客户端窗口，把读得出字的那只放前台。
+
+    返回还原了几只（和旧版返回值兼容）。不改变窗口大小（不最大化）。
+    """
+    rows = _client_windows()
+    if not rows:
+        return 0
+    # 已经 SW_HIDE 的空壳窗（ensure_client_ready / 白屏自愈收掉的）不要再拉出来：
+    # 拉出来就会盖住真页面，把刚做完的 ghost sweep 又破坏掉。
+    shown = [r for r in rows if _visible(r[0]) is not False]
+    rows = shown or rows
+
+    u = ctypes.windll.user32
+    restored = 0
+    for hwnd, _pid, _title in rows:
+        try:
+            iconic = bool(u.IsIconic(hwnd))
+        except Exception:
+            iconic = False
+        r = _rect(hwnd)
+        off = bool(r) and (r[2] <= 0 or r[3] <= 0 or r[0] < -10000 or r[1] < -10000)
+        if not (iconic or off):
+            continue
+        try:
+            u.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+            restored += 1
+        except Exception:
+            pass
+        if off and not iconic:
+            # 只是被挪到屏幕外：顺手挪回来，别让它继续在 -32000 待着
+            try:
+                u.MoveWindow(hwnd, 40, 40, 1280, 808, True)
+            except Exception:
+                pass
+    if restored:
+        time.sleep(0.8)          # 给 Chromium 一点时间重新布局
+
+    # 没有窗口需要还原、前台又已经是那只读得出字的主窗：直接返回。
+    # 以前无论需不需要还原都会「抢前台 + 睡 0.9 秒 + 再数一遍文本」，
+    # 每个岗位白花 1~2 秒，而且会反复把窗口抢到最前面（2026-11-21 提速）。
+    if not restored:
+        try:
+            fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        except Exception:
+            fg = 0
+        order0 = _front_rank(rows)
+        if fg and order0 and fg == int(order0[0]) and _texts_count(fg) >= 40:
+            return 0
+
+    # 先抢前台（有标题的真页面优先），再等文本；一只读不出就换下一只
+    order = _front_rank(rows)
+    deadline = time.time() + max(0.0, float(wait_text))
+    best_hwnd, best_n = 0, 0
+    for hwnd in order:
+        _foreground(hwnd)
+        time.sleep(0.9)
+        scored = sorted(((_texts_count(h), h) for h in order), reverse=True)
+        best_n, best_hwnd = scored[0] if scored else (0, 0)
+        if best_n >= 40 or time.time() >= deadline:
+            break
+        time.sleep(0.3)
+
+    if best_hwnd and best_n > 0:
+        _foreground(best_hwnd)
+    return restored
+
+
+def _is_full_screen(rect, screen_w, tol=8):
+    """窗口宽度有没有铺满屏幕。坐标点击按比例算，宽度不够就一定点偏。"""
+    try:
+        return bool(screen_w) and (int(rect[2]) - int(rect[0])) >= int(screen_w) - tol
+    except Exception:
+        return False
+
+
+def _fmt_rect(r):
+    try:
+        return "%dx%d@(%d,%d)" % (int(r[2]) - int(r[0]), int(r[3]) - int(r[1]),
+                                  int(r[0]), int(r[1]))
+    except Exception:
+        return "?"
+
+
+def maximize_client(hwnd=0, wait=2.5, log=print):
+    """把跑批用的客户端摆成「铺满整屏」。返回 1 = 动过，0 = 本来就是/没动。
+
+    2026-11-24 02:50-03:30 十连败的根就在这：窗口是 1923x1215@(318,162)（没最大化），
+    可程序自己打印了「客户端已是最大化，坐标点击按最大化基准算」，于是按比例算的
+    坐标全落在错处 —— 切岗两次都点空（顶部一直是上一个岗位）、PostMessage 的 F5
+    进不去、筛选按钮 Rect 跑到 (2057,242)，每批白跑 ~160 秒。
+    同一台机器上窗口是 2582x1562@(-11,-11)（最大化=True）的批次
+    （00:41-02:40、07:43-08:17）都是 50/50 正常。
+    所以「按最大化基准点坐标」之前，得先真的最大化。
+    """
+    u = ctypes.windll.user32
+    try:
+        hwnd = int(hwnd or 0)
+    except Exception:
+        hwnd = 0
+    if not hwnd:
+        try:
+            hwnd = int(_best_window() or 0)
+        except Exception:
+            hwnd = 0
+    if not hwnd:
+        return 0
+    try:
+        if u.IsIconic(hwnd):
+            u.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+            time.sleep(0.4)
+    except Exception:
+        pass
+    try:
+        if u.IsZoomed(hwnd):
+            return 0
+    except Exception:
+        return 0
+    try:
+        sw = int(u.GetSystemMetrics(0) or 0)
+    except Exception:
+        sw = 0
+    before = _rect(hwnd) or (0, 0, 0, 0)
+    if _is_full_screen(before, sw):
+        return 0            # 宽已经铺满（手动拉满的），别动人家窗口
+    try:
+        u.ShowWindow(hwnd, SW_MAXIMIZE)
+    except Exception:
+        return 0
+    t0 = time.time()
+    after = _rect(hwnd) or before
+    while time.time() - t0 < max(0.3, float(wait)):
+        time.sleep(0.15)
+        after = _rect(hwnd) or after
+        if _is_full_screen(after, sw):
+            break
+    try:
+        if _is_full_screen(after, sw):
+            log("[winfix] 客户端没铺满整屏（%s）→ 已最大化（%s）"
+                % (_fmt_rect(before), _fmt_rect(after)))
+        else:
+            log("[winfix] 客户端没铺满整屏（%s），自动最大化没生效（现在 %s）"
+                " —— 先手动把窗口拉满整屏再跑，不然按比例算的坐标会全偏"
+                % (_fmt_rect(before), _fmt_rect(after)))
+    except Exception:
+        pass
+    return 1
+
+
+def _virtual_screen():
+    """整个虚拟桌面（多屏也算）：(x, y, w, h)。"""
+    u = ctypes.windll.user32
+    try:
+        x = int(u.GetSystemMetrics(76))      # SM_XVIRTUALSCREEN
+        y = int(u.GetSystemMetrics(77))      # SM_YVIRTUALSCREEN
+        w = int(u.GetSystemMetrics(78))      # SM_CXVIRTUALSCREEN
+        h = int(u.GetSystemMetrics(79))      # SM_CYVIRTUALSCREEN
+        if w > 0 and h > 0:
+            return (x, y, w, h)
+    except Exception:
+        pass
+    return (0, 0, int(u.GetSystemMetrics(0)), int(u.GetSystemMetrics(1)))
+
+
+def _dpi_now():
+    """系统 DPI（96 = 100%）。读不到就返回 96。"""
+    u = ctypes.windll.user32
+    try:
+        return int(u.GetDpiForSystem())
+    except Exception:
+        pass
+    try:
+        return int(ctypes.windll.shcore.GetScaleFactorForDevice(0) * 96 / 100)
+    except Exception:
+        return 96
+
+
+def _vis_frac(rect, screen):
+    """窗口矩形落在虚拟桌面里的面积占比（0~1）。"""
+    try:
+        l, t, r, b = [int(v) for v in rect]
+        sx, sy, sw, sh = [int(v) for v in screen]
+    except Exception:
+        return 0.0
+    if r <= l or b <= t:
+        return 0.0
+    ix = max(0, min(r, sx + sw) - max(l, sx))
+    iy = max(0, min(b, sy + sh) - max(t, sy))
+    return (ix * iy) / float((r - l) * (b - t))
+
+
+def env_snapshot(hwnd=0):
+    """一行环境快照：屏幕 / 虚拟桌面 / DPI / 客户端矩形 / 是否最大化。
+
+    2026-12-07 加：窗口跑到屏幕外时，日志里只有「点开岗位下拉失败」，
+    屏幕、DPI、窗口坐标全都没有 —— 查了半天。以后每批开跑前都留一行。
+    """
+    u = ctypes.windll.user32
+    scr = (int(u.GetSystemMetrics(0)), int(u.GetSystemMetrics(1)))
+    vs = _virtual_screen()
+    dpi = _dpi_now()
+    try:
+        hwnd = int(hwnd or 0) or int(_best_window() or 0)
+    except Exception:
+        hwnd = 0
+    parts = ["屏幕 %dx%d" % scr,
+             "虚拟桌面 %dx%d@(%d,%d)" % (vs[2], vs[3], vs[0], vs[1]),
+             "DPI %d（%d%%）" % (dpi, int(round(dpi * 100.0 / 96.0)))]
+    if hwnd:
+        try:
+            r = _rect(hwnd)
+            z = bool(u.IsZoomed(ctypes.c_void_p(hwnd)))
+            parts.append("客户端 hwnd=%d %s 最大化=%s 在屏内 %.0f%%"
+                         % (hwnd, _fmt_rect(r) if r else "?", z,
+                            _vis_frac(r, vs) * 100.0 if r else 0.0))
+        except Exception as exc:
+            parts.append("客户端 hwnd=%d 读矩形失败 %r" % (hwnd, exc))
+    else:
+        parts.append("没找到客户端窗口")
+    try:
+        from rpa_replica import bootstrap
+        parts.append("补丁戳 %s" % bootstrap.patch_stamp())
+    except Exception:
+        pass
+    return " · ".join(parts)
+
+
+def ensure_on_screen(hwnd=0, log=None, wait=2.0):
+    """客户端窗口在不在屏幕里；不在就摆回去。返回 (state, 说明)，state=ok/fixed/fail。
+
+    2026-12-07 13:33 现场（真批次起不来那次）：
+        rect=(2070,659,3990,1757)，屏幕只有 2880x1620 —— 右边 1110px 在屏幕外。
+        Chromium 照样有完整 UIA 树、PrintWindow 也画得出来，所以读岗位时
+        只报「点开岗位下拉失败」×3，然后整批卡在「岗位名单不能直接用」。
+        maximize_client() 只看 IsZoomed/宽度，没管位置；而这条路径又不走
+        clickguard（UIA 点，不是坐标点）—— 于是没人发现窗口根本不在屏幕上。
+
+    修法：先看窗口有多少面积落在虚拟桌面里；< 98% 就还原 → 挪进屏幕 → 最大化
+    （窗口化模式只挪不最大化）。摆完复测，摆不回去就如实返回 fail。
+    """
+    u = ctypes.windll.user32
+    try:
+        hwnd = int(hwnd or 0) or int(_best_window() or 0)
+    except Exception:
+        hwnd = 0
+    if not hwnd:
+        return "fail", "没找到客户端窗口"
+    vs = _virtual_screen()
+    before = _rect(hwnd)
+    if not before:
+        return "fail", "读不到窗口矩形"
+    frac = _vis_frac(before, vs)
+    if frac >= 0.98:
+        return "ok", "窗口在屏内（%s，%.0f%%）" % (_fmt_rect(before), frac * 100.0)
+    try:
+        keep = False
+        try:
+            from rpa_replica import winmode
+            keep = bool(winmode.keep_window())
+        except Exception:
+            keep = False
+        if u.IsIconic(ctypes.c_void_p(hwnd)):
+            u.ShowWindow(ctypes.c_void_p(hwnd), SW_SHOWNOACTIVATE)
+            time.sleep(0.4)
+        if u.IsZoomed(ctypes.c_void_p(hwnd)):
+            u.ShowWindow(ctypes.c_void_p(hwnd), 9)      # SW_RESTORE
+            time.sleep(0.4)
+        w = max(320, int(before[2]) - int(before[0]))
+        h = max(240, int(before[3]) - int(before[1]))
+        w = min(w, int(vs[2]))
+        h = min(h, int(vs[3]))
+        x = min(max(int(vs[0]), int(before[0])), int(vs[0]) + int(vs[2]) - w)
+        y = min(max(int(vs[1]), int(before[1])), int(vs[1]) + int(vs[3]) - h)
+        u.SetWindowPos(ctypes.c_void_p(hwnd), None, x, y, w, h, 0x0040)
+        time.sleep(0.5)
+        if not keep:
+            u.ShowWindow(ctypes.c_void_p(hwnd), SW_MAXIMIZE)
+            time.sleep(0.6)
+    except Exception as exc:
+        return "fail", "摆正窗口时出错：%r" % (exc,)
+    after = _rect(hwnd) or before
+    frac2 = _vis_frac(after, vs)
+    msg = ("客户端窗口原来只有 %.0f%% 在屏幕里（%s），已摆回（%s，现在 %.0f%%%s）"
+           % (frac * 100.0, _fmt_rect(before), _fmt_rect(after), frac2 * 100.0,
+              "，窗口化模式不最大化" if keep else ""))
+    if log is not None:
+        try:
+            log(msg)
+        except Exception:
+            pass
+    return ("fixed" if frac2 >= 0.90 else "fail"), msg
+
+
+def install(log=print):
+    """装配补丁。返回 True = 这次至少装上一处；False = 都装过了/结构对不上。"""
+    from rpa_replica import boss_greet
+    from rpa_replica import bootstrap
+
+    done = []
+
+    # ① 拉起之后立刻还原（2026-11-20 新增：本次最小化坑的正解）
+    orig_ready = getattr(boss_greet, "ensure_client_ready", None)
+    if orig_ready is not None and not getattr(orig_ready, "_winfix_ready", False):
+        def _ensure_ready_patched(*a, **k):
+            hwnd, started = orig_ready(*a, **k)
+            try:
+                invalidate_pids()        # 刚拉起/刚换过：pid 缓存立刻作废
+                n = restore_boss_window()
+                if n:
+                    log("[winfix] 拉起后还原了 %d 只最小化的客户端窗口" % n)
+                try:
+                    sweep_ghosts(log=log)
+                except Exception:
+                    pass
+                # 单窗硬闸：拉起后可能同时存在旧实例/空壳，立刻只留一只
+                try:
+                    from . import singlewin as _sw
+                    rep = _sw.enforce(log=log, prefer_hwnd=hwnd, force=True)
+                    keeper = int(rep.get("keeper") or 0)
+                    if keeper and (not hwnd or keeper != int(hwnd)):
+                        txt = _texts_count(keeper)
+                        if txt > 0:
+                            log("[winfix] 拉起后改绑唯一窗口：%s → %s（%d 条文本）"
+                                % (hwnd, keeper, txt))
+                            hwnd = keeper
+                    _sw.set_preferred(hwnd)
+                except Exception as exc:
+                    log("[winfix] 拉起后单窗校验失败（不影响继续）：%s" % exc)
+                if hwnd:
+                    txt = _texts_count(int(hwnd))
+                    if txt <= 0:
+                        log("[winfix] 还原后仍读不出文本（hwnd=%s，交给原流程自愈）"
+                            % hwnd)
+            except Exception as exc:
+                log("[winfix] 拉起后还原失败（不影响继续）：%s" % exc)
+            # 坐标点击按「最大化基准」算，窗口没铺满整屏就必须先摆正（2026-11-25）
+            try:
+                maximize_client(int(hwnd or 0), log=log)
+            except Exception as exc:
+                log("[winfix] 摆正窗口失败（不影响继续）：%s" % exc)
+            return hwnd, started
+
+        _ensure_ready_patched._winfix_ready = True
+        _ensure_ready_patched.__wrapped__ = orig_ready
+        _ensure_ready_patched.__doc__ = getattr(orig_ready, "__doc__", None)
+        _ensure_ready_patched.__name__ = getattr(orig_ready, "__name__",
+                                                 "ensure_client_ready")
+        boss_greet.ensure_client_ready = _ensure_ready_patched
+        done.append("ensure_client_ready")
+        log("[winfix] 已装：拉起客户端之后立刻还原/抢前台")
+
+    # ② 等岗位选择器之前再兜一次（换客户端 / 白屏自救之后可能又缩回去）
+    runner = getattr(boss_greet, "GreetRunner", None)
+    if runner is not None:
+        def _factory(orig):
+            def _wait_post_selector_patched(self, *a, **k):
+                try:
+                    n = restore_boss_window()
+                    if n:
+                        log("[winfix] 等岗位选择器前还原了 %d 个最小化窗口" % n)
+                    try:
+                        from . import singlewin as _sw
+                        keep = _sw.enforce(
+                            log=log,
+                            prefer_hwnd=int(getattr(self, "hwnd", 0) or 0))
+                        keeper = int(keep.get("keeper") or 0)
+                        if keeper:
+                            _sw.set_preferred(keeper)
+                            cur = int(getattr(self, "hwnd", 0) or 0)
+                            alive = any(int(r[0]) == cur for r in _client_windows())
+                            if keeper != cur and not alive:
+                                self.hwnd = keeper
+                                sync = getattr(self, "_sync_guard_window", None)
+                                if callable(sync):
+                                    sync()
+                                log("[winfix] 单窗校验后改绑：%s → %s"
+                                    % (cur, keeper))
+                    except Exception as exc:
+                        log("[winfix] 单窗校验失败（不影响继续）：%s" % exc)
+                except Exception as exc:
+                    log("[winfix] 还原窗口失败（不影响继续）：%s" % exc)
+                # 切岗就是按坐标点下拉项：窗口没铺满整屏，那一下必点空
+                # （2026-11-24 02:50 十连败的现场），所以每次等选择器前都摆正
+                try:
+                    maximize_client(int(getattr(self, "hwnd", 0) or 0), log=log)
+                except Exception as exc:
+                    log("[winfix] 摆正窗口失败（不影响继续）：%s" % exc)
+                return orig(self, *a, **k)
+            return _wait_post_selector_patched
+
+        if bootstrap.wrap_method(runner, "_wait_post_selector", _factory,
+                                 "_winfix_installed"):
+            done.append("_wait_post_selector")
+            log("[winfix] 已装：等岗位选择器之前先还原最小化窗口")
+
+    # ③ 岗中整只重启之后：新窗口常常又是「最小化/没渲染」。_hard_restart 只在
+    #    候选窗里挑，不会 ShowWindow —— 2026-11-20 13:0x 实测（QE 100 那批）：
+    #    重启后窗口 pid=11916「渲染子窗口 0 个 / 读树 0 条」，整岗提前停（只打 2 个）。
+    #    这里在它返回后补一次还原；当前 hwnd 仍读不出字就改绑读得出字的那只。
+    if runner is not None:
+        def _restart_factory(orig):
+            def _hard_restart_patched(self, *a, **k):
+                out = orig(self, *a, **k)
+                try:
+                    invalidate_pids()    # 重启后新 pid 立刻可见
+                    n = restore_boss_window(wait_text=8.0)
+                    if n:
+                        log("[winfix] 岗中重启后还原了 %d 只最小化客户端窗口" % n)
+                    # 重启是「多窗口」的最大来源：旧实例/空壳 + 新窗口。
+                    # 这里强制收成一只，再按可读性改绑。
+                    try:
+                        from . import singlewin as _sw
+                        rep = _sw.enforce(
+                            log=log,
+                            prefer_hwnd=int(getattr(self, "hwnd", 0) or 0),
+                            force=True)
+                        keeper = int(rep.get("keeper") or 0)
+                        if keeper:
+                            _sw.set_preferred(keeper)
+                            if not int(getattr(self, "hwnd", 0) or 0):
+                                self.hwnd = keeper
+                    except Exception as exc:
+                        log("[winfix] 重启后单窗校验失败（不影响继续）：%s" % exc)
+                    hwnd = int(getattr(self, "hwnd", 0) or 0)
+                    if hwnd and _texts_count(hwnd) < 40:
+                        good = [h for h in _front_rank(_client_windows())
+                                if _texts_count(h) >= 40]
+                        if good:
+                            self.hwnd = good[0]
+                            sync = getattr(self, "_sync_guard_window", None)
+                            if callable(sync):
+                                sync()
+                            log("[winfix] 岗中重启后改绑可读窗口：%s → %s"
+                                % (hwnd, good[0]))
+                        else:
+                            log("[winfix] 岗中重启后没有可读窗口（交给原流程判到底）")
+                except Exception as exc:
+                    log("[winfix] 岗中重启后还原失败（不影响继续）：%s" % exc)
+                return out
+            return _hard_restart_patched
+
+        if bootstrap.wrap_method(runner, "_hard_restart", _restart_factory,
+                                 "_winfix_restart_installed"):
+            done.append("_hard_restart")
+            log("[winfix] 已装：岗中整只重启之后还原窗口/改绑可读窗口")
+
+    # ④ 多分辨率坐标适配（2026-11-21）
+    try:
+        if install_point_adapter(log=log):
+            done.append("point_adapter")
+    except Exception as exc:
+        log("[winfix] 坐标适配装不上（不影响继续）：%s" % exc)
+
+    # ⑤ 单窗硬闸（2026-11-21）：只留一只正确的客户端窗口。
+    #    先把 dismiss_boss_ghost_windows 换成带缓存的版本（每人少枚举一遍窗口），
+    #    真正的「第二实例强杀 / 空壳强关」由后台盯窗和启动/重启时点调用。
+    try:
+        from . import singlewin as _sw
+        if _sw.install(log=log):
+            done.append("singlewin")
+    except Exception as exc:
+        log("[winfix] 单窗硬闸装不上（不影响继续）：%s" % exc)
+
+    # ⑥ 后台盯窗：空壳窗/最小化/多窗口，每 3 秒一次（2026-11-21）
+    try:
+        if start_watcher(log=log):
+            done.append("watcher")
+    except Exception as exc:
+        log("[winfix] 后台盯窗起不来（不影响继续）：%s" % exc)
+
+    return bool(done)

@@ -1,0 +1,238 @@
+# -*- coding: utf-8 -*-
+"""greetrestart.py —— 本岗没打出招呼就不换新/不重启（2026-12-11）。
+
+现场
+====
+操作者原话：「筛选岗位之后不要去重启 boss……重启也是这个岗位打了一定招呼，
+才按照之前的设定的东西来」。日志里的循环是：
+
+    选岗 → 重设筛选 → （本岗 0 个招呼）→ 岗尾 `_recycle_if_stale` 到年龄线
+    → 杀客户端重开 → 下一岗又要重选岗 + 重设筛选 → 看起来「筛选好几遍」
+
+两个重启出口：
+  1. `_greet_one_post` 开头：`_recycle_if_stale(first_post=(post_index<=1))`
+     —— frozen 对首岗已有「窗口读得出字就不换新」豁免，问题不大；
+  2. `_run_all` 每岗收工：`_recycle_if_stale(first_post=False)`
+     —— **没有**「本岗打过招呼没有」这个概念，只看年龄/内存，到线就换。
+     一个 0 招呼的岗（候选全打过 / 筛选后没卡）收工也会换新，换完下一岗
+     重新选岗 + 重新筛选，白烧几分钟，还容易再撞上风控/登录。
+
+做法（只拦「还没开张」的保养换新，不动任何阈值）
+================================================
+包 `_recycle_if_stale`：
+  · dry_run / force_why（岗中自愈/看门狗的紧急重启）→ 原样放行；
+  · `summary.post_done >= N`（默认 1）→ 原样放行，年龄/内存/RSS 阈值一字不改，
+    「按照之前的设定」该换就换；
+  · 本岗 0 ~ N-1 个招呼：
+      - 有窗口句柄且 3 秒内读出 >= MIN_READABLE_TEXTS 条字 → **拦住**，不换新，
+        日志 [招呼闸] 说明「本岗才 X 个招呼，要 ≥N 才按保养线换新」；
+      - 窗口真读不出（0 条 / 没句柄 / 读异常）→ 这是白屏/死窗口，放行原版换新救人；
+      - 探测超时（UIA 卡住）→ 不拿「猜它死了」当换新理由，拦住；下一岗再探。
+
+不改 client_max_age_min / recycle_rss_mb / 判定 / 词表 / 筛选 / 次数 / 登录；
+只读 `summary.post_done` 和 `_text_count`。
+开关 / 回滚：BOSS_GREETRESTART=0；N 用 BOSS_RESTART_MIN_GREETS（默认 1）；
+探测秒数 BOSS_GREETRESTART_READ_SEC（默认 3.0）。删 bootstrap.PATCHES 里的
+"greetrestart"。
+"""
+import os
+import threading
+import time
+
+from . import patchutil as pu
+
+MARK = "[招呼闸]"
+STATE = {"checked": 0, "blocked": 0, "allowed": 0, "rescue": 0}
+_LAST = {"t": None, "t0": 0.0}
+
+
+def _on():
+    return pu.env_on("BOSS_GREETRESTART", True)
+
+
+def _need():
+    """本岗至少打出几个招呼，才允许按保养线换新。默认 1。"""
+    try:
+        n = int(str(os.environ.get("BOSS_RESTART_MIN_GREETS", "")).strip())
+    except Exception:
+        return 1
+    return max(1, n)
+
+
+def _read_sec():
+    try:
+        v = float(str(os.environ.get("BOSS_GREETRESTART_READ_SEC", "")).strip())
+    except Exception:
+        return 3.0
+    return min(10.0, max(0.5, v))
+
+
+def _log():
+    try:
+        from . import boss_greet as bg
+        return getattr(bg, "log", None)
+    except Exception:
+        return None
+
+
+def _say(level, msg, *a):
+    lg = _log()
+    fn = getattr(lg, level, None) if lg is not None else None
+    if not callable(fn):
+        fn = getattr(lg, "info", None) if lg is not None else None
+    if callable(fn):
+        try:
+            fn(msg % a if a else msg)
+            return
+        except Exception:
+            pass
+    try:
+        print(msg % a if a else msg)
+    except Exception:
+        pass
+
+
+def _done(self):
+    """本岗已经打出几个招呼（`_run_all` 每岗开头清零，收工时是这一岗的数）。"""
+    try:
+        return int(getattr(getattr(self, "summary", None), "post_done", 0) or 0)
+    except Exception:
+        return 0
+
+
+def _settle_sec():
+    try:
+        v = float(str(os.environ.get("BOSS_GREETRESTART_SETTLE_SEC", "")).strip())
+    except Exception:
+        return 8.0
+    return min(20.0, max(2.0, v))
+
+
+def _readable(self):
+    """True=读得出字；False=真读不出/没窗口；None=探测超时（别猜）。"""
+    t = _LAST.get("t")
+    if t is not None and t.is_alive():
+        return None, "上一次读窗口还卡着（%.1f 秒）" % (
+            time.monotonic() - _LAST.get("t0", 0.0))
+    try:
+        hwnd = getattr(self, "hwnd", None)
+    except Exception:
+        hwnd = None
+    if not hwnd:
+        return False, "没有窗口句柄"
+    try:
+        from . import boss_greet as bg
+        text_count = bg._text_count
+        limit = int(getattr(bg, "MIN_READABLE_TEXTS", 3) or 3)
+    except Exception as exc:
+        return False, "读窗口工具不可用：%s" % exc
+    box = {}
+    stop = getattr(self, "_stop_gate", None)
+
+    def target():
+        try:
+            box["v"] = text_count(hwnd, tries=1, gap=0.0)
+        except BaseException as exc:  # noqa: BLE001 —— 读失败按「读不出」处理
+            box["e"] = exc
+
+    th = threading.Thread(target=target, name="greetrestart-read",
+                          daemon=True)
+    _LAST["t"] = th
+    _LAST["t0"] = time.monotonic()
+    th.start()
+    th.join(_read_sec())
+    if th.is_alive():
+        return None, "读窗口 %.1f 秒没回来" % _read_sec()
+    _LAST["t"] = None
+    if "e" in box:
+        return False, "读窗口异常：%s" % box["e"]
+    try:
+        n = int(box.get("v") or 0)
+    except Exception:
+        n = 0
+    if n >= limit:
+        return True, "窗口读得出 %d 条字（门槛 %d）" % (n, limit)
+    # 2026-12-12：刚筛完/刚翻页时列表重绘，UIA 会短暂只暴露几条字。不是死窗口，
+    # 先等几秒；恢复了就按「读得出」处理，不换新。
+    t0 = time.monotonic()
+    budget = _settle_sec()
+    while time.monotonic() - t0 < budget:
+        time.sleep(1.0)
+        try:
+            n = int(text_count(hwnd, tries=1, gap=0.0) or 0)
+        except Exception:
+            n = 0
+        if n >= limit:
+            return True, ("窗口等了 %.0f 秒后读得出 %d 条字（门槛 %d）"
+                          % (time.monotonic() - t0, n, limit))
+    return False, ("窗口只读出 %d 条字（门槛 %d，等了 %.0f 秒仍读不出）"
+                   % (n, limit, budget))
+
+
+def install(log=print):
+    if not _on():
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        log("%s 装不上（不影响跑批）：%s" % (MARK, exc))
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        return False
+    orig = getattr(cls, "_recycle_if_stale", None)
+    if not callable(orig):
+        log("%s 找不到 _recycle_if_stale（版本对不上？），不装" % MARK)
+        return False
+    if getattr(orig, "_greetrestart", False):
+        return True
+    need = _need()
+
+    def _recycle_if_stale(self, *a, **kw):
+        first = kw.get("first_post")
+        if first is None and a:
+            first = a[0]
+        force = kw.get("force_why")
+        if force is None and len(a) >= 2:
+            force = a[1]
+        # dry-run / 岗中紧急重启：原样交给 frozen。
+        if force or getattr(self, "dry_run", False):
+            return orig(self, *a, **kw)
+        STATE["checked"] += 1
+        # 续跑基数是之前已经打过的，不算本轮有进展。
+        try:
+            base = max(0, int(getattr(self, '_post_already', 0) or 0))
+        except (ValueError, TypeError):
+            base = _done(self)
+        done = max(0, _done(self) - base)
+        if done >= need:
+            STATE["allowed"] += 1
+            return orig(self, *a, **kw)
+
+        ok, detail = _readable(self)
+        if ok is True or ok is None:
+            # 读得出字 / 只是 UIA 卡了一下：不拿换新当解决方案。
+            STATE["blocked"] += 1
+            _say("warning",
+                 "%s 本岗才 %d 个招呼（要 ≥%d 个才按保养线换新）：%s —— "
+                 "这次**不重启客户端**，接着下一岗（累计已拦 %d 次；"
+                 "岗中真卡死走 force_why 紧急重启）",
+                 MARK, done, need, detail, STATE["blocked"])
+            return False
+
+        # 窗口真读不出（白屏/死窗口/没句柄）：这是救人，不是保养，放行。
+        STATE["rescue"] += 1
+        _say("warning",
+             "%s 本岗才 %d 个招呼，但%s —— 按白屏抢救放行换新（累计 %d 次）",
+             MARK, done, detail, STATE["rescue"])
+        return orig(self, *a, **kw)
+
+    _recycle_if_stale.__name__ = "_recycle_if_stale"
+    _recycle_if_stale.__doc__ = getattr(orig, "__doc__", None)
+    _recycle_if_stale._greetrestart = True
+    _recycle_if_stale._inner = orig
+    cls._recycle_if_stale = _recycle_if_stale
+    _say("info", "%s 已装：本岗 < %d 个招呼且窗口读得出字时，不因年龄/内存换新；"
+                 "读到字/超时→拦，真读不出→放行救人",
+         MARK, need)
+    return True

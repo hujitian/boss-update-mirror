@@ -1,0 +1,555 @@
+# -*- coding: utf-8 -*-
+r"""hudcalm —— 右下角 HUD 固定位置、固定宽度、合并刷新，不再跳/不再闪。
+
+背景（2026-12-09 实机 + 帧差实测）
+----------------------------------
+_hud_update 每 0.6 秒（_render_progress）+ 每 1 秒（uikit 的 align tick）各跑一次：
+  ① 每次都按文字宽度重算窗口宽度（_hud_fit_width，0.8 秒节流），窗口贴右边，
+     宽度一变整块窗就往右/往左跳 —— 实测 15 秒里出现 4 种几何，最大一帧
+     整窗位移 81px（帧差 38.8，肉眼就是「闪一下，像要断了」）。
+  ② 每 2 秒把 -topmost 再设一遍 + win32.keep_on_top(hwnd)，等于每 2 秒把悬浮窗
+     重新提到最前；底下的 BOSS 是 Chromium，跟着重绘 → 观感是持续抖。
+  ③ 同一模式下 _hud_show 被重复调用（首帧 / 权威计划 / _run_batch 各一次），
+     而 _hud_show 第一件事是 _hud_hide() 再新建 Toplevel —— 每调一次整窗消失再出现。
+
+这个补丁只动「怎么画」，不动任何判定/词表/阈值/节奏：
+  - 窗口只建一次（同模式重复 _hud_show 直接复用，不重建）；
+  - 建好后固定宽度与右下角锚点，禁止再按文字宽度移动（fit_width 置空）；
+  - _hud_update 合并到最多 1 秒一次（保留最后一次参数）；
+  - 置顶改成 28 秒才重申一次（原来是 2 秒）。
+
+回滚：删 "hudcalm"，或 BOSS_HUDCALM=0（BOSS_HUDCALM_MS 可改合并间隔，默认 900）。
+2026-12-09 晚追加「让位」：你在本程序里填岗位信息/专业、或抽屉开着时，小窗
+自动 withdraw 躲开（否则右下角那块正好压住字段和抽屉页脚的确定）；切回 BOSS
+或开跑自动回来。单独关闭：BOSS_HUD_YIELD=0。
+"""
+import os
+import time
+
+
+def _on():
+    try:
+        return str(os.environ.get("BOSS_HUDCALM", "1")).strip() != "0"
+    except Exception:
+        return True
+
+
+def _gap():
+    try:
+        return max(300, min(3000, int(os.environ.get("BOSS_HUDCALM_MS", "900"))))
+    except Exception:
+        return 900
+
+
+def _yield_on():
+    try:
+        return str(os.environ.get("BOSS_HUD_YIELD", "1")).strip() != "0"
+    except Exception:
+        return True
+
+
+# 2026-12-09：现场原话「填写岗位信息，还有专业筛选，根本就看不到」。
+# HUD 是 overrideredirect + topmost 的 Toplevel，右下角那一块正好压着本程序
+# 岗位方案页的字段/专业选择器，也压着 BOSS 筛选抽屉页脚的「确定」。
+# 让位规则（只看前台窗口 PID，不读 UIA、不用任何输入钩子）：
+#   · 你在本程序窗口里操作、且当前没在跑批 → 小窗 withdraw 让开；
+#   · 切回 BOSS 或点开始跑批 → 自动回来（原位置 + 置顶 keeper 照旧）；
+#   · 自动化开筛选抽屉 → 短暂让位，关抽屉/点确定就回来。
+# 回滚：BOSS_HUD_YIELD=0。
+_YIELD = {'drawer_until': 0.0, 'why': '', 'logged': ''}
+
+
+def _wrap_drawer():
+    """开抽屉时短暂让位；关抽屉/确定立刻回来。装失败不影响 HUD 本体。"""
+    try:
+        from rpa_replica import filter_ui as fu
+    except Exception:
+        return False
+    if getattr(fu, '_hudcalm_yield', False):
+        return True
+    orig_open = getattr(fu, 'open_drawer', None)
+    if not callable(orig_open):
+        return False
+
+    def open_drawer_y(main=None, *a, **k):
+        out = orig_open(main, *a, **k)
+        try:
+            if out:
+                _YIELD['drawer_until'] = time.time() + 180.0
+        except Exception:
+            pass
+        return out
+
+    def clear(*a, **k):
+        _YIELD['drawer_until'] = 0.0
+
+    def make(orig, nm):
+        def wrapped(main=None, *a, **k):
+            try:
+                return orig(main, *a, **k)
+            finally:
+                clear()
+        wrapped.__name__ = nm
+        wrapped.__doc__ = getattr(orig, '__doc__', None)
+        wrapped._hudcalm_yield = True
+        return wrapped
+
+    open_drawer_y.__name__ = 'open_drawer'
+    open_drawer_y.__doc__ = getattr(orig_open, '__doc__', None)
+    open_drawer_y._hudcalm_yield = True
+    fu.open_drawer = open_drawer_y
+    for name in ('close_drawer', 'confirm_ex'):
+        fn = getattr(fu, name, None)
+        if callable(fn) and not getattr(fn, '_hudcalm_yield', False):
+            setattr(fu, name, make(fn, name))
+    fu._hudcalm_yield = True
+    return True
+
+
+def _yield_wanted(app):
+    """要不要让开：返回 (bool, 原因)。只看前台 PID + 抽屉标记，零 UIA。
+
+    2026-12-10：跑批期间**一律不让**。现场原话「这个框要一直在最前台显示，
+    不要一下子就不见了」——之前 2.16.31 的抽屉让位会在每岗筛选手动开抽屉时
+    把小窗 withdraw 80~180 秒，操作者看到的就是「打着打着框没了」。
+    让位只在非跑批（准备/配置/空闲）时生效。
+    """
+    if not _yield_on():
+        return False, ''
+    if getattr(app, '_hud_mode', '') == 'batch':
+        return False, ''          # 跑批中：进度牌必须一直在
+    try:
+        if _YIELD['drawer_until'] > time.time():
+            return True, '抽屉/筛选开着'
+    except Exception:
+        pass
+    try:
+        from rpa_replica import win32 as _w32
+        fg = _w32.foreground_window()
+        if fg and _w32.window_pid(fg) == os.getpid():
+            return True, '你在本程序里操作'
+    except Exception:
+        pass
+    return False, ''
+
+
+def install(log=print):
+    if not _on():
+        log("[HUD静稳] BOSS_HUDCALM=0，本次不接管")
+        return False
+    try:
+        from rpa_replica import ui_theme
+    except Exception as exc:
+        log("[HUD静稳] 装不上（不影响跑批）：%s" % exc)
+        return False
+    if getattr(ui_theme, "_hudcalm_wrapped", False):
+        return True
+
+    orig_apply = ui_theme.apply
+
+    def apply2(root, scale=1.0, *a, **k):
+        out = orig_apply(root, scale, *a, **k)
+        try:
+            import sys
+            mod = sys.modules.get("__main__")
+            cls = getattr(mod, "BossGreetApp", None) if mod is not None else None
+            if cls is not None and not getattr(cls, "_hudcalm", False):
+                _patch_cls(cls, log)
+                cls._hudcalm = True
+                log("[HUD静稳] 已挂：右下角固定宽度/位置，同模式不重建，"
+                    "刷新合并 %dms，置顶 28 秒才重申" % _gap())
+        except Exception as exc:
+            try:
+                log("[HUD静稳] 挂载失败（不影响主程序）：%s" % exc)
+            except Exception:
+                pass
+        return out
+
+    ui_theme.apply = apply2
+    ui_theme._hudcalm_wrapped = True
+    try:
+        _wrap_drawer()
+    except Exception as exc:
+        try:
+            log("[HUD静稳] 抽屉让位没挂上（不影响 HUD/跑批）：%s" % exc)
+        except Exception:
+            pass
+    return True
+
+
+def _patch_cls(cls, log):
+    orig_show = getattr(cls, "_hud_show", None)
+    orig_update = getattr(cls, "_hud_update", None)
+    if orig_show is None or orig_update is None:
+        return False
+
+    def _freeze(app):
+        win = getattr(app, "_hud", None)
+        if win is None:
+            return
+        # 先把 show 里排队的「只设位置」请求消化掉（它按未映射时的宽度算 x，
+        # 不消化的话会在映射后再应用一次，把窗甩到屏幕外）
+        try:
+            win.update_idletasks()
+        except Exception:
+            pass
+        scale = float(getattr(app, "scale", 1.0) or 1.0)
+        root = app.root
+        sw = int(root.winfo_screenwidth())
+        sh = int(root.winfo_screenheight())
+        try:
+            win.update_idletasks()
+            need = int(win.winfo_reqwidth())
+        except Exception:
+            need = int(360 * scale)
+        pad = int(20 * scale)
+        limit = sw - int(48 * scale)
+        w = int(min(limit, max(int(560 * scale), need + pad)))
+        try:
+            h = max(int(win.winfo_reqheight()), int(win.winfo_height()), 80)
+        except Exception:
+            h = int(96 * scale)
+        x = sw - w - int(16 * scale)
+        y = sh - h - int(56 * scale)
+        try:
+            # overrideredirect 窗在映射前设的 x 会被 show 里排队的旧位置盖掉：
+            # 先藏起来摆好再显示，映射第一帧就是最终位置（不闪、不甩屏外）
+            win.withdraw()
+            win.geometry("%dx%d+%d+%d" % (w, h, x, y))
+            win.update_idletasks()
+            win.deiconify()
+        except Exception:
+            try:
+                win.geometry("%dx%d+%d+%d" % (w, h, x, y))
+            except Exception:
+                return
+        try:
+            win.attributes("-topmost", True)
+        except Exception:
+            pass
+        # 记住锚点，后面有人再改宽度/位置也拉回来
+        app._hc_geom = (w, h, x, y)
+        app._hud_top_ts = time.time() + 28.0
+        # 实测：Tk 首帧映射时还可能把 show 里排队的旧 geometry（按旧宽度算的 x）
+        # 再应用一次，结果宽度对了、x 还是旧的 → 窗挂在屏幕外。映射后补两次。
+        try:
+            app.root.after(60, lambda: _enforce(app))
+            app.root.after(400, lambda: _enforce(app))
+        except Exception:
+            pass
+
+    def _enforce(app):
+        win = getattr(app, "_hud", None)
+        g = getattr(app, "_hc_geom", None)
+        if win is None or not g:
+            return
+        try:
+            win.update_idletasks()
+            cur = (int(win.winfo_width()), int(win.winfo_height()),
+                   int(win.winfo_rootx()), int(win.winfo_rooty()))
+        except Exception:
+            return
+        if any(abs(cur[i] - g[i]) > 2 for i in range(4)):
+            try:
+                win.geometry("%dx%d+%d+%d" % g)
+            except Exception:
+                pass
+
+    def _apply_now(app):
+        app._hc_armed = False
+        args, kwargs = getattr(app, "_hc_args", ((), {}))
+        if not args:
+            return
+        app._hc_last = time.time()
+        try:
+            orig_update(app, *args, **kwargs)
+        except Exception:
+            pass
+        # 原逻辑：now - _hud_top_ts > 2 就重申置顶 → 压到 ~28 秒一次
+        try:
+            app._hud_top_ts = time.time() + 28.0
+            _enforce(app)
+        except Exception:
+            pass
+        # 2026-12-10：每次刷新也顺手重申一次置顶。现场有别的 topmost 小窗
+        # （截图里那个白色浮窗）压在 HUD 上，只靠 1.2 秒的 keeper 会看到
+        # 「框在后面」的半秒空档；刷新本身约 0.9 秒一次，这里再兜一层。
+        try:
+            win = getattr(app, "_hud", None)
+            if win is not None:
+                hwnd = int(win.wm_frame(), 16)
+                app._hud_hwnd = hwnd
+                from rpa_replica import win32 as _w32
+                _w32.keep_on_top(hwnd)
+        except Exception:
+            pass
+
+    # 2026-12-09：冻结版 _hud_update 靠 self._hud_hwnd 缓存句柄，而 _hud_hide
+    # 只清 _hud/_hud_l/_hud_mode，不清 _hud_hwnd —— 窗口重建后 SetWindowPos
+    # 一直打在旧（已销毁）句柄上，真小窗再没被提上去，BOSS 一抢前台就把它盖住
+    # （现场：右下角「看不到」）。这里每次重建都清缓存，并起一个 1.2 秒的
+    # 置顶 keeper：按当前窗口现算 wm_frame 句柄 + SetWindowPos(HWND_TOPMOST)。
+    # 只动 Z 序，不着色、不改字、不抢焦点（SWP_NOACTIVATE）。
+    def _top_keep(app):
+        try:
+            win = getattr(app, "_hud", None)
+            if win is None:
+                app._hc_top_armed = False
+                return
+            app._hc_top_armed = True
+            try:
+                win.attributes("-topmost", True)
+            except Exception:
+                pass
+            hwnd = 0
+            try:
+                hwnd = int(win.wm_frame(), 16)
+            except Exception:
+                try:
+                    hwnd = int(getattr(app, "_hud_hwnd", 0) or 0)
+                except Exception:
+                    hwnd = 0
+            if hwnd:
+                app._hud_hwnd = hwnd
+                try:
+                    from rpa_replica import win32 as _w32
+                    _w32.keep_on_top(hwnd)
+                except Exception:
+                    pass
+            app.root.after(1200, lambda: _top_keep(app))
+        except Exception:
+            app._hc_top_armed = False
+
+    def _arm_top(app, delay=120):
+        if getattr(app, "_hc_top_armed", False):
+            return
+        app._hc_top_armed = True
+        try:
+            app.root.after(delay, lambda: _top_keep(app))
+        except Exception:
+            app._hc_top_armed = False
+
+    def _yield_tick(app):
+        win = getattr(app, '_hud', None)
+        if win is None:
+            app._hc_yield_armed = False
+            return
+        want, why = _yield_wanted(app)
+        hidden = bool(getattr(app, '_hc_yielded', False))
+        try:
+            if want and not hidden:
+                win.withdraw()
+                app._hc_yielded = True
+                if _YIELD['logged'] != why:
+                    _YIELD['logged'] = why
+                    try:
+                        import logging as _lg
+                        _lg.getLogger('rpa_replica.boss_greet').info(
+                            '[HUD] 小窗先让开（%s），你弄完切回 BOSS 自动回来'
+                            '（BOSS_HUD_YIELD=0 可关）', why)
+                    except Exception:
+                        pass
+            elif (not want) and hidden:
+                win.deiconify()
+                app._hc_yielded = False
+                try:
+                    win.attributes('-topmost', True)
+                except Exception:
+                    pass
+                _enforce(app)
+                if _YIELD['logged']:
+                    _YIELD['logged'] = ''
+                    try:
+                        import logging as _lg
+                        _lg.getLogger('rpa_replica.boss_greet').info(
+                            '[HUD] 切回 BOSS，小窗回到右下角')
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        try:
+            app.root.after(900, lambda: _yield_tick(app))
+        except Exception:
+            app._hc_yield_armed = False
+
+    def _arm_yield(app, delay=400):
+        if not _yield_on() or getattr(app, "_hc_yield_armed", False):
+            return
+        app._hc_yield_armed = True
+        try:
+            app.root.after(delay, lambda: _yield_tick(app))
+        except Exception:
+            app._hc_yield_armed = False
+
+    def hud_show_calm(self, posts, count, prepare=False, *a, **k):
+        mode = "prepare" if prepare else "batch"
+        if mode == "batch":
+            # 跑批开始：清掉可能残留的抽屉让位标记，别让进度牌一上来就被判「让开」
+            _YIELD['drawer_until'] = 0.0
+        # 同模式已经亮着：不 hide/重建（重建 = 整窗消失再出现 = 闪）
+        try:
+            if (getattr(self, "_hud", None) is not None
+                    and getattr(self, "_hud_mode", "") == mode):
+                self._hc_tgt = int(count or 0)
+                _apply_now(self)
+                _arm_top(self)
+                _arm_yield(self)
+                return None
+        except Exception:
+            pass
+        out = orig_show(self, posts, count, prepare, *a, **k)
+        try:
+            self._hc_tgt = int(count or 0)
+            self._hud_hwnd = 0          # 新窗：旧句柄作废（见 _top_keep 注释）
+            _freeze(self)
+            _arm_top(self)
+            _arm_yield(self)
+        except Exception:
+            pass
+        return out
+
+    def hud_fit_calm(self, lbl):
+        return None          # 位置/宽度由 _freeze 一次定死
+
+    def hud_update_calm(self, *args, **kwargs):
+        self._hc_args = (args, kwargs)
+        now = time.time()
+        last = float(getattr(self, "_hc_last", 0.0) or 0.0)
+        if (now - last) * 1000.0 >= _gap():
+            _apply_now(self)
+            return
+        if getattr(self, "_hc_armed", False):
+            return
+        try:
+            self._hc_armed = True
+            rest = max(50, int(_gap() - (now - last) * 1000.0))
+            self.root.after(rest, lambda: _apply_now(self))
+        except Exception:
+            _apply_now(self)
+
+    hud_show_calm.__name__ = "_hud_show"
+    hud_update_calm.__name__ = "_hud_update"
+    hud_fit_calm.__name__ = "_hud_fit_width"
+    cls._hud_show = hud_show_calm
+    cls._hud_update = hud_update_calm
+    cls._hud_fit_width = hud_fit_calm
+
+    # ---- 批次结束/中断留证：HUD 是「批次还在跑」的可见信号，它一收就说明
+    # worker 退出了。这里把收 HUD 的时刻、当时阶段、是否异常写进日志，
+    # 下次「跑着跑着突然没了」能直接从日志判断是正常收尾还是中途掉。
+    try:
+        import logging as _lg
+        import traceback as _tb
+        _log = _lg.getLogger("rpa_replica.boss_greet")
+
+        orig_run = cls._run_batch
+        if not getattr(orig_run, "_hudcalm_endlog", False):
+
+            def run_batch_logged(self, *a, **k):
+                try:
+                    return orig_run(self, *a, **k)
+                except Exception as exc:
+                    try:
+                        _log.error("[批次异常] 批量线程抛出 %s: %s\n%s",
+                                   type(exc).__name__, exc,
+                                   _tb.format_exc()[:3000])
+                    except Exception:
+                        pass
+                    raise
+                finally:
+                    try:
+                        s = getattr(getattr(self, "runner", None), "summary", None)
+                        _log.info("[批次收尾] HUD 即将收起：阶段=%s 状态=%s 确认=%s",
+                                  getattr(s, "current_step", "?"),
+                                  "paused" if getattr(self, "_pause_evt", None)
+                                  is not None and not self._pause_evt.is_set()
+                                  else "done",
+                                  getattr(s, "greetings", "?"))
+                    except Exception:
+                        pass
+
+            run_batch_logged._hudcalm_endlog = True
+            run_batch_logged.__name__ = "_run_batch"
+            cls._run_batch = run_batch_logged
+
+        orig_hide = cls._hud_hide
+
+        # 2026-12-09：done() 的次序是「先 _hud_hide，再 _append('运行异常…')」，
+        # 照原样收窗就是「小窗先没、错误只进主窗口日志」——现场看到的就是
+        # 「筛选完/打一半突然停了，右下角也没了」。
+        # 这里不拦 _hud_hide（它被 _hud_show 复用来重建窗口，拦了会拆错窗），
+        # 而是在 _append 抓到「运行异常 / 已停止（停在 / 本批 0 人」之后，
+        # 隔 350ms 用 _hud_say 把结论弹回小窗（此时 _hud_mode 已清空，
+        # _hud_say 会自己 _hud_show(prepare=True) 建窗），留 20 秒 / 12 秒再收。
+        # 期间开了新批次就把这窗让给新批次，不再收。
+
+        def _note_hide(self, token):
+            if getattr(self, "_hc_note_token", None) != token:
+                return
+            self._hc_note_token = None
+            if getattr(self, "_hud_mode", "") == "batch":
+                return      # 期间开了新批次，这窗归新批次
+            orig_hide(self)
+
+        def _show_note(self, msg, keep_s):
+            tok = time.time()
+            self._hc_note_token = tok
+            try:
+                _log.warning("[HUD] %s（小窗保留 %d 秒）", msg, int(keep_s))
+            except Exception:
+                pass
+            try:
+                say = getattr(self, "_hud_say", None)
+                if callable(say):
+                    say(msg)
+            except Exception:
+                pass
+            try:
+                self.root.after(int(keep_s * 1000), lambda: _note_hide(self, tok))
+            except Exception:
+                _note_hide(self, tok)
+
+        def _note_later(self, msg, keep_s):
+            try:
+                self.root.after(350, lambda: _show_note(self, msg, keep_s))
+            except Exception:
+                _show_note(self, msg, keep_s)
+
+        try:
+            # 抓 done() 写下来的结论行：出错 / 已停止 / 本批 0 人。
+            orig_append = getattr(cls, "_append", None)
+            if callable(orig_append) and not getattr(
+                    orig_append, "_hudcalm_endlog", False):
+
+                def append_logged(self, text="", *a, **k):
+                    out = orig_append(self, text, *a, **k)
+                    try:
+                        s = str(text).strip()
+                        line = s.splitlines()[0].strip()[:110] if s else ""
+                        msg, keep = "", 0
+                        if line.startswith("运行异常："):
+                            msg = "本批中途停了：%s（详见主窗口日志）" % line
+                            keep = 20.0
+                        elif line.startswith("已停止（停在："):
+                            msg = "本批停了：%s（详见主窗口日志）" % line
+                            keep = 20.0
+                        elif "本批打了 0 次" in s:
+                            msg = ("本批 0 人：关键词/筛选过窄，原因见日志；"
+                                   "改词表或条件后再开")
+                            keep = 12.0
+                        if msg and time.time() >= float(
+                                getattr(self, "_hc_note_until", 0.0) or 0.0):
+                            self._hc_note_until = time.time() + keep
+                            _note_later(self, msg, keep)
+                    except Exception:
+                        pass
+                    return out
+
+                append_logged._hudcalm_endlog = True
+                append_logged.__name__ = "_append"
+                cls._append = append_logged
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return True

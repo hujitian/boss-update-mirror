@@ -1,0 +1,254 @@
+# -*- coding: utf-8 -*-
+"""scrollgate.py —— 翻页硬超时 + 半截卡点位门禁（2026-11-27）。
+
+外部清单原话
+------------
+    「翻页到底识别 + 翻页硬超时（20 秒/最多 2 次）」
+    「半截卡上下双边界门禁（拦住 top<0 与底部截断卡）」
+
+先把证据说清楚（免得做错方向）
+------------------------------
+1. **半截卡的「文字」不会缺**：UIA 读的是无障碍树，Chromium 只对**完全移出**的卡片做
+   虚拟化；部分露出的卡片文字是完整的。所以「半截卡 → 关键词零命中」这个推论不成立。
+2. **半截卡真正的问题是点位**：卡片被窗口上沿（页签栏）或下沿裁掉时，
+   `greet` 按钮的 rect 部分在窗口外，按坐标点下去会点空、点到页签、甚至点到别的程序。
+   现有 `_greet_btn` 会重试一次，但重试仍是同一个错坐标。
+3. **翻页到底死等**：16:51 那批「第 19 页没有人放行，翻下一页」之后 82 分钟没有日志，
+   说明滚动/点击这类原生调用**可以无限期不返回**；进程内线程没法安全打断 UIA 调用，
+   只能事后止损 —— 但「一次 ≥20 秒、连着 2 次」可以判定这一页的滚动已经不可用，
+   按「到底」收工，不再一轮一轮空等。
+
+本补丁做什么（三件，都是读数级，不改判定）
+------------------------------------------
+① `_greet_btn`：点之前看按钮 rect 在不在窗口里（上下各留 2px）；不在 → **不点**，
+   记一行 `[半截卡] …` 并返回 "fail"（字节码本来就把 fail 当「这次没点着」，下一屏滚上来
+   再打，不会误点）。`BOSS_HALFCARD=0` 关。
+② `_scroll_cards_raw`：计时。单次 ≥ `BOSS_SCROLL_MAX`（默认 20 秒）记一次慢；
+   同岗累计 `BOSS_SCROLL_SLOW`（默认 2）次慢 → 置 `_list_exhausted`，按「列表到底」收工，
+   日志写清是超时不是真到底。`BOSS_SCROLL_MAX=0` 关。
+③ `_cards`：数这一屏有几张卡被窗口上下沿裁掉，每屏最多记一行 `[半截卡] 本屏 N 张…`
+   （只观测，不删卡 —— 删了会动 `walked` 的键，得不偿失）。
+
+不碰：判定、词表、阈值、筛选、次数、点击节奏、坐标计算。
+回滚：删 "scrollgate"，或 `BOSS_HALFCARD=0` + `BOSS_SCROLL_MAX=0`。
+"""
+import os
+import time
+
+APP_DIR = os.environ.get("BOSS_APPDIR") or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))
+
+
+def _env_int(name, default):
+    try:
+        v = int(str(os.environ.get(name, "")).strip())
+        return v if v >= 0 else default
+    except Exception:
+        return default
+
+
+def _on(name, default="1"):
+    return str(os.environ.get(name, default)).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _com_released():
+    """uiafast 里 Element.__del__ 的释放计数；没装 uiafast 就返回 None。"""
+    try:
+        from . import uiafast
+        st = getattr(uiafast, "STATE", None)
+        if isinstance(st, dict):
+            return int(st.get("elem_released", 0) or 0)
+    except Exception:
+        pass
+    return None
+
+
+def _rect_of(el):
+    try:
+        r = getattr(el, "rect", None)
+        return tuple(int(x) for x in r) if r else None
+    except Exception:
+        return None
+
+
+def install(log=print):
+    """装上翻页/半截卡门禁。返回 True = 装上了。"""
+    try:
+        from . import boss_greet
+    except Exception as exc:
+        log("[翻页门禁] 装不上（不影响跑批）：%s" % exc)
+        return False
+
+    cls = getattr(boss_greet, "GreetRunner", None)
+    if cls is None:
+        log("[翻页门禁] 找不到 GreetRunner（版本对不上？）")
+        return False
+    if getattr(cls, "_sg_installed", False):
+        return True
+
+    glog = getattr(boss_greet, "log", None)
+
+    def _say(level, fmt, *args):
+        for fn in (getattr(glog, level, None), getattr(glog, "info", None),
+                   log if callable(log) else None):
+            try:
+                if fn is not None:
+                    fn(fmt % args if args else fmt)
+                    return
+            except Exception:
+                continue
+
+    # ---------- ① 点之前：按钮在不在窗口里 ----------
+    if _on("BOSS_HALFCARD"):
+        _orig_btn = cls._greet_btn
+
+        def _greet_btn_halfcard(self, btn, name, post, items=None, card="",
+                                hits_fuzzy=False):
+            try:
+                if not getattr(self, "dry_run", False):
+                    br = _rect_of(btn)
+                    wr = None
+                    try:
+                        wr = self.loc.window_rect()
+                    except Exception:
+                        wr = None
+                    if br and wr:
+                        top, bot = int(wr[1]), int(wr[3])
+                        if br[1] < top + 2 or br[3] > bot - 2:
+                            _say("warning", "[半截卡] 「%s」的打招呼按钮在现场之外"
+                                           "（按钮 y=%d~%d，窗口 %d~%d）—— 这次不点，"
+                                           "等滚上来再打", name, br[1], br[3], top, bot)
+                            try:
+                                self.summary.details.append(
+                                    "%s：半截卡（按钮 y=%d~%d 在窗口 %d~%d 之外），"
+                                    "这次没点，滚上来再打"
+                                    % (name, br[1], br[3], top, bot))
+                            except Exception:
+                                pass
+                            return "fail"
+            except Exception as exc:
+                _say("info", "[半截卡] 检查按钮位置失败（按原样点）：%s", exc)
+            return _orig_btn(self, btn, name, post, items, card, hits_fuzzy)
+
+        _greet_btn_halfcard.__name__ = "_greet_btn"
+        _greet_btn_halfcard.__doc__ = getattr(_orig_btn, "__doc__", None)
+        cls._greet_btn = _greet_btn_halfcard
+
+    # ---------- ② 滚一屏：计时，连着两次太慢就按到底收工 ----------
+    if _env_int("BOSS_SCROLL_MAX", 20) > 0:
+        _orig_scroll = cls._scroll_cards_raw
+
+        def _scroll_cards_raw_timed(self, *a, **k):
+            t0 = time.time()
+            try:
+                return _orig_scroll(self, *a, **k)
+            finally:
+                try:
+                    used = time.time() - t0
+                    cap = _env_int("BOSS_SCROLL_MAX", 20)
+                    if cap and used >= cap:
+                        self._sg_slow = int(getattr(self, "_sg_slow", 0) or 0) + 1
+                        _say("warning", "[翻页门禁] 滚一屏用了 %.0f 秒（上限 %d 秒），"
+                                        "本岗第 %d 次", used, cap, self._sg_slow)
+                        lim = _env_int("BOSS_SCROLL_SLOW", 2)
+                        if lim and self._sg_slow >= lim:
+                            self._list_exhausted = True
+                            _say("warning", "[翻页门禁] 本岗连着 %d 次滚屏超时 —— "
+                                            "按「列表到底」收工（这是滚动卡住，不是真没"
+                                            "人了）；下一岗会重新开一页", self._sg_slow)
+                            try:
+                                self.summary.details.append(
+                                    "滚动连着 %d 次超过 %d 秒：按到底收工（不是真没人）"
+                                    % (self._sg_slow, cap))
+                            except Exception:
+                                pass
+                    elif cap:
+                        # 这一屏滚得正常 → 「连着」从头算。
+                        # 以前只在换岗时清零，整岗只要前后零星抖过两次 20 秒，
+                        # 中间顺滑滚 50 屏也照样被判「列表到底」。
+                        self._sg_slow = 0
+                except Exception:
+                    pass
+
+        _scroll_cards_raw_timed.__name__ = "_scroll_cards_raw"
+        _scroll_cards_raw_timed.__doc__ = getattr(_orig_scroll, "__doc__", None)
+        cls._scroll_cards_raw = _scroll_cards_raw_timed
+
+    # ---------- ③ 每屏数一数被裁掉的卡（只观测） ----------
+    if _on("BOSS_HALFCARD_LOG", "1"):
+        _orig_cards = cls._cards
+
+        def _cards_clipstat(self, *a, **k):
+            out = _orig_cards(self, *a, **k)
+            try:
+                wr = None
+                try:
+                    wr = self.loc.window_rect()
+                except Exception:
+                    wr = None
+                if wr and out:
+                    top, bot = int(wr[1]), int(wr[3])
+                    clip = 0
+                    for it in out:
+                        r = _rect_of(it)
+                        if r and (r[1] < top + 2 or r[3] > bot - 2):
+                            clip += 1
+                    if clip and clip != getattr(self, "_sg_clip_said", None):
+                        self._sg_clip_said = clip
+                        _say("info", "[半截卡] 本屏 %d 张卡片被窗口上下沿裁掉"
+                                     "（只记录：文字是完整可读的，点到时会单独拦）", clip)
+                    elif not clip:
+                        self._sg_clip_said = None
+            except Exception:
+                pass
+            return out
+
+        _cards_clipstat.__name__ = "_cards"
+        _cards_clipstat.__doc__ = getattr(_orig_cards, "__doc__", None)
+        cls._cards = _cards_clipstat
+
+    # 换岗：慢滚动计数清零；顺便报一次 UIA 释放计数（COM 释放审计的唯一读数）
+    if not getattr(cls, "_sg_reset_installed", False):
+        _orig_scanned = getattr(cls, "greet_scanned", None)
+
+        def greet_scanned_scrollgate(self, post, *a, **k):
+            try:
+                self._sg_slow = 0
+                self._sg_clip_said = None
+            except Exception:
+                pass
+            n0 = _com_released()
+            try:
+                return _orig_scanned(self, post, *a, **k)
+            finally:
+                n1 = _com_released()
+                if n0 is not None and n1 is not None:
+                    try:
+                        pname = ""
+                        for getter in (lambda: post.name,
+                                       lambda: getattr(post, "post_name", ""),
+                                       lambda: str(post)):
+                            try:
+                                pname = str(getter() or "")
+                                if pname:
+                                    break
+                            except Exception:
+                                continue
+                        _say("info", "[COM] 本岗释放 %d 个 UIA 元素（累计 %d）"
+                                     "—— 这个数只增不减才对，不动就说明 Element "
+                                     "还被谁攥着", n1 - n0, n1)
+                    except Exception:
+                        pass
+
+        if _orig_scanned is not None:
+            greet_scanned_scrollgate.__name__ = "greet_scanned"
+            greet_scanned_scrollgate.__doc__ = getattr(_orig_scanned, "__doc__", None)
+            cls.greet_scanned = greet_scanned_scrollgate
+        cls._sg_reset_installed = True
+
+    cls._sg_installed = True
+    log("[翻页门禁] 已装：半截卡不点（等滚上来）、滚屏 ≥%d 秒计一次慢、"
+        "连着 %d 次按到底收工（BOSS_HALFCARD / BOSS_SCROLL_MAX / BOSS_SCROLL_SLOW 可调）"
+        % (_env_int("BOSS_SCROLL_MAX", 20), _env_int("BOSS_SCROLL_SLOW", 2)))
+    return True

@@ -1,0 +1,86 @@
+# -*- coding: utf-8 -*-
+"""chatnav.py —— 沟通页打分/读会话：从首页/推荐页点「消息」进消息页（2026-12-04）。
+
+现场
+----
+用户原话：「主页点击到消息页这个东西」「点一下这个箭头的地方不就到消息页了」。
+「AI 辅助 → ④ 沟通页打分」和「未读消息自动回复」都要先站在 BOSS 的消息页上。
+现在 `chat_read._find_message_page` 只认名字**严格等于**「消息」的元素：
+
+    if _name_of(el) == "消息" and _rect(el): hits.append(el)
+
+BOSS 在首页/推荐页时，左侧栏真正能点的是 Hyperlink「消息...」（带省略号），
+唯一叫「消息」的 Text 有时不存在（窗口窄/侧栏收缩/页面还在加载），于是返回 0 个，
+`_prepare_message_page` 直接判「请手动切到消息页再跑」。用户看到的箭头/消息入口
+就是那个 Hyperlink，点它就能进消息页。
+
+这个补丁只包 `_find_message_page`：原来一个都不返回、或返回多个时，补一遍
+宽松匹配 —— Hyperlink / Button 里名字以「消息」开头的，取最左一列最上面那个；
+没有可点的再退回 Text。找到唯一一个就交给原 `_prepare_message_page` 点中心、
+等 ready，后面逻辑一行不改。
+
+闸门
+----
+· 锁屏 / 无窗口 / 登录验证页：原函数和 `_prepare_message_page` 已经先拦；
+· 只在原函数返回 0 个或多个时补；正常 1 个原样放行；
+· 不改词表、阈值、次数、筛选，不点会话、不发消息；
+· `BOSS_CHATNAV=0` 可关；删 `bootstrap.PATCHES` 里的 "chatnav" 回滚。
+"""
+from . import patchutil as pu
+
+
+def _pick(loc):
+    """左侧栏「消息」入口：返回 [el] 或 []。只读，不点击。"""
+    try:
+        win = loc.window()
+    except Exception:
+        return []
+    if win is None:
+        return []
+    el = pu.pick_left_nav(win, ("消息",), text_exact=("消息",))
+    return [el] if el is not None else []
+
+
+def install(log=print):
+    if not pu.env_on("BOSS_CHATNAV", True):
+        pu.say(log, "[沟通页] BOSS_CHATNAV=0：本补丁不装")
+        return False
+    try:
+        from . import chat_read
+    except Exception as exc:
+        pu.say(log, "[沟通页] 装不上（不影响打招呼）：%s", exc)
+        return False
+    orig = getattr(chat_read, "_find_message_page", None)
+    if not callable(orig) or getattr(orig, "_chatnav", False):
+        return False
+
+    def find_message_page(loc):
+        hits = list(orig(loc) or [])
+        try:
+            side = _pick(loc)
+        except Exception as exc:
+            pu.say(log, "[沟通页] 找「消息」入口出错（按原结果）：%s", exc)
+            side = []
+        if side:
+            if len(hits) == 1:
+                try:
+                    if hits[0].rect == side[0].rect:
+                        return hits
+                except Exception:
+                    pass
+            return side
+        if len(hits) > 1:
+            try:
+                hits.sort(key=lambda el: (el.rect[0], el.rect[1]))
+            except Exception:
+                pass
+            return hits[:1]
+        return hits
+
+    find_message_page.__name__ = "_find_message_page"
+    find_message_page.__doc__ = getattr(orig, "__doc__", None)
+    find_message_page._chatnav = True
+    chat_read._find_message_page = find_message_page
+    pu.say(log, "[沟通页] 已挂：首页/推荐页只认「消息...」入口时，也能点进消息页"
+                "（BOSS_CHATNAV=0 可关）")
+    return True

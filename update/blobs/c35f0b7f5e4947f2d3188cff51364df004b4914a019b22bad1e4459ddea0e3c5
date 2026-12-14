@@ -1,0 +1,165 @@
+# 修复记录 2026-11-19-02：跑批前体检（preflight）+ 逻辑加固
+
+日期：2026-11-19
+范围：`D:\7z\BOSS自动打招呼`（新增 `rpa_replica\preflight.py`，改 `boot.pyw`、`probe\run_greet.py`）
+触发：用户要求「先帮我把程序再加固一下，整体代码优化一下逻辑」
+
+---
+
+## 一、为什么要加这个东西
+
+这套程序的主体是**原版字节码**（`boss_greet_app.pyc` + `rpa_replica\*.pyc`），改不动。
+出问题时能做的只有「跑之前先查一遍」。2026-11-19 一天栽了三次：
+
+| 事故 | 症状 | 根因 |
+|---|---|---|
+| 双客户端 | 桌面上一只正常 + 一只白屏「加载中」 | 旧实例没退干净，新的又起来了 |
+| 客户端最小化 | 岗位选择器永远等不到 → 整批中止 | Chromium 不渲染，界面只读出骨架文本 |
+| 配置留了演练值 | 频繁重启客户端（双开的温床） | `restart_when_nodes=300` |
+
+三个都不是「程序算错了」，是**开跑前的状态没查**。所以把这类检查收进一个模块，
+装在批次入口上：查不过就不开跑，别浪费半小时跑出一堆废招呼。
+
+## 二、新增：`rpa_replica\preflight.py`
+
+四项体检，每项独立、互不影响（一项炸了不影响其它项继续查）：
+
+> 改到一半发现的一条**错误规则**（已去掉，写下来免得以后又加回去）：
+> 本来想加「必要词必须在词表里」，其实 `keywords_must` 是跟**候选人的文本**比
+> （`keyword.judge(text, must, bonus, ...)`），不是跟词表比 ——
+> 「注塑采购工程师」必要词写「采购」而词表里没有「采购」，这本身是正常的
+> （候选人简介里有「采购」就命中）。
+
+### ① 配置（`check_config`）
+读 `config.json` 原始 JSON，逐条查类型/范围/自相矛盾。
+
+**致命（查不过就不开跑）**
+- 配置读不出来 / 最外层不是对象 / 没有 `greet` 段
+- `boss_exe` 指向的文件不在了（换机器/重装过）
+- `boss_process` / `boss_daemon` 不是合法 exe 名（会拿去 taskkill）
+- **`filter_verify` 不是 True** —— 筛选没设上也会照打，打出去的招呼收不回来（硬闸门，不能松）
+- `default_greet_count` 不在 1~500
+- `post_profiles` 是空的
+- 某岗位方案没有加分词 / `keyword_min_hits` 不是整数 / **至少命中数 > 词表长度**（一个都打不出去）
+- 某岗位方案「只有必要词没有加分词」却还要命中 N 条
+
+**自动修（改前备份 `config.json.bak_YYYYmmdd_HHMMSS`）**
+- `launch_args` 缺 `--force-renderer-accessibility`（少了它 UIA 读不出页面 → 整个流程是瞎的）
+- `launch_args` 缺 `--disable-features=CalculateNativeWinOcclusion`（少了它窗口被判成遮挡不渲染）
+- 某岗位方案 `greet_count` 是空的 → 补成 `default_greet_count`
+- `temp_dir`（简历临时目录）不存在 → 建出来
+
+**提醒（照跑，但要说出来）**
+- `restart_when_nodes < 1000`（演练残留，正常 6000）
+- `risk_pause_seconds` / `risk_check_every` / `client_max_age_min` / `greet_interval_*` / `rebuild_after_scrolls` 越界
+- `risk_visual=False`（视觉风控检测关了）
+- 某岗位方案没有 `filter`（相当于不筛就海打）
+- `elements_file` 不在这台机器上了（会退回内置元素表，识别率可能变差）
+- `notify.enabled=true` 但 `webhook_url` 空（风控/到量提醒发不出去）
+- `manual_mode` / `filter_manual` 开着（筛选是人自己设的）
+- 岗位名单里的名字跟方案名对不上
+
+### ② 岗位方案（`check_plans`）
+用**真实接口** `GreetConfig.profile_for()` 查这一批要跑的每个岗位
+（它的三级语义：人手写方案 → 固定岗位库 `postlib` → `"*"`/`"默认"` 兜底键）。
+
+**拿不到方案 = 致命**：`_rules_for_post` 拿不到就「按全局配置走」，
+全局词表是 QE 那套（CQE/PQE/DQE/…）—— 拿它去打别的岗位，等于打错岗位。
+
+> 踩过的坑：原本想加一条「必要词必须在词表里」的规则，**差点写错**。
+> `keywords_must` 是跟**候选人的文本**比（`keyword.judge(text, must, bonus, ...)`），
+> 不是跟词表比 —— 「注塑采购工程师」必要词写「采购」而词表里没有「采购」，
+> 这本身是正常的（候选人简介里有「采购」就命中）。这条规则已去掉。
+
+### ③ 机器（`check_machine`）
+分辨率 + DPI，跟基线 `machine_profile.json` 比；变了就提醒
+（那 10 条基准坐标是按「铺满整屏」标定的，换机器/换分辨率就可能点空）。
+
+### ④ 客户端（`check_client`）
+- 进程数（`boss-zhipin.exe` / `boss-zhipin-daemon.exe`）
+- **主窗口判定**：有渲染子窗 + 尺寸 ≥600x400 + 标题带 BOSS
+  - ⚠️ 客户端还有两个 48x39 的小窗标题也带「BOSS直聘」（下拉框/浮层）。
+    不按尺寸过滤会把它们当成第二只客户端（第一版就误报了「3 只主窗」）。
+- 最小化 → 用 `winfix.restore_boss_window()` 还原（Chromium 不渲染，界面读不出来）
+- **空壳窗**：没有渲染子窗 + 尺寸 ≥200x120 —— 这就是用户看到的「白色 boss 端」，
+  跑批时交给字节码自带的 `dismiss_boss_ghost_windows()` 收掉（SW_HIDE，可逆）
+
+## 三、装法
+
+装在 `GreetRunner.run` 上 —— **GUI 和命令行最后都是调 `runner.run()`**
+（GUI 三处：`boss_greet_app.py` 的 5474 / 11184 / 11608；命令行：`greet_job.main` → `runner.run()`），
+所以装一处两边都覆盖。
+
+致命项 → 抛 `PreflightError("开跑前体检没过：…")`，
+GUI 那边显示「运行异常：开跑前体检没过：…」，命令行那边直接退出码 2。
+
+### 3.1 装配收成一处：`rpa_replica\bootstrap.py`
+
+原来 `winfix` 和 `preflight` 各自 `install()`，两个入口各写一遍装配代码 ——
+再加补丁（年龄滑杆加固、坐标自标定）就得改两处，容易漏、也容易装两次。
+
+现在：
+
+```python
+# rpa_replica/bootstrap.py
+PATCHES = ("winfix", "preflight")
+
+def wrap_method(cls, name, factory, flag, log=print):
+    """把类上的一个方法包一层（幂等）。"""
+
+def install_all(log=print):
+    """把所有补丁装上，返回 [(名字, 这次是否装上), ...]。"""
+```
+
+- 两个入口都只调 `bootstrap.install_all(log=print)`，以后加补丁只改 `PATCHES` 一处
+- `wrap_method` 统一了「抓原方法 → 包一层 → 打幂等标记」这套样板
+- 一个补丁装不上**不影响别的补丁**（各自 try/except），也不会挡住程序启动
+
+### 3.2 接线
+
+- `boot.pyw`（桌面入口）：`bootstrap.install_all(log=print)`
+- `probe\run_greet.py`（命令行）：装上之后再**显式跑一遍**并打到控制台，
+  且用 `strict=True` —— 趁客户端还没被清场，先把话说明白再退。
+
+## 四、测试
+
+| 文件 | 内容 | 结果 |
+|---|---|---|
+| `probe\preflight_test.py` | 干净配置 / 真配置副本 / 13 条造错逐条验规则 | **21 通过 / 0 失败** |
+| `probe\verify_hooks.py` | 用桩替掉批次，验钩子：正常放行 / 致命拦住 / 只提醒不拦 / 装配幂等 | **15 通过 / 0 失败** |
+| `probe\smoke_boot.py` | 模拟 boot.pyw 全链路（补丁 → 挂载 → 加载 app 模块 → 体检） | **全部通过** |
+
+`verify_hooks.py` 验的几件事：
+1. 正常路径 → 体检通过后**确实交给了原函数**（桩被调一次）
+2. 致命路径（岗位没方案）→ 抛 `PreflightError`，**桩一次都没被调**
+3. 配置层致命项 → 同样拦住
+4. 只有提醒 → 照常开跑（提醒不拦人）
+5. 装配幂等 → 重复装返回 False
+
+`smoke_boot.py` 最后一步把 app 模块以「普通模块」加载（不是 `__main__`），
+这样它的 `main()` 不会弹窗 —— **不打扰用户正在用的电脑**。
+
+## 五、本轮顺手查出来的东西（都已处理或已记录）
+
+| 发现 | 处理 |
+|---|---|
+| 屏幕其实是 **1920x1080 / DPI 96**（不是之前记的 2560x1600@150%） | 基线写进 `machine_profile.json`；坐标基准对得上 |
+| BOSS 主窗现在 **1280x808，没铺满屏** | 字节码启动时会 `ensure_maximized`；体检里如实报出来 |
+| 客户端有 **1 只空壳窗**（1440x756，无渲染子窗）=「白色 boss 端」 | 体检认出来；跑批时由字节码的 `dismiss_boss_ghost_windows` 收 |
+| `SQA电子料工程师`、`光学工艺工程师` 的 `greet_count` 是空的 | 已补成 50，备份 `config.json.bak_20261119_145821` |
+| `QE成品工程师` 打 51 次（默认 50） | 保留（像是手动改的），体检里如实报出来 |
+| `elements_file` 指向 `C:\Users\Administrator\Documents\deepseek-harness\...`，**这台机器上没有** | 会退回内置元素表，识别率可能变差 —— 提醒 |
+| `notify.enabled=true` 但 `webhook_url` 空 | 风控/到量的企微提醒发不出去 —— 提醒 |
+| `runtime.resume_dir`（`Desktop\temp`）不存在 | 体检会建（`AppConfig.validate()` 也报了这条） |
+
+> 运行环境的坑：这台机器的**系统 `python` 是 3.14**，导不进 3.10 的字节码
+> （`bad magic number`）。程序跑在 **`D:\Python310\python.exe`**（桌面快捷方式指向
+> `D:\Python310\pythonw.exe`）。所有验证脚本都得用 3.10 跑。
+
+## 六、还没做的
+
+1. **实机验证年龄加固版**（见 20261119-01）—— 要机器空闲，不能抢用户的鼠标
+2. **实机演练 `_rehome_after_revive`**（带 winfix 补丁），确认重启后能扶回岗位+筛选
+3. **PyInstaller 重打包** —— 现在 exe 里仍是旧版（没有 uia 修复 / 年龄加固 / winfix / preflight）
+4. 坐标自标定：屏幕尺寸跟基线一致，但 `DEFAULT_COORDS` 那 10 个坐标是硬编码的，
+   换机器仍要重标。体检只能**报警**，不能自愈。

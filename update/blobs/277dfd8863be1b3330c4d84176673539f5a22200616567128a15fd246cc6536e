@@ -1,0 +1,169 @@
+# -*- coding: utf-8 -*-
+"""navtimeout.py —— 顶部岗位名核对加硬超时，堵死第 28 步 306 秒挂死（2026-12-11）。
+
+现场
+====
+12-11 两批日志：切岗后第 28 步「点完了，核对顶部岗位名」停 306 秒零推进。
+反汇编核对：
+  · `_switch_post` 点完就写 step 28 并返回 True；
+  · `select_post` 随后 `_wait_post_identity(timeout=8.0)`，循环调
+    `_post_identity` → `loc.current_post_name()` → `post_selector()` →
+    `_text_pairs()`（整棵 UIA 子树读名字）；
+  · UIA/COM 在客户端卡住时可以整分钟不返回；postguard 的 90 秒看门狗只会
+    发 ESC，**没法中止已经发出的 COM 读** —— 8 秒的核对被拖成 306 秒。
+  · `_post_identity` 自己只把「异常」当读不到，识别不了「没回来」。
+
+做法（只限只读核对，不碰导航、点击、筛选）
+==========================================
+包 `GreetRunner._post_identity`：整次核对放进守护线程（线程内 `uia.co_initialize`
+切 STA，和 backhome 的有界读字同一套），`BOSS_NAVIO_ID_SEC`（默认 3 秒）没回来
+就按 frozen 原本的「读不到」返回 `("unknown", "")`，走「读不到顶部岗位名 →
+照常跑」分支。同一时刻最多一个未完成探测，不积累线程；超时日志按 3 次/60 秒
+节流，不刷屏。没超时的时候返回值与原来完全一致。
+不改 `_switch_post` / `select_post` / 看门狗 / 点击节奏 / 筛选 / 词表 / 阈值 /
+登录态；探测线程只读。
+
+开关 / 回滚：BOSS_NAVIO=0；超时秒数 BOSS_NAVIO_ID_SEC。
+删 bootstrap.PATCHES 里的 "navtimeout"。
+"""
+import os
+import threading
+import time
+
+from . import patchutil as pu
+
+MARK = "[导航超时]"
+STATE = {"probes": 0, "timeouts": 0, "last_log": 0.0}
+_SLOT = {"t": None, "t0": 0.0}
+_TIMEOUT = object()
+
+
+def _on():
+    return pu.env_on("BOSS_NAVIO", True)
+
+
+def _secs():
+    try:
+        v = float(str(os.environ.get("BOSS_NAVIO_ID_SEC", "")).strip())
+    except Exception:
+        return 3.0
+    return v if v >= 1.0 else 1.0
+
+
+def _say(level, msg, *a):
+    lg = None
+    try:
+        from . import boss_greet as bg
+        lg = getattr(bg, "log", None)
+    except Exception:
+        pass
+    fn = getattr(lg, level, None) if lg is not None else None
+    if not callable(fn):
+        fn = getattr(lg, "info", None) if lg is not None else None
+    if callable(fn):
+        try:
+            fn(msg % a if a else msg)
+            return
+        except Exception:
+            pass
+    try:
+        print(msg % a if a else msg)
+    except Exception:
+        pass
+
+
+def _thread_com():
+    try:
+        from . import uia
+        uia.co_initialize()
+        return uia
+    except Exception:
+        return None
+
+
+def _probe(fn, timeout):
+    """单槽有界调用：槽里还卡着就直接判超时，绝不再开第二条线程。"""
+    t = _SLOT.get("t")
+    if t is not None and t.is_alive():
+        left = timeout - (time.monotonic() - _SLOT.get("t0", 0.0))
+        if left <= 0:
+            return _TIMEOUT
+        t.join(left)
+        if t.is_alive():
+            return _TIMEOUT
+    box = {}
+
+    def target():
+        uia = _thread_com()
+        try:
+            box["v"] = fn()
+        except BaseException as exc:
+            box["e"] = exc
+        finally:
+            try:
+                if uia is not None:
+                    uia.co_uninitialize()
+            except Exception:
+                pass
+
+    th = threading.Thread(target=target, name="navio-identity", daemon=True)
+    _SLOT["t"] = th
+    _SLOT["t0"] = time.monotonic()
+    th.start()
+    th.join(timeout)
+    if th.is_alive():
+        return _TIMEOUT
+    _SLOT["t"] = None
+    if "e" in box:
+        raise box["e"]
+    return box.get("v")
+
+
+def _note_timeout():
+    STATE["timeouts"] += 1
+    now = time.time()
+    if STATE["timeouts"] <= 3 or now - STATE["last_log"] >= 60.0:
+        STATE["last_log"] = now
+        _say("warning",
+             "%s 顶部岗位名 %.0f 秒没读回来 —— 按「读不到」继续（不点、不重试、"
+             "不换客户端）；已超时 %d 次", MARK, _secs(), STATE["timeouts"])
+
+
+def install(log=print):
+    if not _on():
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        log("%s 装不上（不影响跑批）：%s" % (MARK, exc))
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        return False
+    orig = getattr(cls, "_post_identity", None)
+    if not callable(orig):
+        log("%s 找不到 _post_identity（版本对不上？），不装" % MARK)
+        return False
+    if getattr(orig, "_navtimeout", False):
+        return True
+
+    def _post_identity_bounded(self, *a, **kw):
+        STATE["probes"] += 1
+        try:
+            val = _probe(lambda: orig(self, *a, **kw), _secs())
+        except Exception as exc:
+            _say("debug", "%s 核对抛异常（按读不到）：%s", MARK, exc)
+            return ("unknown", "")
+        if val is _TIMEOUT:
+            _note_timeout()
+            return ("unknown", "")
+        return val
+
+    _post_identity_bounded.__name__ = "_post_identity"
+    _post_identity_bounded.__doc__ = getattr(orig, "__doc__", None)
+    _post_identity_bounded._navtimeout = True
+    _post_identity_bounded._inner = orig
+    cls._post_identity = _post_identity_bounded
+    _say("info", "%s 已装：顶部岗位名核对最多等 %.0f 秒；超时按「读不到」继续，"
+                 "不再让第 28 步挂几分钟", MARK, _secs())
+    return True

@@ -1,0 +1,120 @@
+# 修复记录 20261109-19：复用已经开着的客户端 + 冷启动宽限（不许再「又打开一个 BOSS」）
+
+版本：2.9.22 → **2.9.23**
+日期：2026-11-09
+动手前已读：修复记录-20261108-16/17/18。
+
+## 一、起因
+
+用户：「点打招呼，我打开了 boss，你都不检测又打开了一个 boss」。
+
+日志实锤（`logs/app-20261109.log`，12:12:50 那批）：
+
+```
+12:12:50 [01] taskkill /IM boss-zhipin.exe /F
+12:12:50 先停守护进程 boss-zhipin-daemon.exe
+12:12:51 [02] 启动 D:\ruanjian\boss\boss-zhipin\boss-zhipin.exe
+```
+
+用户手动开好的那只被杀了重开 —— 程序根本没去认「已经有一只在跑」。
+
+更早的 11:54 那批还多一层（同一份日志）：
+
+```
+11:54:44 [02] 启动 …boss-zhipin.exe
+11:55:05 客户端 UIA 树 15 秒内一直是空的（窗口 1380398）
+11:55:25 主窗口只读出 0 条文本（正常页面 136 条以上，可能渲染进程半死）
+11:55:45 客户端窗口 1380398 是空壳（标题空 / 子窗口 0 / UIA 文本 0），开始自救
+11:55:51 自愈第 2 级：给窗口发 F5
+11:56:04 自愈第 3 级：杀掉 6 个没有窗口的渲染进程
+11:56:39 自愈第 4 级：整进程重启
+```
+
+拉起 21 秒就判「空壳」，接着 F5 → 杀渲染 → 整只重开。对照 12:12 同一份
+exe：12:12:51 启动、12:13:12「窗口 3213832 界面文本 113 条」——**21 秒
+真页面窗口就建出来了**，只是当时挑中的 655982 是同一进程里的空壳窗。
+冷启动慢的时候要一两分钟，15 秒这把尺子量不出来。
+
+## 二、根因（两条，都在引擎侧）
+
+1. **`greet.restart_client=true` 是无条件杀+重开**（`ensure_boss` /
+   `ensure_client_ready`）：只要开着就 taskkill，从不判断「这只读不读得出
+   界面、是不是同一份安装」。用户看到的就是「我开的那只被关了、又开一只」。
+2. **新拉起的客户端 15 秒判空壳**：`wait_ready(15)` + `_text_count` 一读不到
+   就进四级自愈；冷启动/建树期间 F5、杀渲染、整只重开全是自伤，每一次重开
+   在用户眼里都是一只新的 BOSS。
+
+## 三、改动
+
+### 3.1 复用已经开着的客户端（`rpa_replica/boss_greet.py`）
+
+- 新增 `_running_main_exe(cfg)`：从活进程里取**主进程** exe 路径（跳过
+  `--type=` 的渲染/GPU 子进程）。
+- 新增 `adopt_running_client(cfg, timeout=10.0)`：三个条件全满足才复用，返回 hwnd：
+  ① 有主进程在跑；② 它的 exe 跟 `greet.boss_exe` **是同一份**（另一份安装
+  不复用 —— 桌面快捷方式指向旧目录、`C:\Program Files` 的 1.7.5 都不算）；
+  ③ `find_readable_boss_window` 读得出字（≥ 8 条）。
+- `GreetRunner.ensure_boss()`：`restart_client=true` 时**先认再杀**；认到了就
+  `[01] 客户端已在运行且界面可读：复用，不重开`，跳过 taskkill 和启动，
+  直接用这个 hwnd 往下走。
+- `ensure_client_ready()`（一键准备 / 开跑前检查共用入口）：同样先认，认到
+  直接返回 `(hwnd, started=False)`，不调 `launch_client`。
+- 设置页 `restart_client` 的说明同步改成「客户端没开、或界面读不出来时才杀
+  掉重开；已经开着又读得出来的直接复用」。
+
+### 3.2 冷启动宽限（`COLD_START_GRACE_SECS = 90`）
+
+`_revive_client` 在第 1 级（摆正 + 戳树）之后、F5 之前加一道闸：客户端进程
+启动不到 90 秒时**只等不折腾** —— 每 2 秒戳一次树，读出 ≥ 8 条就返回成功；
+等满宽限还读不出字就返回 False，**不发 F5、不杀渲染进程、不整只重开**，留给
+下一轮看门狗。年龄只认正值（`_client_age_min() > 0`）：-1 = 读不到、0 = 时钟
+被改过，都当「不知道」，不拿宽限拖住真病。
+
+### 3.3 环境修复：桌面快捷方式指错了副本
+
+`C:\Users\Administrator\Desktop\BOSS直聘.lnk` 原来指向
+`D:\ruanjian\boss\boss-zhipin.badstate-20261109_0926\boss-zhipin.exe`
+（**没打保版本补丁**的那份 1.7.4，启动就会重新触发 1.7.5 更新），
+`C:\Users\Public\Desktop\BOSS直聘.lnk` 指向 `C:\Program Files\boss-zhipin`
+（1.7.5）。两个图标同名，点哪个都不对。
+
+已把两个都改指 `D:\ruanjian\boss\boss-zhipin\boss-zhipin.exe`，参数带上
+`--force-renderer-accessibility --disable-features=CalculateNativeWinOcclusion`，
+工作目录同步。原文件备份：
+
+- `BOSS直聘.lnk.bak_v2923_20261109_122734`（用户桌面）
+- `BOSS直聘.lnk.bak_v2923_20261109_122734`（公共桌面）
+
+## 四、验证
+
+| 项 | 结果 |
+|---|---|
+| `tests/test_v2923_adopt_running_client.py` | 15 passed（子进程过滤 / 无进程 / 另一份安装不复用 / 读不出不复用 / 复用不杀不启 / 读不出照旧重开 / 冷启动只等不折腾 / 老客户端照走阶梯 / 两处接线顺序） |
+| 全套件（bump 后终跑） | **3114 passed / 0 failed**（390.4 s；基线 3099 + 新增 15） |
+| 活体验证 | `adopt_running_client` 对正在跑的 pid 21324 / hwnd 3213832 返回 `3213832`；`_running_main_exe` 返回 `D:\ruanjian\boss\boss-zhipin\boss-zhipin.exe`（与 config 同一份） |
+| brand / _part1 / version_info / 使用说明 | 2.9.23（`filevers`/`prodvers` 数字元组同步改，否则 test_branding 红） |
+| exe | 37,948,955 B / **2.9.23.0** / sha256 `4D0DABD0C71838B932CC3C0983B246632EB93F766298343090FC7DBD952F3683` |
+| 安装包 | `BOSS招聘助手-安装程序.exe` 168,954,099 B（payload 里的 app exe 同哈希） |
+| 冷启动 | `tools/verify_package.py --expect 2.9.23` → 「BOSS 招聘助手 v2.9.23」、2.0 秒出窗、rc 0、无残留 |
+| 部署 | app 备份 `.bak_v2922_20261109_1237`；安装包同批备份；`config.json` 部署前后 sha256 全同（`2DBEF36A…`，一字节没动） |
+
+## 五、真机验收（用户下一轮）
+
+1. 先手动打开 BOSS（快捷方式已修好），再点「打招呼」：日志应出现
+   `客户端已在运行且界面可读：复用，不重开`，**不再有 `[01] taskkill`**，
+   任务管理器里 pid 不变。
+2. 把客户端关掉再点「打招呼」：仍应正常拉起一只（`[02] 启动 …`），
+   且 90 秒内不出现 F5 / 杀渲染 / 整进程重启。
+3. 用 `C:\Program Files\boss-zhipin` 的 1.7.5 开着时点「打招呼」：应打印
+   「在跑的客户端是另一份安装…不复用」并按配置重开 1.7.4 —— 这是预期行为，
+   不是 bug。
+
+## 六、风险 / 未做
+
+- 复用的前提是「同一份 exe + 界面读得出字」。如果用户那只客户端是**不带**
+  `--force-renderer-accessibility` 启动的，`find_readable_boss_window` 会先戳
+  树（`wake_a11y`）再判；戳不回来就按读不出处理，走原来的杀+重开。快捷方式
+  已带参数，正常路径不会走到这里。
+- 冷启动宽限按「进程年龄」算；如果系统时钟被往回改，`_client_age_min()` 会
+  返回 0，此时按「不知道」处理（不启用宽限），行为回到旧版。
+- 1.7.5 兼容性测试仍押后（`tools/boss_client_switch.ps1 -Target 1.7.5`）。

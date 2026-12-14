@@ -1,0 +1,208 @@
+# -*- coding: utf-8 -*-
+"""inputfix.py —— 合成渲染客户端上的筛选点击投递（2026-12-13）。
+
+现场
+----
+2026-12-13 实机（Chromium 新窗口架构，2K/150%，窗口位于屏幕原点）：
+
+  · `filter_ui.click` 冻结实现是把 WM_LBUTTONDOWN/UP **PostMessage** 给渲染子窗
+    `Chrome_RenderWidgetHostHWND`（旧架构下客户区 1920x1040 与屏幕 1:1，锁屏可用）；
+  · 新架构下渲染子窗挂在 0x0 隐藏顶层窗下（hwnd=1967912），页面经
+    `Intermediate D3D Window` 合成显示；**PostMessage 到它（或到可见主窗）
+    一律不产生点击**——实测连续三次点击专业「舞蹈类」，界面毫无变化；
+  · 同一坐标用真鼠标（SetCursorPos + mouse_event）点「筛选」徽标，抽屉立即关闭；
+  · 实测 **SendMessage 到可见主窗**（Chrome_WidgetWin_0，坐标用客户区坐标）
+    也能生效：点徽标后 `drawer_open` 由 True 变 False —— 不需要前台焦点、
+    不移动操作者鼠标，而且同步返回。
+
+这个补丁做什么
+--------------
+  · 只在**合成渲染**客户端（rootfind.resolve 认成 composited）上生效：
+    把 `filter_ui.click(x, y, hwnd, delay)` 改成
+    `SendMessage(main, WM_MOUSEMOVE/LBUTTONDOWN/LBUTTONUP)`，
+    坐标从 UIA 的屏幕坐标换算成主窗客户区坐标（ClientToScreen(0,0)）；
+  · 老客户端（渲染子窗正常挂在主窗下、PostMessage 有效）**一个字节不改**；
+  · 坐标换算失败 / 拿不到主窗 → 退回原函数，绝不乱点；
+  · 不移动鼠标、不抢前台、不改窗口、不碰登录态/验证码、不改词条/阈值/次数。
+
+闸门与回滚
+----------
+  · `BOSS_INPUTFIX=0` 整个不装；删 `bootstrap.PATCHES` 里的 "inputfix" 同效。
+"""
+import ctypes
+import time
+from ctypes import wintypes
+
+from . import patchutil as pu
+
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+WM_MOUSEWHEEL = 0x020A
+MK_LBUTTON = 0x0001
+WHEEL_DELTA = 0x0078
+
+STATE = {
+    "calls": 0,
+    "send": 0,          # 走 SendMessage 主窗的次数
+    "orig": 0,          # 老客户端走原函数的次数
+    "fail": 0,          # 拿不到主窗/合成判据 → 退回原函数
+    "scrolls": 0,
+    "scroll_send": 0,
+    "said": 0,
+    "last": "",
+}
+
+_LOG = [None]
+
+
+def _say(msg, *a):
+    pu.say(_LOG[0], msg, *a)
+
+
+def _on(name, default=True):
+    return pu.env_on(name, default)
+
+
+def _u32():
+    return ctypes.WinDLL("user32", use_last_error=True)
+
+
+def _client_origin(hwnd):
+    """主窗客户区左上角的屏幕坐标。"""
+    pt = wintypes.POINT(0, 0)
+    if _u32().ClientToScreen(wintypes.HWND(int(hwnd)), ctypes.byref(pt)):
+        return int(pt.x), int(pt.y)
+    return None
+
+
+def _composited(main, kid):
+    try:
+        from . import rootfind as rf
+        if kid:
+            return bool(rf._composited(kid, main))
+        info = rf.resolve(main)
+        return bool(info.get("composited"))
+    except Exception:
+        return False
+
+
+def _send_click(main, x, y, delay=0.045):
+    ox, oy = _client_origin(main)
+    lx = int(x) - ox
+    ly = int(y) - oy
+    lp = ((ly & 0xFFFF) << 16) | (lx & 0xFFFF)
+    u = _u32()
+    h = wintypes.HWND(int(main))
+    u.SendMessageW(h, WM_MOUSEMOVE, 0, lp)
+    time.sleep(delay)
+    u.SendMessageW(h, WM_LBUTTONDOWN, MK_LBUTTON, lp)
+    time.sleep(delay)
+    u.SendMessageW(h, WM_LBUTTONUP, 0, lp)
+
+
+def _wrap_click(fu, log):
+    orig = getattr(fu, "click", None)
+    if not callable(orig) or getattr(orig, "_inputfix", False):
+        return False
+
+    def click(x, y, hwnd=None, delay=0.045):
+        STATE["calls"] += 1
+        try:
+            main = int(fu.find_main() or 0)
+        except Exception:
+            main = 0
+        kid = 0
+        try:
+            kid = int(hwnd or 0)
+        except Exception:
+            kid = 0
+        if main and _composited(main, kid):
+            try:
+                _send_click(main, x, y, delay)
+                STATE["send"] += 1
+                STATE["last"] = "SendMessage main=%s (%s,%s)" % (main, x, y)
+                if STATE["said"] < 3:
+                    STATE["said"] += 1
+                    _say("[筛选点击] 合成渲染客户端：PostMessage 点击无效（实测点不动），"
+                         "改投 SendMessage 到可见主窗 hwnd=%s，客户区坐标 (%.0f,%.0f)。"
+                         % (main, x, y))
+                return None
+            except Exception as exc:
+                STATE["fail"] += 1
+                _say("[筛选点击] SendMessage 投递失败（%r），退回原函数。" % (exc,))
+        STATE["orig"] += 1
+        return orig(x, y, hwnd, delay)
+
+    click.__name__ = getattr(orig, "__name__", "click")
+    click.__doc__ = getattr(orig, "__doc__", None)
+    click._inputfix = True
+    fu.click = click
+    return True
+
+
+def _wrap_scroll(fu, log):
+    orig = getattr(fu, "scroll", None)
+    if not callable(orig) or getattr(orig, "_inputfix", False):
+        return False
+
+    def scroll(main=None, notches=4, delay=0.3):
+        STATE["scrolls"] += 1
+        try:
+            m = int(main or fu.find_main() or 0)
+        except Exception:
+            m = 0
+        if m and _composited(m, 0):
+            try:
+                pt = fu._drawer_point(m)
+                if not pt:
+                    return False
+                x, y = int(pt[0]), int(pt[1])
+                lp = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
+                delta = -WHEEL_DELTA if int(notches) > 0 else WHEEL_DELTA
+                wp = (delta & 0xFFFF) << 16
+                u = _u32()
+                h = wintypes.HWND(m)
+                for _ in range(max(1, abs(int(notches)))):
+                    u.SendMessageW(h, WM_MOUSEWHEEL, wp, lp)
+                    time.sleep(delay)
+                time.sleep(0.25)
+                STATE["scroll_send"] += 1
+                return True
+            except Exception as exc:
+                STATE["fail"] += 1
+                _say("[筛选点击] SendMessage 滚轮失败（%r），退回原函数。" % (exc,))
+        STATE["orig"] += 1
+        return orig(main, notches, delay)
+
+    scroll.__name__ = getattr(orig, "__name__", "scroll")
+    scroll.__doc__ = getattr(orig, "__doc__", None)
+    scroll._inputfix = True
+    fu.scroll = scroll
+    return True
+
+
+def install(log=None):
+    _LOG[0] = log
+    if not _on("BOSS_INPUTFIX", True):
+        _say("[筛选点击] BOSS_INPUTFIX=0，不装")
+        return False
+    try:
+        from . import filter_ui as fu
+    except Exception as exc:
+        _say("[筛选点击] filter_ui 导入失败，不装：%r" % (exc,))
+        return False
+    if getattr(fu, "_inputfix", False):
+        return False
+    done = []
+    if _wrap_click(fu, log):
+        done.append("filter_ui.click")
+    if _wrap_scroll(fu, log):
+        done.append("filter_ui.scroll")
+    if not done:
+        return False
+    fu._inputfix = True
+    _say("[筛选点击] 已装：%s —— 合成渲染客户端（PostMessage 实测无效）"
+         "改用 SendMessage 投递到可见主窗；老客户端原样。"
+         "BOSS_INPUTFIX=0 可关。" % "、".join(done))
+    return True

@@ -1,0 +1,515 @@
+# -*- coding: utf-8 -*-
+"""clickverify.py —— 点击/滚屏后的「读完整性门」（2026-12-06 实机确证，v3）。
+
+现场一：点击生效后树会塌
+------------------------
+`probe\\_live_occlguard_strict.py`（2560×1600 / LOGPIRERLSX=144，BOSS 主窗 4986136）
+把点击后的 UIA 树连读 12 秒，量出**第二个根因**：
+
+  · 不提 topmost（被 ZCode 21172068 完全遮挡）：点完 12 秒**全程 nodes=6** —— 真废。
+  · 提 topmost 后点击**生效**，但树不是立刻好的：
+
+        点「互动」  0.64s→46 节点 … 3.13s→49 节点 … 3.82s 首次命中 … 4.77s 才回到 324
+        点「数据」  0.69s→46 节点 … 1.29s 首次命中 … 2.15s 才回到 161
+
+现场二：点完立刻读卡片会被**截断**
+----------------------------------
+`probe\\_live_truncation.py` 连跑 8 轮「最新 ↔ 推荐」页签切换，点完**立刻**读
+`card_items()`、等树活过来**再**读一次：**8/8 轮都是 12 张 vs 27 张，每轮少 15 张
+= 丢 55.6%**。这就是操作者说的「打招呼数量对不上」的根。
+
+现场三：增长曲线是「平台期 → 一步跳变」，v1/v2 的判据都死在平台上
+--------------------------------------------------------------------
+`probe\\_live_card_timeline.py` 每轮点一次页签后尽量密地采样 9 秒：
+
+  A 趟（card_items 数量）—— 12 一直保持 1.4~1.9 秒，然后**一步**跳到 27：
+        R1A  12 ×25 次采样(0.00→1.55s) → 1.64s 跳到 27
+        R2A  12 ×25 次采样(0.00→1.88s) → 1.93s 跳到 27
+        R3A  12 ×20 次采样(0.00→1.43s) → 1.53s 跳到 27
+
+    所以**任何「连续 N 次数量不变」的判据在平台期必然误判**：
+      · v1「读到空才重读」—— 实机 18 次读一次都没触发（失败模式是截断不是空）。
+      · v2「连续 2 次数量不变」—— 实机 4/4 轮仍返回 12 张，0.7s 就误判稳定。
+
+  B 趟（list_fingerprint）—— 这才是干净信号，窗口期它是 **0**：
+        R1B  0 (0.00→1.49s) → 1.61s 跳到 6
+        R2B  6(陈旧) → 0 (0.64→1.89s) → 1.97s 跳到 5
+        R3B  5(陈旧) → 0 (0.41→1.54s) → 1.63s 跳到 6
+
+    `list_fingerprint` 带 `_rect_visible` + 宽>=400 过滤 —— **那 12 张是骨架占位
+    元素（不可见），所以指纹为空**。指纹归零 = 列表还没渲染出来。
+
+  ⚠ 两个坑：
+    1. 点击后头 0.2~0.64s 指纹还是**上一页的陈旧值**（R2B 0.00s=6、R3B 0.00/0.21s=5），
+       所以光靠「非空 + 两次一致」会采到陈旧值 —— **必须先熬过最小停留时间**。
+    2. 冻结字节码自带 `GreetRunner._wait_list_ready`（等「list_fingerprint 连续两次
+       一致 + greet_buttons 非空」，间隔 0.4s、超时 15s），但它只在「开始点」那一下调，
+       页签切换/换页之后的截断它管不着。**本探针没能实机验证它** ——
+       `greet_buttons()` 要 cfg 里的 `greet_btn` 定位信息，`BossLocator(None, main)`
+       没有，全程抛异常（探针里记成 -1）。所以不声称它有效，本补丁自己实现同一判据。
+
+这个补丁做什么
+--------------
+  ① 包 `filter_ui.click`（装在 `occlguard` **外层**，所以每一次点击都看得见）：
+     记下点击时刻，并**作废 `pagename` 的 2 秒页面身份缓存**。O(1)，不额外读树。
+  ② 包 `filter_ui.scroll`：滚屏同样会重拉内容，所以滚屏也开同一个窗口
+     （但**不作废**页面身份缓存 —— 滚屏不换页，省一次重读）。
+     ⚠ 注意 `filter_ui.scroll(main, notches, delay)` 是**在筛选抽屉上滚滚轮**，
+     候选人列表的滚屏走 PageDown/PageUp 那条路，**目前不在本门里**（已知缺口）。
+  ③ 包 `BossLocator.card_items`：窗口期内**先等 `list_fingerprint()` 非空且连续
+     `STABLE` 次不变**（且距离点击至少 `DWELL` 秒，跳过陈旧读窗口），再读一次卡片。
+     窗口外原样透传（热路径零额外开销）。
+  ④ 包 `pagename.page_id`：窗口期内**先等树活过来**（`treealive._nodes >= 阈值`）
+     再读页面身份；读不到一律 fail-open。实测对照 2/3 误判 `list_nofilter`
+     （=「筛选不见了」），装了门 3/3 正确。
+  ⑤ 窗口结束、指纹仍是 0 且树确实塌着 → 交给 `detachfix.attempt()`，
+     **每次点击只给一次额度**（不循环抖动）。
+
+不做的事
+--------
+**不点界面、不发任何鼠标/键盘输入、不移动光标、不抢前台、不锁屏、不杀进程、
+不自己拉客户端、不碰登录态/验证码、不改词表/阈值/次数/节奏。**
+本补丁只**读**树和**等**树；点击仍然只有 `filter_ui.click` 那一条路。
+它**不做点击重试** —— 通用层不知道「点完该变成哪一页」，重试留给知道期望的
+导航补丁（`uinav` / `navback` / `recyclegate`），免得把「本来就该不变」的点
+（比如重复点同一个页签）点成死循环。
+
+关于「阈值」：本补丁**没有**动任何业务阈值（`keywords_must`、匹配分、次数上限、
+节奏参数一个都没碰）。`DWELL` / `STABLE` / `WINDOW` / `GAP` / `MIN_NODES` 是
+**读完整性**参数，只决定「什么时候才允许把一份卡片列表交给上层」，全部 env 可调、
+可单独关。
+
+代价（实测量到的）
+------------------
+窗口内被门管住的每一次 `card_items()`，最早也要 `DWELL + GAP + 一次指纹读` ≈ 1.0 秒
+才放行。**这一条只对「刚点过东西之后的读」生效**；窗口外的读零额外开销。
+600 招呼跑下来到底多花多少，取决于「打招呼那一下点击会不会让指纹归零」——
+**这一点没有实测**（不跑真实打招呼），属于已知未验证项。
+
+2026-12-06 补一条实测：同一个点击窗口里**第二次**被门管住的读也在重熬
+`DWELL + ≥2 次指纹`（刷新链第三轮实测：换页签时 `_faces`（内部走 card_items）
+和 `_cards` 各付了一次门，第二次纯白付）。现在改成「同一个窗口里就绪只等一次」，
+第二次起只做**一遍**便宜指纹复核（≈0.35s），指纹又归零（列表又重渲染了）
+才老老实实重等。`BOSS_CLICKVERIFY_REUSE=0` 退回老行为（每次都重熬）。
+
+闸门与回滚
+----------
+  · `BOSS_CLICKVERIFY=0` 整个不装；删 `bootstrap.PATCHES` 里的 "clickverify" 同效。
+  · `BOSS_CLICKVERIFY_WINDOW=<秒>` 读完整性窗口（默认 6.0；实测最长恢复 3.73s）。
+  · `BOSS_CLICKVERIFY_DWELL=<秒>` 点击后最小停留（默认 0.7；实测陈旧读窗口最长 0.64s）。
+  · `BOSS_CLICKVERIFY_GAP=<秒>` 轮询间隔（默认 0.25）。
+  · `BOSS_CLICKVERIFY_STABLE=<n>` 指纹连续几次不变才算就绪（默认 2）。
+  · `BOSS_CLICKVERIFY_CARDS=0` 不门 `card_items`。
+  · `BOSS_CLICKVERIFY_PAGE=0` 不门 `page_id`。
+  · `BOSS_CLICKVERIFY_SCROLL=0` 滚屏不开窗口。
+  · `BOSS_CLICKVERIFY_HEAL=0` 塌树不交给 `detachfix`。
+  · `BOSS_CLICKVERIFY_MIN_NODES=<n>` 判「树活着」的节点数阈值（默认 60）。
+  · `BOSS_CLICKVERIFY_REUSE=0` 同一个点击窗口里每次读都重熬 DWELL（2026-12-06 之前的行为）。
+"""
+import time
+
+from . import patchutil as pu
+
+WINDOW = 6.0
+DWELL = 0.7
+GAP = 0.25
+STABLE = 2
+MIN_NODES = 60
+
+STATE = {
+    "clicks": 0,             # 记到几次点击
+    "scrolls": 0,            # 记到几次滚屏
+    "voided": 0,             # 作废页面身份缓存几次
+    "card_calls": 0,         # card_items 被调几次
+    "card_gated": 0,         # 其中落在窗口内、被门管住的次数
+    "card_fp0": 0,           # 门里第一次读指纹就是 0（=列表没渲染）的次数
+    "card_ready": 0,         # 等到就绪才放行的次数
+    "card_timeout": 0,       # 窗口结束都没等到就绪的次数
+    "card_ready_reuse": 0,   # 同一个点击窗口里复用「已就绪」（只做一遍指纹复核）的次数
+    "card_wait_s": 0.0,      # 在 card_items 门里一共等了多久
+    "card_n": 0,             # 放行时返回的卡片数（合计）
+    "page_calls": 0,         # page_id 被调几次
+    "page_waited": 0,        # page_id 门里等过树几次
+    "page_wait_s": 0.0,      # 在 page_id 门里一共等了多久
+    "heals": 0,              # 交给 detachfix 几次
+    "heal_ok": 0,            # detachfix 修回几次
+    "errors": 0,
+    "last_click_t": 0.0,
+    "last_why": "",
+}
+
+_LOG = [None]
+_LAST = [0.0]                # 最近一次点击/滚屏时刻
+_HEALED_FOR = [0.0]          # 已经为哪一次点击花掉 heal 额度
+_READY_OK = [0.0]            # 已经为哪一次点击（_LAST[0]）等到了就绪
+
+
+def _say(msg, *a):
+    pu.say(_LOG[0], msg, *a)
+
+
+def report():
+    return dict(STATE)
+
+
+def _on(name, default=True):
+    return pu.env_on(name, default)
+
+
+def _f(name, default):
+    try:
+        import os
+        v = float(os.environ.get(name) or default)
+        return v if v > 0 else default
+    except Exception:
+        return default
+
+
+def _window():
+    return _f("BOSS_CLICKVERIFY_WINDOW", WINDOW)
+
+
+def _dwell():
+    return _f("BOSS_CLICKVERIFY_DWELL", DWELL)
+
+
+def _gap():
+    return _f("BOSS_CLICKVERIFY_GAP", GAP)
+
+
+def _need():
+    return int(_f("BOSS_CLICKVERIFY_STABLE", STABLE))
+
+
+def _min_nodes():
+    return int(_f("BOSS_CLICKVERIFY_MIN_NODES", MIN_NODES))
+
+
+def _deadline():
+    return _LAST[0] + _window()
+
+
+def _in_window():
+    return _LAST[0] > 0 and time.time() < _deadline()
+
+
+def _alive(main):
+    """树是不是活的。读不到节点数一律当活的（fail-open，绝不因为自己瞎了拖慢机器）。"""
+    try:
+        from . import treealive as ta
+        n = ta._nodes(int(main or 0))
+        return n >= _min_nodes()
+    except Exception:
+        return True
+
+
+def _main_of():
+    try:
+        from . import filter_ui as fu
+        return int(fu.find_main() or 0)
+    except Exception:
+        return 0
+
+
+def _void_page_cache():
+    """把 pagename 的 2 秒页面身份缓存作废（它按 hwnd 缓存，页面换了就是陈旧的）。"""
+    try:
+        from . import pagename as pn
+        p = getattr(pn, "_PAGE", None)
+        if isinstance(p, dict):
+            p["t"] = 0.0
+            return True
+    except Exception:
+        STATE["errors"] += 1
+    return False
+
+
+def note_change(kind="click"):
+    """记一次界面变化：开读完整性窗口。点击还会作废页面身份缓存。"""
+    _LAST[0] = time.time()
+    if kind == "click":
+        STATE["clicks"] += 1
+        STATE["last_click_t"] = _LAST[0]
+        if _void_page_cache():
+            STATE["voided"] += 1
+    else:
+        STATE["scrolls"] += 1
+
+
+def note_click():
+    """记一次点击：开窗 + 作废页面身份缓存。"""
+    note_change("click")
+
+
+def _heal_once(why):
+    """窗口结束还塌 → 交给 detachfix，每次点击只给一次额度。"""
+    if not _on("BOSS_CLICKVERIFY_HEAL", True):
+        return False
+    if _HEALED_FOR[0] == _LAST[0]:
+        return False
+    _HEALED_FOR[0] = _LAST[0]
+    STATE["heals"] += 1
+    STATE["last_why"] = why
+    try:
+        from . import detachfix as df
+        main = _main_of()
+        ok, how = df.attempt(main, _LOG[0])
+        if ok:
+            STATE["heal_ok"] += 1
+        _say("[读完整性门] 窗口结束仍塌（%s）→ detachfix.attempt() %s %s"
+             % (why, ok, how))
+        return bool(ok)
+    except Exception as exc:
+        STATE["errors"] += 1
+        _say("[读完整性门] detachfix 抛 %r" % (exc,))
+        return False
+
+
+def _fp_len(loc):
+    """当前可见卡片指纹的长度。读不到返回 -1。"""
+    try:
+        return len(loc.list_fingerprint() or ())
+    except Exception:
+        return -1
+
+
+def _ready(loc):
+    """等列表真的渲染出来。
+
+    实测（B 趟）：点击后 `list_fingerprint()` 会**归零约 1.5 秒** —— 那 12 张
+    ListItem 是骨架占位元素（不可见），指纹为空；渲染完才跳回 5~6。
+    又：点击后头 0.2~0.64 秒指纹还是**上一页的陈旧值**，所以必须先熬过 DWELL。
+
+    返回 True = 就绪可以读卡片了；False = 窗口结束都没等到。
+
+    2026-12-06：同一个点击窗口里**就绪只等一次**。第二次起只做一遍便宜指纹复核
+    （指纹非空就算数），指纹又归零（列表又重渲染了）才重等。理由：换页签时
+    `_faces`（内部走 card_items）和 `_cards` 各付了一次「DWELL + ≥2 次指纹」，
+    第二次纯白付（刷新链第三轮实测）。窗口按上一次点击/滚屏算，再点一次就是
+    新窗口，缓存自然失效。`BOSS_CLICKVERIFY_REUSE=0` 退回每次都重熬。
+    """
+    if (_on("BOSS_CLICKVERIFY_REUSE", True) and _LAST[0] > 0
+            and _READY_OK[0] == _LAST[0]):
+        n = _fp_len(loc)
+        if n > 0:
+            STATE["card_ready_reuse"] = int(STATE.get("card_ready_reuse") or 0) + 1
+            return True
+        # 指纹又归零了（或读失败）→ 当没就绪，老老实实重等
+    gap = _gap()
+    need = _need()
+    dl = _deadline()
+    t0 = time.time()
+
+    # ① 先把陈旧读窗口熬过去（这期间读到什么都不采信）
+    dwell = _dwell()
+    while time.time() - t0 < dwell and time.time() < dl:
+        time.sleep(min(gap, max(0.01, dwell - (time.time() - t0))))
+
+    # ② 等指纹非空且连续 need 次不变
+    first = True
+    prev = None
+    streak = 0
+    while time.time() < dl:
+        n = _fp_len(loc)
+        if n < 0:
+            STATE["errors"] += 1
+            return False
+        if first:
+            first = False
+            if n == 0:
+                STATE["card_fp0"] += 1
+        if n == 0:
+            prev = None
+            streak = 0
+            time.sleep(gap)
+            continue
+        if prev == n:
+            streak += 1
+        else:
+            prev = n
+            streak = 1
+        if streak >= need:
+            _READY_OK[0] = _LAST[0]
+            return True
+        time.sleep(gap)
+    return False
+
+
+# ------------------------------------------------------------------ 挂点
+def _wrap_click(fu):
+    orig = getattr(fu, "click", None)
+    if not callable(orig) or getattr(orig, "_clickverify", False):
+        return False
+
+    def click(*a, **k):
+        note_click()
+        return orig(*a, **k)
+
+    click.__name__ = "click"
+    click.__doc__ = getattr(orig, "__doc__", None)
+    click._clickverify = True
+    fu.click = click
+    return True
+
+
+def _wrap_scroll(fu):
+    if not _on("BOSS_CLICKVERIFY_SCROLL", True):
+        return False
+    orig = getattr(fu, "scroll", None)
+    if not callable(orig) or getattr(orig, "_clickverify", False):
+        return False
+
+    def scroll(*a, **k):
+        note_change("scroll")
+        return orig(*a, **k)
+
+    scroll.__name__ = "scroll"
+    scroll.__doc__ = getattr(orig, "__doc__", None)
+    scroll._clickverify = True
+    fu.scroll = scroll
+    return True
+
+
+def _wrap_cards():
+    """BossLocator.card_items：窗口期内先等列表指纹就绪再读。"""
+    if not _on("BOSS_CLICKVERIFY_CARDS", True):
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception:
+        return False
+    cls = getattr(bg, "BossLocator", None)
+    if cls is None:
+        return False
+    orig = getattr(cls, "card_items", None)
+    if not callable(orig) or getattr(orig, "_clickverify", False):
+        return False
+
+    def card_items(self, *a, **k):
+        STATE["card_calls"] += 1
+        if not _in_window():
+            # 窗口外：热路径，原样透传，零额外开销
+            try:
+                out = orig(self, *a, **k)
+            except Exception:
+                STATE["errors"] += 1
+                raise
+            STATE["card_n"] += len(out or ())
+            return out
+
+        STATE["card_gated"] += 1
+        t0 = time.time()
+        ok = _ready(self)
+        STATE["card_wait_s"] += time.time() - t0
+        if ok:
+            STATE["card_ready"] += 1
+        else:
+            STATE["card_timeout"] += 1
+        try:
+            out = orig(self, *a, **k)
+        except Exception:
+            STATE["errors"] += 1
+            raise
+        STATE["card_n"] += len(out or ())
+        if not ok and not out:
+            # 窗口结束、列表还是空的：树确实塌着才交给 detachfix
+            main = _main_of()
+            if not _alive(main):
+                _heal_once("card_items 窗口结束仍空且树塌着")
+        return out
+
+    card_items.__name__ = "card_items"
+    card_items.__doc__ = getattr(orig, "__doc__", None)
+    card_items._clickverify = True
+    cls.card_items = card_items
+    return True
+
+
+def _wrap_page_id():
+    """pagename.page_id：窗口期内先等树活过来再读。"""
+    if not _on("BOSS_CLICKVERIFY_PAGE", True):
+        return False
+    try:
+        from . import pagename as pn
+    except Exception:
+        return False
+    orig = getattr(pn, "page_id", None)
+    if not callable(orig) or getattr(orig, "_clickverify", False):
+        return False
+
+    def page_id(main=None):
+        STATE["page_calls"] += 1
+        if not _in_window():
+            return orig(main)
+        t0 = time.time()
+        gap = _gap()
+        dl = _deadline()
+        main_i = 0
+        try:
+            main_i = int(main or 0) or _main_of()
+        except Exception:
+            main_i = 0
+        waited = False
+        while time.time() < dl and not _alive(main_i):
+            waited = True
+            time.sleep(gap)
+        if waited:
+            STATE["page_waited"] += 1
+            STATE["page_wait_s"] += time.time() - t0
+        return orig(main)
+
+    page_id.__name__ = "page_id"
+    page_id.__doc__ = getattr(orig, "__doc__", None)
+    page_id._clickverify = True
+    pn.page_id = page_id
+    # pagename 装的时候把 fu.page_id 直接指向了它自己的 page_id，这里一起换掉
+    try:
+        from . import filter_ui as fu
+        if getattr(fu, "page_id", None) is orig:
+            fu.page_id = page_id
+    except Exception:
+        STATE["errors"] += 1
+    return True
+
+
+def install(log=None):
+    """装补丁。开关关掉 / 找不到 filter_ui / 已经装过 → 返回 False。"""
+    _LOG[0] = log
+    if not _on("BOSS_CLICKVERIFY", True):
+        _say("[读完整性门] BOSS_CLICKVERIFY=0，不装")
+        return False
+    try:
+        from . import filter_ui as fu
+    except Exception as exc:
+        _say("[读完整性门] filter_ui 导入失败，不装：%r" % (exc,))
+        return False
+    if getattr(fu, "_clickverify", False):
+        return False
+
+    done = []
+    if _wrap_click(fu):
+        done.append("filter_ui.click")
+    if _wrap_scroll(fu):
+        done.append("filter_ui.scroll")
+    if _wrap_cards():
+        done.append("BossLocator.card_items")
+    if _wrap_page_id():
+        done.append("pagename.page_id")
+    if not done:
+        _say("[读完整性门] 什么都没挂上")
+        return False
+    fu._clickverify = True
+    _say("[读完整性门] 已装：%s —— 实测点击生效后列表是**分批渲染**的："
+         "8 轮「最新↔推荐」切换，点完立刻读 card_items() 只拿到 12 张、稳住 27 张，"
+         "**每轮少 15 张 = 丢 55.6%%**；增长曲线是「12 保持 1.4~1.9s → 一步跳到 27」，"
+         "所以「读到空才重读」（v1）和「连续 2 次数量不变」（v2）实机都失效 —— "
+         "平台期必然误判。真正的信号是 `list_fingerprint()`：窗口期它**归零**"
+         "（那 12 张是骨架占位、不可见），渲染完才跳回 5~6。"
+         "现在每次点击/滚屏开一个 %.1fs 的窗口：窗口内 card_items 先熬过 %.1fs 陈旧读窗口，"
+         "再等指纹非空且连续 %d 次不变才读；page_id 先等树活过来再读；"
+         "页面身份缓存立刻作废；窗口结束仍空且树塌着才交给 detachfix（每次点击一次额度）。"
+         "本补丁只读树和等树，不点任何东西、不做点击重试、不动任何业务阈值。"
+         "BOSS_CLICKVERIFY=0 可关，WINDOW/DWELL/GAP/STABLE/MIN_NODES 可调，"
+         "CARDS/PAGE/SCROLL/HEAL 可单独关。"
+         % ("、".join(done), _window(), _dwell(), _need()))
+    return True

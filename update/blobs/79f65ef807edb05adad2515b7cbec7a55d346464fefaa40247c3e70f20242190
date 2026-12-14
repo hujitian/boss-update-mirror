@@ -1,0 +1,304 @@
+# -*- coding: utf-8 -*-
+"""离线测试：ocrpool 的「install 惰性启动」与「泵线程 kill 竞态」。
+
+不碰客户端、不读登录态、不发网络请求、不启动真实 PowerShell：
+  - rpa_replica.ocr 用内存假模块顶替（_ps_exe / parse_out / ocr_dir）；
+  - ocrpool.subprocess 换成假模块，Popen 记录调用次数并返回假进程；
+  - ocrpool._script_path 指到临时目录占位路径。
+所有落盘都在临时目录。
+
+覆盖：
+  1. install 阶段 subprocess.Popen 调用 0 次、_POOL.proc/q 为 None、无 ocrpool-warm 线程
+  2. 首次真实 ocr_dir 请求才 Popen；第二次复用同一进程，不重复拉起
+  3. _kill() 把 self.q 置 None 后旧泵线程才结束（重启场景）：
+     无线程 Traceback，旧泵的 None 不污染新队列，后续请求正常
+  4. 不重启场景：kill 置 None 后泵结束，无 NoneType.put Traceback
+
+跑法（Windows，仓库自带 3.10）：
+    D:\\Python310\\python.exe -I -X utf8 test_ocrpool_lazy.py  [结果输出文件]
+"""
+
+import os
+import queue
+import sys
+import tempfile
+import threading
+import time
+import types
+
+ROOT = r"D:\7z\BOSS自动打招呼"
+REPO = os.path.join(ROOT, "rpa_replica")
+TMP = tempfile.mkdtemp(prefix="ocrpool_test_")
+os.environ["BOSS_OCRPOOL"] = "1"
+os.environ.pop("BOSS_OCRPOOL_IDLE", None)
+sys.path.insert(0, ROOT)
+
+OUT = []
+
+
+def say(line=""):
+    OUT.append(str(line))
+
+
+def check(cond, label, extra=""):
+    if cond:
+        say("  [OK] " + label)
+    else:
+        raise AssertionError(label + (("  -> " + extra) if extra else ""))
+
+
+# ---- 假依赖包：必须在 import rpa_replica.ocrpool 之前塞进 sys.modules ----
+pkg = types.ModuleType("rpa_replica")
+pkg.__path__ = [REPO]
+sys.modules["rpa_replica"] = pkg
+
+ocr = types.ModuleType("rpa_replica.ocr")
+ocr._ps_exe = lambda: os.path.join(TMP, "fake_powershell.exe")
+
+
+def _fake_parse_out(text):
+    _ = text
+    return ({"lines": 1}, [("ok", "10")])
+
+
+def _forbidden_ocr_dir(*a, **k):
+    raise AssertionError("不应回落到原 ocr.ocr_dir")
+
+
+ocr.parse_out = _fake_parse_out
+ocr.ocr_dir = _forbidden_ocr_dir
+sys.modules["rpa_replica.ocr"] = ocr
+
+# ---- 假 subprocess --------------------------------------------------------
+POPEN_CALLS = []
+
+
+class FakeStdout(object):
+    """可阻塞的 stdout 行迭代器；end_stream() 推入 None 结束。"""
+
+    def __init__(self):
+        self.q = queue.Queue()
+
+    def push(self, line):
+        self.q.put(line)
+
+    def end_stream(self):
+        self.q.put(None)
+
+    def __iter__(self):
+        while True:
+            item = self.q.get()
+            if item is None:
+                return
+            yield item
+
+
+class FakeStdin(object):
+    def __init__(self, proc):
+        self.proc = proc
+
+    def write(self, s):
+        self.proc.feed(s)
+
+    def flush(self):
+        pass
+
+
+class FakeProc(object):
+    def __init__(self):
+        self.stdin = FakeStdin(self)
+        self.stdout = FakeStdout()
+        self.requests = []
+        self.killed = False
+        self._alive = True
+
+    def feed(self, line):
+        line = line.rstrip("\r\n")
+        self.requests.append(line)
+        parts = line.split("|")
+        out = parts[4]
+        with open(out, "w", encoding="utf-8") as f:
+            f.write("FILES=1 LINES=1 MS=5\n###PAGE page_0.png\n10|20|ok\n")
+        self.stdout.push("###DONE 5\n")
+
+    def end_stream(self):
+        self.stdout.end_stream()
+
+    def poll(self):
+        return None if self._alive else 0
+
+    def kill(self):
+        self.killed = True
+        self._alive = False
+
+    def wait(self, timeout=None):
+        _ = timeout
+        return 0
+
+
+def _fake_popen(*a, **k):
+    POPEN_CALLS.append((a, k))
+    return FakeProc()
+
+
+fake_subprocess = types.ModuleType("fake_subprocess")
+fake_subprocess.Popen = _fake_popen
+fake_subprocess.PIPE = object()
+fake_subprocess.DEVNULL = object()
+
+import rpa_replica.ocrpool as ocrpool  # noqa: E402
+
+# 只在 ocrpool 模块命名空间里替换，不污染真 subprocess 模块
+ocrpool.subprocess = fake_subprocess
+ocrpool._script_path = lambda: os.path.join(TMP, "fake_ocr_server.ps1")
+
+
+# ---- 用例 -----------------------------------------------------------------
+def t_install_no_prewarm():
+    say("")
+    say("== 1. install 不预热线程 / 不起 PowerShell ==")
+    base = len(POPEN_CALLS)
+    ok = ocrpool.install(log=say)
+    check(ok is True, "install 返回 True")
+    check(getattr(ocr, "_ocrpool_wrapped", False), "ocr 已标记 _ocrpool_wrapped")
+    check(ocr.ocr_dir is ocrpool.ocr_dir_pooled, "ocr.ocr_dir 指向 ocr_dir_pooled")
+    check(len(POPEN_CALLS) == base,
+          "install 阶段 subprocess.Popen 调用 0 次",
+          str(len(POPEN_CALLS) - base))
+    time.sleep(0.6)  # 给旧版 warm 线程留出启动+预热窗口
+    check(len(POPEN_CALLS) == base, "install 后 0.6s 仍未起 PowerShell",
+          str(len(POPEN_CALLS) - base))
+    check(ocrpool._POOL.proc is None, "_POOL.proc 仍为 None")
+    check(ocrpool._POOL.q is None, "_POOL.q 仍为 None")
+    names = [t.name for t in threading.enumerate()]
+    check("ocrpool-warm" not in names, "无 ocrpool-warm 线程", str(names))
+
+
+def t_first_ocr_spawns():
+    say("")
+    say("== 2. 首次真实 OCR 才惰性拉起 ==")
+    base = len(POPEN_CALLS)
+    check(ocrpool._POOL.proc is None, "前置：池里还没有进程")
+    pages, meta = ocrpool.ocr_dir_pooled(
+        TMP, "page_*.png", 2, "zh-Hans-CN", 8.0)
+    check(len(POPEN_CALLS) == base + 1,
+          "首次请求 Popen 恰好 1 次", str(len(POPEN_CALLS) - base))
+    check(ocrpool._POOL.proc is not None, "进程已拉起")
+    proc = ocrpool._POOL.proc
+    check(bool(proc.requests), "进程收到请求行", str(proc.requests))
+    parts = proc.requests[0].split("|")
+    check(parts[1] == "page_*.png" and parts[3] == "zh-Hans-CN",
+          "请求行 pattern/lang 正确", proc.requests[0])
+    check(pages == [("ok", "10")], "pages 解析正确", str(pages))
+    check(meta.get("lines") == 1 and meta.get("wall_ms") == 5,
+          "meta 解析正确", str(meta))
+    # 第二次复用同一进程
+    base2 = len(POPEN_CALLS)
+    pages2, _ = ocrpool.ocr_dir_pooled(
+        TMP, "page_*.png", 2, "zh-Hans-CN", 8.0)
+    check(len(POPEN_CALLS) == base2, "第二次请求不重复 Popen",
+          str(len(POPEN_CALLS) - base2))
+    check(pages2 == [("ok", "10")], "第二次结果正确")
+    check(len(proc.requests) == 2, "同一进程处理 2 个请求",
+          str(proc.requests))
+    # 收尾
+    proc.end_stream()
+    ocrpool._POOL.reader.join(3)
+    ocrpool._POOL._kill()
+
+
+def t_kill_pump_race():
+    say("")
+    say("== 3. _kill 后旧泵结束：无 Traceback、不污染新队列 ==")
+    errors = []
+    prev_hook = threading.excepthook
+    threading.excepthook = lambda args: errors.append(args)
+    pool = ocrpool._Pool()
+    try:
+        pool._spawn()
+        p1, q1, r1 = pool.proc, pool.q, pool.reader
+        check(p1 is not None and q1 is not None and r1 is not None,
+              "spawn 成功")
+        pool._kill()  # self.q 置 None，泵线程仍阻塞在 stdout
+        check(pool.q is None and pool.proc is None, "_kill 清空 proc/q")
+        pool._spawn()
+        p2, q2, r2 = pool.proc, pool.q, pool.reader
+        check(q2 is not q1, "重启后是新队列")
+        p1.end_stream()  # 旧泵此刻才结束，走到 put(None)
+        r1.join(3)
+        check(not r1.is_alive(), "旧泵线程已退出")
+        check(q2.empty(), "旧泵的 None 没进新队列")
+        check(not errors, "旧泵退出无线程 Traceback", repr(errors))
+        pages, meta = pool.call(TMP, "page_*.png", 2, "zh-Hans-CN", 8.0)
+        check(pages == [("ok", "10")] and meta.get("wall_ms") == 5,
+              "重启后请求成功")
+        check(not errors, "整个竞态过程无线程 Traceback", repr(errors))
+        p2.end_stream()
+        r2.join(3)
+        pool._kill()
+    finally:
+        threading.excepthook = prev_hook
+
+
+def t_kill_then_pump_end_no_traceback():
+    say("")
+    say("== 4. kill 置 None 后泵才结束：无 NoneType.put Traceback ==")
+    errors = []
+    prev_hook = threading.excepthook
+    threading.excepthook = lambda args: errors.append(args)
+    pool = ocrpool._Pool()
+    try:
+        pool._spawn()
+        p, r = pool.proc, pool.reader
+        check(p is not None and r is not None, "spawn 成功")
+        pool._kill()  # self.q = None；泵仍阻塞在 stdout
+        check(pool.q is None, "kill 后 self.q 为 None")
+        p.end_stream()  # 泵此刻结束，走到 put(None)
+        r.join(3)
+        check(not r.is_alive(), "泵线程已退出")
+        check(not errors, "kill 后泵结束无 NoneType.put Traceback", repr(errors))
+    finally:
+        threading.excepthook = prev_hook
+
+
+CASES = [
+    t_install_no_prewarm,
+    t_first_ocr_spawns,
+    t_kill_pump_race,
+    t_kill_then_pump_end_no_traceback,
+]
+
+
+def main():
+    failed = 0
+    for fn in CASES:
+        say("")
+        say("== " + fn.__name__ + " ==")
+        try:
+            fn()
+        except AssertionError as exc:
+            failed += 1
+            say("!! 断言失败：%s" % exc)
+        except Exception as exc:
+            failed += 1
+            import traceback
+            say("!! 异常：%r" % (exc,))
+            say(traceback.format_exc())
+    say("")
+    say("SUMMARY: %d 个用例，%d 失败，临时目录 %s" % (len(CASES), failed, TMP))
+    return failed
+
+
+if __name__ == "__main__":
+    failures = main()
+    out_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(TMP, "out.txt")
+    try:
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(OUT) + "\n")
+    except Exception:
+        pass
+    try:
+        print("\n".join(OUT))
+    except Exception:
+        pass
+    sys.exit(1 if failures else 0)

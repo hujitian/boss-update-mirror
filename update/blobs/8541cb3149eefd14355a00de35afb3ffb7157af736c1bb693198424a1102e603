@@ -1,0 +1,168 @@
+# -*- coding: utf-8 -*-
+"""kwhy.py —— 判定日志口径兜底：说清楚为什么跳过（2026-12-11）。
+
+现场（12-11 12:19 / 12:56 两批）
+================================
+文档里 52 个人「评分 ≥ 要求却跳过」。反汇编核对：
+  · kwfix / kwfix2 在剔除误命中后重写 verdict.why，只写
+    「加分只 X 分（要求 Y 分）」，把 frozen judge 已经写好的
+    「缺必要条件：…」/「命中排除词：…」整段覆盖掉了；
+  · 实际闸门是 points >= need，必须词没中就 ok=False。
+所以日志看起来像「2 分 ≥ 1 分还被跳过」，真实原因（must 没中/排除词）被吞了。
+
+本补丁只做两件事（不改判定）
+============================
+1. kwfix / kwfix2 的 why 已改成「原始命中 → 剔除 → 有效 → 门槛 → missing/bad」；
+2. 本模块挂在 judge 最外层再核一遍：如果 ok=False、有有效命中、没有 missing/bad、
+   且 points 已过 need，就记一条 [口径异常]（日志 + logs/口径异常.jsonl），
+   方便下次直接抓到真正的口径 bug。正常跳过不打这条。
+
+不改词表 / must / need / min_score / 排除词 / 筛选 / 次数；只读 Verdict。
+开关 / 回滚：BOSS_KWHY=0；删 bootstrap.PATCHES 里的 "kwhy"。
+"""
+import io
+import json
+import os
+import time
+
+from . import patchutil as pu
+
+MARK = "[口径异常]"
+APP_DIR = os.environ.get("BOSS_APPDIR") or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))
+LOGS = os.path.join(APP_DIR, "logs")
+RECORDS = os.path.join(LOGS, "口径异常.jsonl")
+MAX_RECORDS = 200
+
+STATE = {"judged": 0, "anomalies": 0, "wrapped": False}
+_SEEN = set()
+
+
+def _on():
+    return pu.env_on("BOSS_KWHY", True)
+
+
+def _log():
+    try:
+        from . import boss_greet
+        return getattr(boss_greet, "log", None)
+    except Exception:
+        return None
+
+
+def _say(level, msg, *a):
+    lg = _log()
+    fn = getattr(lg, level, None) if lg is not None else None
+    if not callable(fn):
+        fn = getattr(lg, "info", None) if lg is not None else None
+    if callable(fn):
+        try:
+            fn(msg % a if a else msg)
+            return
+        except Exception:
+            pass
+    try:
+        print(msg % a if a else msg)
+    except Exception:
+        pass
+
+
+def _append(rec):
+    try:
+        if not os.path.isdir(LOGS):
+            os.makedirs(LOGS)
+        with io.open(RECORDS, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _fields(v):
+    out = {}
+    for k in ("ok", "score", "points", "wscore", "length",
+              "missing", "bad", "hits", "approx"):
+        try:
+            val = getattr(v, k, None)
+            if isinstance(val, (list, tuple)):
+                val = [str(x) for x in val]
+            out[k] = val
+        except Exception:
+            pass
+    return out
+
+
+def _check(text, must, bonus, need, min_score, v):
+    """只抓「门槛明明过了却还是跳过、且没有 must/bad 理由」的口径矛盾。"""
+    try:
+        if getattr(v, "ok", True):
+            return False
+        hits = list(getattr(v, "hits", None) or ())
+        missing = list(getattr(v, "missing", None) or ())
+        bad = list(getattr(v, "bad", None) or ())
+        if not hits or missing or bad:
+            return False
+        eff_need = max(1, int(need or 0)) if list(bonus or ()) else int(need or 0)
+        pts = int(getattr(v, "points", 0) or 0)
+        ws = int(getattr(v, "wscore", 0) or 0)
+        if pts < eff_need:
+            return False
+        if int(min_score or 0) and ws < int(min_score):
+            return False
+        sig = (tuple(hits), eff_need, int(min_score or 0),
+               tuple(getattr(v, "approx", None) or ()))
+        if sig in _SEEN or STATE["anomalies"] >= MAX_RECORDS:
+            return False
+        _SEEN.add(sig)
+        STATE["anomalies"] += 1
+        why = str(getattr(v, "why", "") or "")
+        _say("warning",
+             "%s 有效 %d 条 / %d 分 ≥ 要求 %d 分，却判了跳过（无缺必要条件、"
+             "无排除命中）：%s｜%s", MARK, len(hits), pts, eff_need,
+             why, (text or "")[:40].replace("\n", " "))
+        try:
+            v.why = why + "｜【口径异常】有效分已过门槛却没放行，已记账"
+        except Exception:
+            pass
+        _append({"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "mark": MARK,
+                 "text": (text or "")[:200],
+                 "must": [str(x) for x in (must or ())],
+                 "bonus": [str(x) for x in (bonus or ())],
+                 "need": eff_need, "min_score": int(min_score or 0),
+                 "why": why, "verdict": _fields(v)})
+        return True
+    except Exception:
+        return False
+
+
+def install(log=print):
+    if not _on():
+        return False
+    try:
+        from . import keyword as kw
+    except Exception as exc:
+        log("%s 装不上（不影响跑批）：%s" % (MARK, exc))
+        return False
+    if getattr(kw, "_kwhy", False) or getattr(kw.judge, "_kwhy", False):
+        STATE["wrapped"] = True
+        return True
+    orig = kw.judge
+
+    def judge(text, must=(), bonus=(), exclude_keywords=(), need: int = 0,
+              alias_auto: bool = True, fuzzy: bool = False,
+              min_score: int = 0):
+        v = orig(text, must, bonus, exclude_keywords, need=need,
+                 alias_auto=alias_auto, fuzzy=fuzzy, min_score=min_score)
+        STATE["judged"] += 1
+        _check(text, must, bonus, need, min_score, v)
+        return v
+
+    judge.__name__ = "judge"
+    judge.__doc__ = getattr(orig, "__doc__", None)
+    judge._kwhy = True
+    judge._inner = orig
+    kw.judge = judge
+    kw._kwhy = True
+    STATE["wrapped"] = True
+    log("[口径] 已装：判定理由写全（原始/剔除/有效/门槛/must/excludes）；"
+        "门槛过了却跳过才记 [口径异常]")
+    return True

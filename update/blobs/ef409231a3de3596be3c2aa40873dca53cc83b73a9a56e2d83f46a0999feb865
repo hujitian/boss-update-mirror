@@ -1,0 +1,72 @@
+# -*- coding: utf-8 -*-
+"""monitorfix.py —— 客户端摆在主屏左边/上边（负原点）时，坐标点击会点偏。
+
+2026-11-26 实测定下来的。字节码 `_fit_point` 的作用是「把按最大化算的基准坐标
+搬到当前窗口原点」，判据是：
+
+    if wl <= 2 and wt <= 2:      # 窗口在原点附近 → 不用搬
+        return x, y, False
+
+问题在 `<= 2` 把**负原点**也算进「在原点附近」：Windows 允许把副屏摆到主屏
+左边，那块屏的坐标是负的（x ∈ [-1920, 0]），客户端最大化在那块屏上时
+wl = -1920。这时 `_fit_point` 直接原样返回，于是本该点在客户端里的 (66,113)
+就点到了主屏左上角 —— 正好是别人家窗口的标题栏/菜单。
+
+后果分两种：轻的切岗点空、这一岗白跑；重的把主屏上别的程序点了一下。
+
+改法（只动这一种情形，其余一字不改）：
+    if -2 <= wl <= 2 and -2 <= wt <= 2:   # 只认「真在原点附近」
+其余分支（拿不到 rect / 点已在窗内 / 搬完还在窗外就放弃）全部保持原样。
+副屏在右边（wl>2）原本就走补偿，不受影响。
+
+要还原就删 bootstrap.PATCHES 里的 "monitorfix"，文件留着。
+"""
+
+
+def install(log=print):
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        log("[副屏] 拿不到 boss_greet：%s" % exc)
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        return False
+    if getattr(cls, "_monitorfix", 0) >= 1:
+        return False
+    orig = getattr(cls, "_fit_point", None)
+    if orig is None:
+        log("[副屏] 这个版本的 _fit_point 不在，跳过")
+        return False
+
+    def _fit_point(self, x, y):
+        try:
+            rect = self.loc.window_rect()
+        except Exception:
+            rect = None
+        if not rect:
+            return orig(self, x, y)
+        try:
+            wl = int(rect[0])
+            wt = int(rect[1])
+            wr = int(rect[2])
+            wb = int(rect[3])
+        except Exception:
+            return orig(self, x, y)
+        if -2 <= wl <= 2 and -2 <= wt <= 2:      # 真在原点：原样点
+            return orig(self, x, y)
+        if wl <= x <= wr and wt <= y <= wb:      # 点本来就在窗内：原样点
+            return x, y, False
+        nx, ny = x + wl, y + wt
+        if wl <= nx <= wr and wt <= ny <= wb:    # 搬过去落窗内：搬
+            return nx, ny, True
+        return x, y, False                       # 搬了也落不进去：不动（跟原版一致）
+
+    _fit_point.__name__ = "_fit_point"
+    _fit_point.__doc__ = getattr(orig, "__doc__", None)
+    _fit_point._monitorfix = 1
+    _fit_point._inner = orig
+    cls._fit_point = _fit_point
+    cls._monitorfix = 1
+    log("[副屏] 坐标补偿已修：副屏在主屏左边/上边（负原点）时也会补原点")
+    return True

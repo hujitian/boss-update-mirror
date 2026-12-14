@@ -1,0 +1,8 @@
+@echo off
+chcp 65001 >nul
+cd /d "%~dp0"
+if exist "D:\Python310\pythonw.exe" (
+  start "" "D:\Python310\pythonw.exe" "%~dp0招呼总览.pyw"
+) else (
+  start "" pythonw "%~dp0招呼总览.pyw"
+)

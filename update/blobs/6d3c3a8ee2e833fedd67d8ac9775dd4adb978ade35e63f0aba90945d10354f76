@@ -1,0 +1,124 @@
+# 修复记录 2026-11-21 04：单窗硬闸（只留一只正确的窗口）+ 提速
+
+用户原话（2026-11-21）：
+
+> 「速度还要更快一点，然后效率还要更高一些。然后，包括像稳定性啊，
+>   每次打的话，我不想出现两个窗口，只能有一个正确的窗口出来。
+>   第二个就是如果有重复的话，一定是指要强制关，这个逻辑一定是要正确的。」
+
+---
+
+## 1. 现状：三处各管一半，谁都不负责「只剩一只」
+
+| 现成逻辑 | 管什么 | 漏什么 |
+|---|---|---|
+| `boss_greet.dismiss_boss_ghost_windows()` | 同进程、class 恰好 `Chrome_WidgetWin_0`、无渲染子窗的空壳 → SW_HIDE | 两只都带标题；第二只是**另一个进程**；class `_1` |
+| `winfix.sweep_ghosts()` | 无标题 + 无渲染子窗 + 无文本 → 6 秒后 SW_HIDE | 同上，不处理第二实例 |
+| `scene.tick()` | 认出 `multi_window` 后只调一次 `sweep_ghosts` | 没有「强制关」这一步 |
+
+所以用户看到的现象一直存在：重启后「空白 + 正常」两只，或者干脆两只都正常。
+根因是**没有一个环节敢杀进程**，也没人定义「哪一只才是正确的」。
+
+## 2. 新模块 `rpa_replica/singlewin.py`
+
+### 2.1 判定规矩（按顺序，缺一不动）
+
+1. **先认健康的真窗**：可见、没最小化/没跑出屏幕、UIA 读得出字（≥8 条）。
+2. **两只都健康时**：`runner.hwnd`（正在用的）优先 → 其次文本数 → 再其次面积。
+   调用方没绑 runner 时用上一轮留下的 prefer，再不行选文本最多/面积最大。
+3. **没有健康主窗**：只做「有真窗在旁边才藏空壳」的保守清扫，**绝不杀进程**。
+4. **动手前再确认**：主窗 `IsWindow` 为真；刚消失就整轮放弃，下一轮重选。
+5. **冷启动期**（`boss_greet.boss_client_young()` 为真）：只藏窗、不杀进程。
+
+### 2.2 重复窗怎么处置
+
+| 情况 | 动作 | 说明 |
+|---|---|---|
+| 另一个**进程实例**的窗口（pid 不同） | `taskkill /PID <pid> /T /F` | 先停 `boss-zhipin-daemon.exe`（否则它会把被杀的那只再拉回来），再结束整只实例 |
+| **同进程**的第二只窗（空白标题，或与主窗同标题） | `WM_CLOSE`；1.2 秒不消失再 `SW_HIDE` | 绝不杀本进程 —— 那会把正在用的真窗一起带走 |
+| 同进程、**标题不同**（在线简历/聊天弹窗） | 不碰，只记日志 | 可能是正常弹窗，宁可少关 |
+
+安全阀：
+- 只认 `boss-zhipin.exe`；`process_exe` 对不上的一律不杀；
+- 只杀「有顶层窗口的 pid」，渲染子进程不会单独动；
+- 4 秒节流（`ENFORCE_GAP`），后台盯窗不会每秒都杀；
+- 杀完 `invalidate_pids()` 立刻刷新 pid 缓存。
+
+### 2.3 接入点（全部在补丁层，不改原版 pyc）
+
+| 时点 | 位置 | 参数 |
+|---|---|---|
+| 拉起客户端之后 | `winfix._ensure_ready_patched` | `prefer=hwnd, force=True` |
+| 等岗位选择器之前（每岗） | `winfix._wait_post_selector_patched` | `prefer=self.hwnd`；绑的窗死了就改绑 keeper |
+| 岗中整只重启之后 | `winfix._hard_restart_patched` | `prefer=self.hwnd, force=True` |
+| 后台盯窗（每 3 秒） | `winfix.start_watcher` 循环 | 自带 4 秒节流 |
+| 开跑前体检 | `preflight.check_client(sweep=True)` | `force=True`，报告写「强制结束 pid / 关窗 / 藏窗」 |
+| 每人看门狗 | `boss_greet.dismiss_boss_ghost_windows` 被换掉 | 1.5 秒缓存，只藏不杀 |
+
+`runner` 用弱引用挂进 `singlewin`（`bind_runner`），盯窗线程永远优先它当前的 hwnd，
+不会被上一轮留下的 prefer 把真在用的窗口当重复关掉。
+
+## 3. 提速（不动词表、不动阈值、不动打招呼节奏）
+
+| 改动 | 实测/依据 |
+|---|---|
+| `winfix._client_pids` 加 2 秒缓存 | `list_pids` 每次起 tasklist：**64.4ms → 6.5ms**（10 次里只真查 1 次）。后台盯窗一轮原来要查 3~4 次，坐标判定每次点击也查一次 |
+| 场景巡检 6 秒 → 正常 12 秒 / 异常 6 秒 | 识别要读 UIA（最多 160 条），和主线程抢 COM；正常时没必要 6 秒扫一遍 |
+| 盯窗「单窗快路」 | 只有一只窗、有标题、可见、未最小化 → 直接返回，不读 UIA 文本 |
+| `restore_boss_window` 前台捷径 | 不需要还原、前台已经是可读主窗 → 不再「抢前台 + 睡 0.9 秒 + 再数一遍文本」；每岗省 1~2 秒，也不反复抢你的焦点 |
+| 每人看门狗里的 `dismiss_boss_ghost_windows` | 1.5 秒缓存 + 不做 `boss_client_young`（psutil 全进程扫描），每人少一次全桌窗口枚举 |
+| `batchguard._close_tk` 按 pid 过滤 | 顺手修：以前启动时把所有 `TkTopLevel` 都发 WM_CLOSE，会把「城市筛选 / 招呼总览」也关掉；现在只关上一个「本程序」界面 |
+
+没动的：`greet_interval`（0.3~0.8s）、`break_every=35` / 15 秒、`detail_wait=3.0`、
+`rebuild_after_scrolls=12`、词表与阈值 —— 前四项属于「人的节奏/准确度」，
+最后一项要真机 A/B（审计第 10 节）。
+
+## 4. 验证
+
+```
+probe/test_singlewin.py         PASS：11 条用例
+  1 单窗健康 clean / 2 同进程空壳 WM_CLOSE / 3 第二实例强杀+停 daemon
+  4 没有健康主窗 wait 不杀不关 / 5 prefer 优先 / 6 冷启动只藏不杀
+  7 非客户端 pid 不碰 / 8 4 秒节流 / 9 正常弹窗不碰 / 10 主窗刚消失不动手
+  11 runner 在用的窗口优先（即使另一只文本更多）
+
+probe/test_bootstrap_smoke.py   winfix/scene/tuning/preflight/statreport 五补丁全装，
+                                singlewin 挂在 winfix 里；RSS 硬线仍在
+probe/test_watch.py             PASS（watcher 起停、空壳观察期、真窗不动）
+probe/test_scene.py             逻辑段 PASS（captcha / quota / multi_window / tick）
+probe/test_coord.py             PASS（pid 缓存后四种仲裁分支不变）
+py_compile                      singlewin / winfix / scene / preflight / batchguard 全过
+```
+
+实机限制：写这轮时客户端没在跑（用户要求不要影响操作），
+「真双开→强杀」的实机演练没做。下次开跑后核对：
+
+```
+logs\app-YYYYMMDD.log 搜「[单窗]」
+  已装：dismiss_boss_ghost_windows 带 1.5 秒缓存
+  只留 hwnd=…（pid=…，文本 … 条）；结束进程 [...] / 关窗 [...] / 藏窗 [...]
+后台盯窗：单窗校验 enforce
+```
+
+只读查看当前窗口：
+`D:\Python310\python.exe -m rpa_replica.singlewin`
+（打印 hwnd / pid / 文本数 / 面积 / 是否最小化 / 标题，不做任何动作）
+
+## 5. 回滚
+
+- 单窗硬闸：删 `rpa_replica\singlewin.py` 即可（其它补丁会 import 失败并跳过，
+  `winfix.install` 里包了 try）。想更彻底：把 `winfix.py` 里 ⑤ 那块和
+  watcher 里的 `singlewin` 调用删掉。
+- 提速：把 `_client_pids(max_age=2.0)` 改回 `max_age=0` 即恢复「每次现查」；
+  `scene.py` 的 `next_at` 门控删掉即恢复 6 秒巡检。
+- `batchguard`：`_close_tk(log, only_pids=None)` 且不传 pids 时不再关任何窗口
+  （比旧版更保守，没有需要回滚的地方）。
+
+## 6. 仍然写死 / 未覆盖
+
+- 第二实例如果是**同一登录账号的第二只客户端**，杀它会触发客户端自己的
+  「已在别处登录」逻辑；本程序不做多开，杀的就是多余的那只。
+- 标题不同的同进程弹窗按「不碰」处理；如果以后确认 BOSS 会把同一个主页面
+  开成两只不同标题的窗，再把判据收紧。
+- `rebuild_after_scrolls` 仍是速度大头（12 屏重建一次、每次约 8 秒），
+  要不要 12→18 必须真机跑一批对比「重建次数 / 漏人」后再定。

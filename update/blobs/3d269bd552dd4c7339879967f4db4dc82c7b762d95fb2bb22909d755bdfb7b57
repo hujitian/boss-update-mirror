@@ -1,0 +1,228 @@
+# -*- coding: utf-8 -*-
+"""winmode.py —— 窗口化跑：不替操作者最大化（2026-12-01，第 68 个补丁）。
+
+为什么
+------
+操作者原话（2026-12-01 11:2x）：「我觉得还是窗口化吧，你最大化感觉分辨率不同
+你坐标都不是很准确，很多小的点就卡住了」。
+
+冻结程序里左侧导航的基准点就是按 **1280x800 的窗口**标定的
+（`boss_greet.NAV_POINT_REF = (1280, 800)`、`NAV_RECOMMEND_POINT = (61, 292)`）。
+把它拉到 1920x1080 最大化以后，按比例算的小按钮坐标反而更容易点空；
+而 11-24 那批「窗口 1923x1215 没最大化 → 十连败」的前提是**当时程序还按
+最大化基准算坐标**，现在是元素矩形 + 窗口相对换算，情况不一样了。
+
+原来有三道闸门会强行最大化 / 只认「铺满整屏」：
+  ① `winfix.maximize_client`（拉起客户端后、recover/clickguard 都调它）
+  ② `clickguard._geo_ok` / `geokeep._ok`：窗口没铺满就拦点击、修不好就停批
+  ③ `dpiadapt._maximize_client`、`filterguard` / `postguard` 的重试升级
+
+这个补丁把这些改成「窗口化也放行」：
+  · 不再自动最大化（最小化仍然还原 —— 还原 ≠ 最大化）；
+  · 点击闸门改成「窗口没最小化、可见、宽 ≥ 980、高 ≥ 620」；
+  · 窗口尺寸不改，坐标按当前窗口算（元素矩形 / 窗口相对换算本来就支持）；
+  · 2026-12-05 补：`recover.screen_off` 用的 `winfix._is_full_screen` 同口径 ——
+    窗口化时「够大能用」就算合格。原来它只认「宽度铺满整屏」，窗口化下每岗都被判成
+    「窗口被拖小/挪走了」，`recover_scene` 的现场阶梯每岗白烧 3 次。
+
+开关
+----
+  · `config.json` → `greet.keep_window`（默认 true）；
+  · 环境变量 `BOSS_KEEP_WINDOW=0` 强制恢复老行为（自动最大化），`=1` 强制窗口化；
+  · `BOSS_WINMODE=0` 整个补丁不装。
+回滚：从 `bootstrap.PATCHES` 删 `"winmode"`。
+"""
+import json
+import os
+import time
+
+APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CFG = os.path.join(APP_DIR, "config.json")
+
+MIN_W = 980
+MIN_H = 620
+
+_CACHE = {"t": 0.0, "v": True}
+
+
+def _say(log, msg, *a):
+    try:
+        text = (msg % a) if a else msg
+    except Exception:
+        text = msg
+    for fn in (getattr(log, "info", None), log if callable(log) else None):
+        try:
+            if fn is not None:
+                fn(text)
+                return
+        except Exception:
+            continue
+
+
+def _truthy(v):
+    if isinstance(v, bool):
+        return v
+    return str(v).strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def _cfg_keep():
+    now = time.time()
+    if now - _CACHE["t"] < 5.0:
+        return _CACHE["v"]
+    v = True
+    try:
+        with open(CFG, encoding="utf-8") as fh:
+            d = json.load(fh)
+        g = d.get("greet") or {}
+        if "keep_window" in g:
+            v = _truthy(g.get("keep_window"))
+    except Exception:
+        v = True
+    _CACHE["t"] = now
+    _CACHE["v"] = v
+    return v
+
+
+def keep_window():
+    """True = 不改窗口大小（窗口化跑）。"""
+    env = os.environ.get("BOSS_KEEP_WINDOW")
+    if env is not None and str(env).strip() != "":
+        return _truthy(env)
+    return _cfg_keep()
+
+
+def _usable(rect):
+    if not rect:
+        return True                      # 读不到就放行（fail-open）
+    w = int(rect[2]) - int(rect[0])
+    h = int(rect[3]) - int(rect[1])
+    return w >= MIN_W and h >= MIN_H
+
+
+def install(log=print):
+    if str(os.environ.get("BOSS_WINMODE", "1")).strip().lower() in (
+            "0", "false", "no", "off"):
+        _say(log, "[窗口] BOSS_WINMODE=0：本补丁不装")
+        return False
+    try:
+        from . import winfix
+    except Exception as exc:
+        _say(log, "[窗口] 装不上（不影响跑批）：%s", exc)
+        return False
+
+    done = 0
+
+    # ---- ① winfix.maximize_client：窗口化时不动窗口 ----
+    orig_max = getattr(winfix, "maximize_client", None)
+    if callable(orig_max) and not getattr(orig_max, "_winmode", False):
+        def maximize_client(hwnd=0, wait=2.5, log=print):
+            if keep_window():
+                if not getattr(maximize_client, "_said", False):
+                    maximize_client._said = True
+                    _say(log, "[窗口] 窗口化模式：不替操作者最大化"
+                              "（greet.keep_window=false 或 BOSS_KEEP_WINDOW=0 可恢复）")
+                return 0
+            return orig_max(hwnd, wait, log)
+
+        maximize_client.__name__ = "maximize_client"
+        maximize_client.__doc__ = getattr(orig_max, "__doc__", None)
+        maximize_client._winmode = True
+        winfix.maximize_client = maximize_client
+        done += 1
+
+    # ---- ② clickguard 的「铺满整屏」判定：换成「够大能用」 ----
+    try:
+        from . import clickguard
+        orig_full = getattr(clickguard, "_geo_full", None)
+        if callable(orig_full) and not getattr(orig_full, "_winmode", False):
+            def _geo_full(rect):
+                if keep_window():
+                    return _usable(rect)
+                return orig_full(rect)
+
+            _geo_full.__name__ = "_geo_full"
+            _geo_full._winmode = True
+            clickguard._geo_full = _geo_full
+            done += 1
+    except Exception:
+        pass
+
+    # ---- ③ geokeep 的 _ok：窗口化也放行（repair 因此不会去最大化） ----
+    try:
+        from . import geokeep
+        orig_ok = getattr(geokeep, "_ok", None)
+        if callable(orig_ok) and not getattr(orig_ok, "_winmode", False):
+            def _ok(hwnd):
+                if not keep_window():
+                    return orig_ok(hwnd)
+                try:
+                    h = int(hwnd or 0)
+                    if not h:
+                        return True
+                    import ctypes
+                    u = ctypes.windll.user32
+                    if u.IsIconic(h):
+                        return False
+                    if not u.IsWindowVisible(h):
+                        return False
+                    r = geokeep._rect(h)
+                    return _usable(r)
+                except Exception:
+                    return True
+
+            _ok.__name__ = "_ok"
+            _ok._winmode = True
+            geokeep._ok = _ok
+            done += 1
+    except Exception:
+        pass
+
+    # ---- ④ dpiadapt 的恢复路径：不最大化，只返回当前主窗 ----
+    try:
+        from . import dpiadapt
+        orig_dm = getattr(dpiadapt, "_maximize_client", None)
+        if callable(orig_dm) and not getattr(orig_dm, "_winmode", False):
+            def _maximize_client(log=print):
+                if not keep_window():
+                    return orig_dm(log)
+                try:
+                    return int(winfix._best_window() or 0)
+                except Exception:
+                    return 0
+
+            _maximize_client.__name__ = "_maximize_client"
+            _maximize_client._winmode = True
+            dpiadapt._maximize_client = _maximize_client
+            done += 1
+    except Exception:
+        pass
+
+    # ---- ⑤ recover 判「窗口被拖小/挪走了」用的 winfix._is_full_screen ----
+    # 2026-12-05 补丁层审计（C9）：`recover.screen_off` 只认「宽度铺满整屏」，
+    # 窗口化模式下这个条件永远不成立 → 每一岗都被判成「窗口被拖小/挪走了」，
+    # `recover_scene` 的 9 级现场阶梯每岗白烧 BUDGET_PER_POST=3 次（每次都要读 UIA、
+    # 摆窗口），是「数变慢 / 刷不出人」最直接的放大器之一。
+    # 这里跟 ②③ 同一个口径：窗口化时「够大能用」就算合格（宽 ≥ MIN_W 高 ≥ MIN_H），
+    # 真被拖到很小仍然会报，recover 照旧去修。
+    # 唯一另一个调用点是 `winfix.maximize_client` 内部 —— 那个函数在窗口化时已经被 ①
+    # 变成 no-op，keep_window=false 时本包装也原样放行给它。
+    orig_fs = getattr(winfix, "_is_full_screen", None)
+    if callable(orig_fs) and not getattr(orig_fs, "_winmode", False):
+        def _is_full_screen(rect, screen_w, tol=8):
+            if keep_window():
+                return _usable(rect)
+            return orig_fs(rect, screen_w, tol)
+
+        _is_full_screen.__name__ = "_is_full_screen"
+        _is_full_screen.__doc__ = getattr(orig_fs, "__doc__", None)
+        _is_full_screen._winmode = True
+        winfix._is_full_screen = _is_full_screen
+        done += 1
+
+    if not done:
+        _say(log, "[窗口] 结构对不上，没装上（不影响跑批）")
+        return False
+    _say(log, "[窗口] 已装：窗口化跑（不自动最大化；点击闸门按「宽≥%d 高≥%d」；"
+              "recover 不再把窗口化当「被拖小」）；keep_window=%s"
+              % (MIN_W, MIN_H, keep_window()))
+    return True

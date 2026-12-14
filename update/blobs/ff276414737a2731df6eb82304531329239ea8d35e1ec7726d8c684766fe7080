@@ -1,0 +1,180 @@
+# -*- coding: utf-8 -*-
+"""limitstate.py —— 平台上限「按日 + 按账号」开批前预检（2026-12-12）。
+
+现场（12-11 日志）
+==================
+13:08 撞上「今日主动沟通数已达上限」，quota 留了痕、停了这批。但：
+  · 15:03 换了一批又跑，96 秒后再次撞上同一堵墙；
+  · 15:43 / 16:17 / 16:28 三批在「今日剩余 0」的状态下继续空转，白烧 40 分钟；
+  · 程序重启后 quota 只在启动时打一行「买了加油包可以照跑」，**不拦**开批。
+
+做法
+====
+包 `GreetRunner._run_all`（真正开批的入口，自动/手动/定时都走它）：
+  · 开批前只读 quota 已有的当日留痕（logs/accounts/<账号>/quota_YYYYMMDD.txt，
+    老路径 logs/今日上限-YYYYMMDD*.txt 也认），不新写状态、不改判定；
+  · 留痕在、且本机没设 BOSS_LIMIT_OVERRIDE=1 → 直接按停批处理：
+    写清「平台上限、今日剩余 0」+ 哪一天几点撞的 + 怎么放行，然后抛 Aborted，
+    批次记录会落 STOP:LIMIT，不再读岗位/不点客户端；
+  · dry-run / 手动点停止 / override 都放行，不拦；
+  · 本进程内已经由 quota/paywall 撞过上限的，交给原链路，不重复拦。
+
+为什么要 override 而不是静默放行
+--------------------------------
+平台额度是按账号算的，第二天 0 点才恢复；确实买了加油包要马上接着打，
+必须有明确动作，不能让程序自己猜。override 只影响预检，不改任何阈值。
+
+开关 / 回滚
+-----------
+BOSS_LIMIT_PRECHECK=0 关掉预检；BOSS_LIMIT_OVERRIDE=1 单次放行。
+回滚：从 bootstrap.PATCHES 删 "limitstate"（文件留着）。
+"""
+import os
+import time
+
+MARK = "[上限预检]"
+STATE = {"checked": 0, "blocked": 0, "allowed": 0, "warned": 0}
+
+
+def _on():
+    v = str(os.environ.get("BOSS_LIMIT_PRECHECK", "1")).strip().lower()
+    return v not in ("0", "false", "off", "no")
+
+
+def _override():
+    v = str(os.environ.get("BOSS_LIMIT_OVERRIDE", "")).strip().lower()
+    return v in ("1", "true", "yes", "on")
+
+
+def _say(log, level, fmt, *a):
+    try:
+        from . import boss_greet as bg
+        glog = getattr(bg, "log", None)
+        fn = getattr(glog, level, None) if glog is not None else None
+        if callable(fn):
+            fn(fmt % a if a else fmt)
+            return
+    except Exception:
+        pass
+    try:
+        log(fmt % a if a else fmt)
+    except Exception:
+        pass
+
+
+def _acct():
+    try:
+        from . import acctscope
+        return str(acctscope.current() or "")
+    except Exception:
+        return ""
+
+
+def _marker():
+    """今天的上限留痕第一行（时间 + 证据）；没有返回空串。"""
+    try:
+        from . import quota
+        return str(quota._marker_today() or "").strip()
+    except Exception:
+        return ""
+
+
+def _marker_path_hint():
+    try:
+        from . import quota
+        return str(quota._marker_path() or "")
+    except Exception:
+        return ""
+
+
+def _why(line, acct):
+    who = ("账号 %s" % acct) if acct else "账号未识别（按本机留痕）"
+    path = _marker_path_hint()
+    tail = ("；确实买了加油包要接着打：设 BOSS_LIMIT_OVERRIDE=1 重开，"
+            "或删掉 %s" % path) if path else (
+            "；确实买了加油包要接着打：设 BOSS_LIMIT_OVERRIDE=1 重开")
+    return ("[[STOP:LIMIT]] 平台上限、今日剩余 0：%s 今天已撞过（%s）—— "
+            "开批前预检拦截，这批不跑%s" % (who, line[:80], tail))
+
+
+def _block(self, why, log):
+    s = getattr(self, "summary", None)
+    try:
+        if s is not None:
+            s.aborted = True
+            try:
+                s.details.append("已停止：" + why)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:
+        self._risk_abort_why = why
+    except Exception:
+        pass
+    _say(log, "error", "%s %s", MARK, why)
+    try:
+        from . import boss_greet as bg
+        raise bg.Aborted(why)
+    except AttributeError:
+        # 版本对不上：退化成「标 aborted + 返回」，别把开批搞崩。
+        return s
+    except TypeError:
+        from . import boss_greet as bg
+        raise bg.Aborted()
+
+
+def install(log=print):
+    if not _on():
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        log("%s 装不上（不影响跑批）：%s" % (MARK, exc))
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        return False
+    orig = getattr(cls, "_run_all", None)
+    if not callable(orig):
+        log("%s 找不到 _run_all（版本对不上？），不装" % MARK)
+        return False
+    if getattr(orig, "_limitstate", False):
+        return True
+
+    def _run_all_precheck(self, *a, **k):
+        if not _on() or getattr(self, "dry_run", False):
+            return orig(self, *a, **k)
+        s = getattr(self, "summary", None)
+        if s is not None and getattr(s, "aborted", False):
+            return orig(self, *a, **k)
+        _acct()
+        line = _marker()
+        if not line:
+            STATE["allowed"] += 1
+            return orig(self, *a, **k)
+        STATE["checked"] += 1
+        if _override():
+            STATE["allowed"] += 1
+            _say(log, "warning",
+                 "%s 今天撞过上限（%s），但设了 BOSS_LIMIT_OVERRIDE=1 —— "
+                 "预检放行，这批照跑（额度是否恢复以平台为准）", MARK, line[:60])
+            return orig(self, *a, **k)
+        STATE["blocked"] += 1
+        return _block(self, _why(line, _acct()), log)
+
+    _run_all_precheck.__name__ = "_run_all"
+    _run_all_precheck.__doc__ = getattr(orig, "__doc__", None)
+    _run_all_precheck._limitstate = True
+    _run_all_precheck._inner = orig
+    cls._run_all = _run_all_precheck
+
+    _say(log, "info",
+         "%s 已装：开批前查当日/本账号上限留痕；今天撞过就拦下不跑"
+         "（BOSS_LIMIT_PRECHECK=0 关，BOSS_LIMIT_OVERRIDE=1 单次放行）", MARK)
+    line = _marker()
+    if line:
+        _say(log, "warning",
+             "%s 今天已撞过每日上限（%s）—— 这批开跑会被预检拦下；"
+             "确实买了加油包：设 BOSS_LIMIT_OVERRIDE=1 再开", MARK, line[:60])
+    return True

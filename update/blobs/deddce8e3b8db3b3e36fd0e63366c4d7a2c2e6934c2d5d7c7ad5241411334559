@@ -1,0 +1,199 @@
+# -*- coding: utf-8 -*-
+r"""patchaudit —— 补丁层自检：谁包了谁、谁慢、有没有重复包。
+
+背景（2026-12-09）
+------------------
+补丁层现在 125 个包，全靠 `install()` 里 setattr 改类/模块方法。出问题只能翻
+日志猜「这个函数是谁包的」，也没人知道启动时哪个补丁最慢、有没有同一方法被
+包了三四层。这里在 bootstrap.install_all 的循环里做一次快照对比：
+
+  每个补丁安装前后，对一批热点可调用对象取 id()；变了就记「本补丁包了它」。
+
+产物：
+  logs\补丁自检.json   —— 每个补丁的耗时/是否装上/包了哪些方法，
+                          以及每个热点方法的包装链（按安装顺序）
+  logs\app-*.log       —— 3 行摘要（总耗时、最慢 5 个、包得最深的方法）
+
+不改任何行为；只在启动时读一次属性，成本可忽略。
+回滚：删 bootstrap 里的两处调用，或 BOSS_PATCHAUDIT=0。
+"""
+import json
+import os
+import sys
+import time
+
+_ON = {"v": None}
+_STEPS = []
+_STATE = {"prev": None, "t": 0.0, "name": None, "chain": {}}
+
+
+def _on():
+    if _ON["v"] is None:
+        _ON["v"] = str(os.environ.get("BOSS_PATCHAUDIT", "1")).strip() != "0"
+    return _ON["v"]
+
+
+def _hot():
+    """热点可调用对象（label -> callable）。缺的模块/属性自动跳过。"""
+    out = {}
+    try:
+        from rpa_replica import profpick as pp
+        for n in ("_all", "_cat", "_chips", "_grid_items", "_grid_cols",
+                  "_grid_all", "_grid", "_drawer_majors", "_click_rect",
+                  "_wheel", "_save_picker", "_close_picker", "_add_one",
+                  "_remove", "_picker_open", "_find_edit", "apply_majors"):
+            f = getattr(pp, n, None)
+            if f is not None:
+                out["profpick." + n] = f
+    except Exception:
+        pass
+    try:
+        from rpa_replica import filter_ui as fu
+        for n in ("click", "open_drawer", "close_drawer", "drawer_open",
+                  "age_geometry", "confirm_ex", "set_age_range"):
+            f = getattr(fu, n, None)
+            if f is not None:
+                out["filter_ui." + n] = f
+    except Exception:
+        pass
+    try:
+        from rpa_replica import uia as u
+        for n in ("find_window", "_walk", "element_from_point"):
+            f = getattr(u, n, None)
+            if f is not None:
+                out["uia." + n] = f
+        f = getattr(u.Element, "invoke", None)
+        if f is not None:
+            out["uia.Element.invoke"] = f
+    except Exception:
+        pass
+    try:
+        from rpa_replica import win32 as w
+        for n in ("click", "wheel", "key"):
+            f = getattr(w, n, None)
+            if f is not None:
+                out["win32." + n] = f
+    except Exception:
+        pass
+    try:
+        from rpa_replica import boss_greet as bg
+        for n in ("greet_one", "_greet_one_post", "scrape_post_names"):
+            f = getattr(bg, n, None)
+            if f is not None:
+                out["boss_greet." + n] = f
+        cls = getattr(bg, "GreetRunner", None)
+        for n in ("_reqs", "_kw_verdict", "_kw_fallback_ok",
+                  "_judge_scan", "_verdict_detail"):
+            f = getattr(cls, n, None) if cls is not None else None
+            if f is not None:
+                out["GreetRunner." + n] = f
+    except Exception:
+        pass
+    # 关键词判定链：judge 被 kwdedupe/kwfix/kwfix2/judgenorm/kwhy/kwgate 逐层包，
+    # split_must 被 kwgate 包。列进热点后，谁把包装覆盖掉/重复包会在
+    # 补丁自检.json 的 chain 里直接显形。
+    try:
+        from rpa_replica import keyword as _kw
+        f = getattr(_kw, "judge", None)
+        if f is not None:
+            out["keyword.judge"] = f
+    except Exception:
+        pass
+    try:
+        from rpa_replica import aijudge as _aj
+        for n in ("split_must", "mix_rules"):
+            f = getattr(_aj, n, None)
+            if f is not None:
+                out["aijudge." + n] = f
+    except Exception:
+        pass
+    return out
+
+
+def begin():
+    if not _on():
+        return False
+    _STATE["prev"] = {k: id(v) for k, v in _hot().items()}
+    _STATE["t"] = time.time()
+    return True
+
+
+def step(name):
+    """在某个补丁 install() 返回后调用：记耗时与该补丁包的（热点）方法。"""
+    if not _on() or _STATE["prev"] is None:
+        return
+    now = time.time()
+    cur = {k: id(v) for k, v in _hot().items()}
+    wrapped = [k for k, v in cur.items()
+               if k in _STATE["prev"] and _STATE["prev"][k] != v]
+    dt_ms = int((now - _STATE["t"]) * 1000)
+    _STEPS.append({"name": name, "ms": dt_ms, "wrapped": wrapped})
+    for k in wrapped:
+        _STATE["chain"].setdefault(k, []).append(name)
+    _STATE["prev"] = cur
+    _STATE["t"] = now
+
+
+def finish(results, log=print):
+    if not _on():
+        return None
+    try:
+        steps = list(_STEPS)
+        meta = {"when": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "python": sys.version.split()[0],
+                "patch_count": len([1 for _n, ok in results if ok]),
+                "failed": [n for n, ok in results if not ok],
+                "total_ms": sum(s["ms"] for s in steps),
+                "steps": steps,
+                "chain": _STATE["chain"]}
+        # 同一方法被 <=1 个补丁包是正常；>=3 个要能一眼看见
+        deep = {k: v for k, v in _STATE["chain"].items() if len(v) >= 3}
+        meta["deep"] = deep
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        outdir = os.path.join(here, "logs")
+        try:
+            os.makedirs(outdir, exist_ok=True)
+        except Exception:
+            pass
+        p = os.path.join(outdir, "补丁自检.json")
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, p)
+        slow = sorted(steps, key=lambda s: -s["ms"])[:5]
+        # 一份人能直接看的 txt（GUI 下 install 日志走 stdout，看不到；导出诊断会带 logs）
+        try:
+            with open(os.path.join(outdir, "补丁自检.txt"), "w",
+                      encoding="utf-8") as f:
+                f.write("补丁自检 %s\n" % meta["when"])
+                f.write("装上 %d 个 / 失败 %d 个 / 安装总耗时 %dms\n"
+                        % (meta["patch_count"], len(meta["failed"]),
+                           meta["total_ms"]))
+                f.write("最慢：%s\n" % "、".join(
+                    "%s %dms" % (s["name"], s["ms"]) for s in slow))
+                f.write("\n包装 ≥3 层的方法：\n")
+                for k, v in deep.items():
+                    f.write("  %s <- %s\n" % (k, " / ".join(v)))
+                f.write("\n每个补丁包的（热点）方法：\n")
+                for s in steps:
+                    if s["wrapped"]:
+                        f.write("  %-14s %4dms  %s\n"
+                                % (s["name"], s["ms"], "、".join(s["wrapped"])))
+        except Exception:
+            pass
+        log("[补丁自检] %d 个装上 / %d 个失败，安装总耗时 %.1fs；最慢：%s"
+            % (meta["patch_count"], len(meta["failed"]),
+               meta["total_ms"] / 1000.0,
+               "、".join("%s %dms" % (s["name"], s["ms"]) for s in slow)))
+        if deep:
+            log("[补丁自检] 包装 ≥3 层的方法：%s"
+                % "；".join("%s ← %s" % (k, "/".join(v))
+                            for k, v in list(deep.items())[:8]))
+        log("[补丁自检] 明细 -> %s" % p)
+        return p
+    except Exception as exc:
+        try:
+            log("[补丁自检] 写不出报告（不影响跑批）：%s" % exc)
+        except Exception:
+            pass
+        return None

@@ -1,0 +1,57 @@
+# -*- coding: utf-8 -*-
+"""noconsole.py —— 全局压掉子进程弹出的黑色 CMD / PowerShell 窗口（2026-11-22）。
+
+用户原话：「程序里面不要弹出来什么 CMD 啊，或者像那些别的那种命令窗口，
+或者是别的什么窗口，就全弄在这个程序里面。」
+
+根因：主程序是 pythonw（自己没有控制台），它 spawn 任何控制台程序
+（python.exe / cmd.exe / powershell.exe / *.bat）时，Windows 会给子进程
+新建一个控制台窗口 —— 用户看到的就是跑一下弹一个黑框。
+
+做法：在补丁层把 subprocess.Popen 全局包一层（run / check_output 都走它）：
+目标明显是控制台程序、且没显式声明窗口行为时，强制加 CREATE_NO_WINDOW。
+GUI 程序（explorer / notepad / os.startfile 打开的文件）不受影响，照常弹。
+"""
+import os
+import subprocess
+
+NO_WIN = 0x08000000          # CREATE_NO_WINDOW
+SKIP_FLAGS = 0x08000000 | 0x00000008 | 0x00000010   # 已声明 NO_WIN/DETACHED/NEW_CONSOLE 的不动
+CONSOLE_EXE = {"python.exe", "pythonw.exe", "cmd.exe", "cmd", "conhost.exe",
+               "powershell.exe", "powershell", "pwsh.exe", "pwsh",
+               "tesseract.exe", "ffmpeg.exe", "ffprobe.exe"}
+CONSOLE_EXT = (".bat", ".cmd", ".ps1")
+
+
+def _target_name(args):
+    """从 Popen 的 args 里掏出可执行文件名（小写）。掏不到就空串。"""
+    try:
+        head = args[0] if isinstance(args, (list, tuple)) else args
+    except Exception:
+        return ""
+    if not isinstance(head, str):
+        return ""
+    return os.path.basename(head.strip().strip('"')).lower()
+
+
+def install(log=print):
+    if getattr(subprocess, "_noconsole_wrapped", False):
+        return False
+    orig = subprocess.Popen
+
+    def popen(args, *a, **k):
+        try:
+            flags = int(k.get("creationflags", 0) or 0)
+            if not flags & SKIP_FLAGS:
+                name = _target_name(args)
+                if name and (name in CONSOLE_EXE
+                             or name.endswith(CONSOLE_EXT)):
+                    k["creationflags"] = flags | NO_WIN
+        except Exception:
+            pass
+        return orig(args, *a, **k)
+
+    subprocess.Popen = popen
+    subprocess._noconsole_wrapped = True
+    log("[noconsole] Popen 已包：控制台子进程一律 CREATE_NO_WINDOW，不再弹黑框")
+    return True

@@ -1,0 +1,343 @@
+# -*- coding: utf-8 -*-
+"""navscan.py —— 第 34 步「先把当前列表读一遍」卡在消息页：先点回「推荐」再读。
+
+现场（2026-12-04 操作者第三次反馈 + 截图）
+------------------------------------------
+HUD 停在：
+
+    阶段 9/12 · 先把列表跑一遍
+    第 34 步：先把当前列表读完（只读不点），最多 10 人
+    已打招呼 0/100 ｜ 岗位 1/3 验证工程师（VMP/体系）… ｜ 已用 01:47
+
+客户端左侧导航高亮在「消息」上，右栏还能看到候选人卡片；人点一下下面的
+「推荐」，列表立刻回来，程序接着筛岗位条件、接着扫。
+
+为什么前两个补丁没盖住
+----------------------
+navback 包的是 `_reload_list_page`（F5 之前）和 `_goto_recommend`；
+navwait 包的是 `_unstick_empty_list` / `_restart_if_degraded`。
+可这一段的实际入口是 `_scan_cards`（HUD 那句「先把当前列表读到底（只读不点）」
+就在它里面），它**从头到尾不经过上面任何一条**：
+    · 它直接 `screen_cards()` 读当前屏，看到什么读什么；
+    · 页面在消息页时，读到的不是候选人卡片（或读不到「打招呼」），
+      扫不出人也不会触发 F5/重启阶梯 —— 人就一直停在「第 34 步」。
+所以必须单独给读列表这条路加一道「先回推荐」的闸。
+
+这个补丁做三件事（都只点左侧「推荐」，不碰别的）
+------------------------------------------------
+  ① `_scan_cards` 进门前：如果屏上明显是消息页（有「消息/未选中联系人/
+     新招呼…」等特征、且没有筛选栏），先点一次「推荐」，等列表画出来再读；
+  ② 读完返回 0 人、页面还在消息页：再点一次「推荐」，重读一遍；
+  ③ 扫描过程中 `BossLocator.screen_cards`（`_scan_cards` 里读这一屏的入口）
+     读到 0 张卡：同样先点「推荐」再重读这一屏
+     （只在 `_scan_cards` 正在跑的窗口里生效，平时读卡片一分钱不多花）。
+另外 `_preview_gate` 开工前试判也先回推荐，避免在消息页上试判出 0 个按钮。
+
+闸门
+----
+  · dry_run、停止按钮、`summary.aborted`、登录/验证/扫码页：一律不点；
+  · 只在「认得出是消息页」时点，其它非推荐页不盲点；
+  · 额度独立：每岗最多 12 次、隔 8 秒（不跟 navback 的 4 次额度互挤）；
+  · 只点左侧「推荐」；筛选、关键词、阈值、次数、打招呼按钮一个字不碰。
+
+回滚：`bootstrap.PATCHES` 删 "navscan"；或 `BOSS_NAVSCAN=0`；文件留着。
+"""
+import os
+import time
+
+SCAN_COOLDOWN = 4.0        # 两次「扫描中回推荐」之间至少隔这么久
+STATE = {"post": "", "last": 0.0, "ok": 0, "n": 0}
+_ACTIVE = {"n": 0, "runner": None}   # 正在 _scan_cards 里的层数 / 当前 Runner
+
+_now = time.time
+
+
+def _say(log, msg, *a):
+    try:
+        text = (msg % a) if a else msg
+    except Exception:
+        text = msg
+    for fn in (getattr(log, "info", None), log if callable(log) else None):
+        try:
+            if fn is not None:
+                fn(text)
+                return
+        except Exception:
+            continue
+
+
+def _on():
+    return str(os.environ.get("BOSS_NAVSCAN", "1") or "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def _post_key(self):
+    try:
+        from . import navback as nb
+        return nb._post_key(self)
+    except Exception:
+        return ""
+
+
+def _page_state(self):
+    """读一次页面身份（pagename）。读不到返回 None —— 读不到就不判、不动手。"""
+    try:
+        from . import navback as nb
+        from . import pagename as pn
+        hwnd = nb.hwnd_of(self)
+        if not hwnd:
+            return None
+        return pn.page_id(hwnd)
+    except Exception:
+        return None
+
+
+def _off_feed(self):
+    """明确不是「推荐牛人」页才返回 True（职位/数据/道具/搜索结果…）。
+
+    2026-12-09 操作者：「不小心点到 BOSS 其他界面或者点开简历，也应该能识别、
+    回正常流程」。原来这里只认消息页（chat_now），点去「职位」页就永远不回。
+    只在读到页面身份、且文档里确实没有「推荐牛人」时才算 off —— 树读不到
+    （kind=unreadable）一律不动，免得把正常机器误伤。
+    """
+    d = _page_state(self)
+    if not d:
+        return False
+    if str(d.get("kind") or "") in ("unreadable",):
+        return False
+    docs = [str(x or "") for x in (d.get("docs") or [])]
+    if not docs:
+        return False
+    if any("推荐牛人" in x for x in docs):
+        return False          # 还在推荐页（可能只是浮层），交给浮层处理
+    return True
+
+
+_OVERLAY_MARKS = ("在线简历", "附件简历", "简历详情", "关闭简历",
+                  "简历预览", "完整简历")
+
+
+def _overlay_now(self):
+    """当前是不是我们自己/人点开的简历浮层（特征词 + 没有筛选栏）。
+
+    只在这些词出现时按 Esc；正常列表页也有「不合适/收藏」这类按钮的话，
+    有筛选栏就说明不是浮层，直接放过。
+    """
+    try:
+        d = _page_state(self)
+        if d and str(d.get("filter") or "") == "yes":
+            return False
+        from . import navback as nb
+        names = nb.names_of(self)
+        hits = [m for m in _OVERLAY_MARKS if any(m in n for n in names)]
+        return hits
+    except Exception:
+        return []
+
+
+def _esc_close(self, why, log):
+    """Esc 两次关掉简历预览/附件预览，等页面回推荐页。"""
+    try:
+        import ctypes
+        from . import navback as nb
+        hwnd = nb.hwnd_of(self)
+        if not hwnd:
+            return False
+        u = ctypes.windll.user32
+        for _ in range(2):
+            u.PostMessageW(int(hwnd), 0x0100, 0x1B, 0)
+            u.PostMessageW(int(hwnd), 0x0101, 0x1B, 0)
+            time.sleep(0.35)
+        time.sleep(0.6)
+        if nb.on_feed(self):
+            _say(log, "[扫描回推荐] %s：浮层已关（Esc），回到推荐页", why)
+            return True
+    except Exception as exc:
+        _say(log, "[扫描回推荐] %s：Esc 关浮层出错：%s", why, exc)
+    return False
+
+
+def _ensure(self, why, log, bg):
+    """明确是消息页/其他页签/简历浮层 → 回收并等列表。返回 True=列表回来了。"""
+    try:
+        if getattr(self, "dry_run", False):
+            return False
+        try:
+            self._stop_gate()
+        except Exception:
+            return False
+        try:
+            if getattr(getattr(self, "summary", None), "aborted", False):
+                return False
+        except Exception:
+            pass
+        from . import navback as nb
+        # 浮层判定放最前：简历预览开在推荐页上时 on_feed 仍然是 True，
+        # 放在后面会永远被「已经在推荐页」挡掉（2026-12-09 实机反馈）。
+        ov = _overlay_now(self)
+        if ov:
+            STATE["ok"] += 1
+            _say(log, "[扫描回推荐] %s：识别到浮层（%s）→ Esc 关掉",
+                 why, "、".join(ov[:3]))
+            if _esc_close(self, why, log):
+                try:
+                    self._wait_list_ready(6.0)
+                except Exception:
+                    time.sleep(1.0)
+                return True
+            return False
+        if nb.on_feed(self):
+            return False
+        if nb.stop_now(self):
+            return False
+        if not nb.chat_now(self):
+            if not _off_feed(self):
+                return False      # 读不出页面身份 / 还在推荐页：不盲点
+            _say(log, "[扫描回推荐] %s：页面不是推荐页（职位/数据/道具…）→ 点「推荐」",
+                 why)
+        ok = bool(nb.recover_scan(self, why, log, bg, wait=8.0))
+        if not ok:
+            # 2026-12-09 实测：人在「职位」页时点「推荐」能切回来，但切页动画
+            # 有时比 6~8 秒的等待窗晚一拍 —— 页面已经回来了，函数却报失败，
+            # 上层会当成「没救回来」。这里补一次迟到确认。
+            try:
+                time.sleep(1.2)
+                if nb.on_feed(self):
+                    ok = True
+                    _say(log, "[扫描回推荐] %s：点完晚到一步，列表已经回来了", why)
+            except Exception:
+                pass
+        if ok:
+            STATE["ok"] += 1
+            try:
+                self._wait_list_ready(6.0)
+            except Exception:
+                time.sleep(1.0)
+            _say(log, "[扫描回推荐] %s —— 列表回来了，接着读这一屏", why)
+        return ok
+    except Exception as exc:
+        _say(log, "[扫描回推荐] %s：检查/点击出错（照原流程读）：%s", why, exc)
+        return False
+
+
+def _wrap_scan(cls, log, bg):
+    orig = getattr(cls, "_scan_cards", None)
+    if orig is None or getattr(orig, "_navscan_scan", False):
+        return False
+
+    def scan_navscan(self, *a, **k):
+        _ensure(self, "第 34 步读列表前", log, bg)
+        prev = _ACTIVE.get("runner")
+        _ACTIVE["n"] += 1
+        _ACTIVE["runner"] = self
+        try:
+            out = orig(self, *a, **k)
+        finally:
+            _ACTIVE["runner"] = prev
+            _ACTIVE["n"] -= 1
+        try:
+            if not out and _ensure(self, "读到 0 人、页面还在消息页", log, bg):
+                out = orig(self, *a, **k)
+        except Exception as exc:
+            _say(log, "[扫描回推荐] 重读出错（按原结果走）：%s", exc)
+        return out
+
+    scan_navscan.__name__ = "_scan_cards"
+    scan_navscan.__doc__ = getattr(orig, "__doc__", None)
+    scan_navscan._navscan_scan = True
+    cls._scan_cards = scan_navscan
+    return True
+
+
+def _wrap_screen(bg, log):
+    """读卡片的 screen_cards 挂在 BossLocator 上（_scan_cards 里是 self.loc.screen_cards()）。"""
+    cls = getattr(bg, "BossLocator", None)
+    if cls is None:
+        return False
+    orig = getattr(cls, "screen_cards", None)
+    if orig is None or getattr(orig, "_navscan_screen", False):
+        return False
+
+    def screen_navscan(loc, *a, **k):
+        out = orig(loc, *a, **k)
+        if _ACTIVE["n"] <= 0 or out:
+            return out
+        runner = _ACTIVE.get("runner")
+        if runner is None:
+            return out
+        now = _now()
+        if now - STATE["last"] < SCAN_COOLDOWN:
+            return out
+        STATE["last"] = now
+        if _ensure(runner, "扫描中这一屏读到 0 张卡", log, bg):
+            try:
+                return orig(loc, *a, **k)
+            except Exception as exc:
+                _say(log, "[扫描回推荐] 重读这一屏出错（按原结果走）：%s", exc)
+        return out
+
+    screen_navscan.__name__ = "screen_cards"
+    screen_navscan.__doc__ = getattr(orig, "__doc__", None)
+    screen_navscan._navscan_screen = True
+    cls.screen_cards = screen_navscan
+    return True
+
+
+def _wrap_preview(cls, log, bg):
+    orig = getattr(cls, "_preview_gate", None)
+    if orig is None or getattr(orig, "_navscan_preview", False):
+        return False
+
+    def preview_navscan(self, *a, **k):
+        _ensure(self, "开工前试判之前", log, bg)
+        return orig(self, *a, **k)
+
+    preview_navscan.__name__ = "_preview_gate"
+    preview_navscan.__doc__ = getattr(orig, "__doc__", None)
+    preview_navscan._navscan_preview = True
+    cls._preview_gate = preview_navscan
+    return True
+
+
+def install(log=print):
+    if not _on():
+        _say(log, "[扫描回推荐] BOSS_NAVSCAN=0：本补丁不装")
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        _say(log, "[扫描回推荐] 装不上（不影响跑批）：%s", exc)
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        _say(log, "[扫描回推荐] 找不到 GreetRunner（版本对不上？）")
+        return False
+    if getattr(cls, "_navscan", 0) >= 1:
+        return False
+    if not getattr(cls, "_navback", 0):
+        _say(log, "[扫描回推荐] 前置 navback 没装，跳过（不影响跑批）")
+        return False
+
+    done = []
+    try:
+        if _wrap_scan(cls, log, bg):
+            done.append("读列表前先回推荐")
+    except Exception as exc:
+        _say(log, "[扫描回推荐] 包 _scan_cards 失败：%s", exc)
+    try:
+        if _wrap_screen(bg, log):
+            done.append("扫到空屏再回推荐")
+    except Exception as exc:
+        _say(log, "[扫描回推荐] 包 screen_cards 失败：%s", exc)
+    try:
+        if _wrap_preview(cls, log, bg):
+            done.append("开跑试判前先回推荐")
+    except Exception as exc:
+        _say(log, "[扫描回推荐] 包 _preview_gate 失败：%s", exc)
+
+    cls._navscan = 1
+    if done:
+        _say(log, "[扫描回推荐] 已挂：%s（每岗最多 12 次、隔 %.0f 秒；dry-run、"
+                  "登录/验证页、停止按钮一律不点；BOSS_NAVSCAN=0 可关）"
+             % ("；".join(done), SCAN_COOLDOWN))
+    return bool(done)

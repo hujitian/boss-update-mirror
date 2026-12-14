@@ -1,0 +1,211 @@
+# -*- coding: utf-8 -*-
+"""kwfix2.py —— 「0-1」这类带分隔符的数字词，只认真正的 0 到 1（2026-11-27）。
+
+背景（实机复现，3730 张真实卡片）：
+
+    词条 `0-1`（只出现在「工程主管」这一岗的 47 个加分词里，全库仅此 1 词）
+      引擎的匹配方式是「0 + 任意个标点/空格 + 1」，于是：
+        「2013」/「2019.12」/「2001」  → 命中（年份）      ← 假的
+        「10-15K」/「100-150」        → 命中（薪资）      ← 假的
+        「从 0 到 1 量产」            → 不命中            ← 真的，反而抓不到
+      全库 2825 张卡命中过它，2754 张是上面这类假证据；工程主管名下 537 张卡：
+      UI 存档（need=2）放行 48 张，32 张靠这个假命中凑数 → 装本补丁后 48 → 16；
+      历史快照（need=3）放行 15 张 → 15 → 6。全库靠真跨度留下的 71 张一个没掉。
+
+修法（只删假证据，不新增放行）：
+    该词命中后，回到原文找「0 + 空白/标点/`到`/`至` + 1」的真实跨度；
+    · 有任何一处跨度两侧都不是数字  → 保留（「0-1」「0 到 1」「0-1年」）
+    · 全部跨度都粘在数字里          → 删掉这次命中（「2013」「10-15K」）
+
+    注意：不往 hits 里补词 —— 引擎没匹配上的就是没匹配上，本补丁只减不增。
+    上面那张「从0到1」的卡之所以还能留下，是因为它原文里同时有年份命中，
+    删假证据时用真跨度把它保住了；整卡没有任何 0/1 的卡不会被这条补上。
+
+    实测（完整补丁链、按名册归属岗位）：工程主管 UI 存档 need=2 时 48 → 16，
+    历史快照 need=3 时 15 → 6；其他 13 岗词表里没有带分隔符的数字词，一个都不受影响。
+
+回滚：从 bootstrap.PATCHES 去掉 "kwfix2"。
+"""
+import re
+
+STATE = {"judged": 0, "trimmed": 0, "dropped": 0, "kept": 0}
+SEPS = u"-－—–~～_/·"
+# 引擎认的间隔：空白 + 标点；「到/至」是这个词本来的意思，也认
+# 不加「.」：日期 2015.01 里的 0.1 是「1 月」，不是 0 到 1
+_GAP = u"[\\s" + re.escape(SEPS) + u"到至]"
+_GAPSET = set(u" \t\r\n\u3000." + SEPS + u"到至")
+_DIGIT = re.compile(r"\d")
+
+
+def _span_re(term):
+    """把词条编译成「引擎跨度 + 到/至」的正则。"""
+    parts = []
+    for ch in term.lower():
+        if ch in SEPS:
+            # 2026-11-29 从 "*" 收紧成 "+"：零分隔符匹配会把引擎的宽松命中直接放行
+            # ——「游戏平台01经验」「2019年01月入职」「35年工作经验」全被当成
+            # 0-1 / 3-5年 的真跨度过审。至少要有一个真空格/分隔符/「到/至」，
+            # 「0-1」「0 到 1」「3-5年」照常认，两侧不粘数字的口径不变。
+            parts.append(_GAP + u"+")
+        else:
+            parts.append(re.escape(ch))
+    return re.compile(u"".join(parts))
+
+
+def _flank_ok(t, s, e):
+    """跨度两侧跳过空白/标点后不能还是数字。
+
+    「2019-01」→ 左边隔着 '-' 是 9  → 日期，不算
+    「从 0 到 1 的」→ 左边是「从」       → 算
+    """
+    i = s - 1
+    while i >= 0 and t[i] in _GAPSET:
+        i -= 1
+    if i >= 0 and t[i].isdigit():
+        return False
+    j = e
+    while j < len(t) and t[j] in _GAPSET:
+        j += 1
+    if j < len(t) and t[j].isdigit():
+        return False
+    return True
+
+
+def _ok(text, term):
+    """词条里同时有数字和分隔符时，必须有两侧不粘数字的真实跨度。
+
+    「2013」            → 左边是 2              → 不算
+    「10-15K」          → 左边是 1              → 不算
+    「2019-01」         → 左边隔着 '-' 是 9      → 不算（日期）
+    「做过 0-1 产品」    → 两侧是空格/汉字      → 算
+    「从 0 到 1 量产」   → 两侧是空格/汉字      → 算（哪怕引擎没命中过）
+    """
+    k = (term or "").lower()
+    if not any(c in SEPS for c in k) or not _DIGIT.search(k):
+        return True
+    t = (text or "").lower()
+    pat = _span_re(k)
+    for m in pat.finditer(t):
+        if _flank_ok(t, m.start(), m.end()):
+            return True
+    return False
+
+
+def _log_info(msg, *a):
+    try:
+        from . import boss_greet
+        lg = getattr(boss_greet, "log", None)
+        if lg:
+            lg.info(msg, *a)
+    except Exception:
+        pass
+
+
+def _stash(v, dropped):
+    """留一份补丁改之前的原始命中，供日志写「原始 → 剔除 → 有效」。"""
+    try:
+        if not hasattr(v, "_kw_raw"):
+            v._kw_raw = {
+                "hits": list(getattr(v, "hits", None) or ()),
+                "score": int(getattr(v, "score", 0) or 0),
+                "points": int(getattr(v, "points", 0) or 0),
+            }
+        old = list(getattr(v, "_kw_dropped", None) or ())
+        v._kw_dropped = old + [x for x in dropped if x not in old]
+    except Exception:
+        pass
+
+
+def _rewrite(v, need, min_score, bonus_n, dead):
+    """把判定依据一次写全：原始 → 剔除 → 有效 → 门槛 → must/excludes。
+
+    2026-12-11 修：老版只写「加分只 X 分（要求 Y 分）」，把 frozen judge 已经
+    写好的 missing（必要条件没中）和 bad（命中排除词）覆盖掉了。现场因此出现
+    「评分 ≥ 要求却跳过」的假象 —— 实际是 must/excludes 挡的。这里只改文案，
+    判定、词表、阈值一个都不动。
+    """
+    try:
+        req = int(need or 0)
+        raw = getattr(v, "_kw_raw", None) or {}
+        raw_hits = list(raw.get("hits") or ())
+        raw_n = int(raw.get("score") or len(raw_hits))
+        drop = list(getattr(v, "_kw_dropped", None) or dead or ())
+        hits = list(getattr(v, "hits", None) or ())
+        missing = list(getattr(v, "missing", None) or ())
+        bad = list(getattr(v, "bad", None) or ())
+        eff_n = int(getattr(v, "score", 0) or 0)
+        eff_p = int(getattr(v, "points", 0) or 0)
+        parts = []
+        if raw_hits and (drop or raw_n != eff_n):
+            parts.append("原始命中 %d 条：%s" % (raw_n, "、".join(raw_hits)))
+        if drop:
+            parts.append("剔除 %d 条：%s（假跨度/误命中）" % (
+                len(drop), "、".join(drop)))
+        if hits:
+            parts.append("有效 %d 条 / %d 分（要求 ≥%d 分）：%s" % (
+                eff_n, eff_p, req, "、".join(hits)))
+        else:
+            parts.append("有效 0 条（要求 ≥%d 分）：一条没中（读了 %d 字）" % (
+                req, int(getattr(v, "length", 0) or 0)))
+        if missing:
+            parts.append("缺必要条件：%s" % "、".join(missing))
+        if bad:
+            parts.append("命中排除词：%s" % "、".join(bad))
+        v.why = "｜".join(parts)
+    except Exception:
+        pass
+
+
+def install(log=print):
+    try:
+        from . import keyword as kw
+    except Exception as exc:
+        log("[关键词2] 装不上（不影响跑批）：%s" % exc)
+        return False
+    if getattr(kw, "_kwfix2", False) or getattr(kw.judge, "_kwfix2", False):
+        return True
+    orig = kw.judge
+
+    def judge_fixed(text, must=(), bonus=(), exclude_keywords=(), need: int = 0,
+                    alias_auto: bool = True, fuzzy: bool = False,
+                    min_score: int = 0):
+        v = orig(text, must, bonus, exclude_keywords, need=need,
+                 alias_auto=alias_auto, fuzzy=fuzzy, min_score=min_score)
+        STATE["judged"] += 1
+        hits = list(getattr(v, "hits", None) or ())
+        if not hits:
+            return v
+        keep = [i for i, h in enumerate(hits) if _ok(text, h)]
+        if len(keep) == len(hits):
+            STATE["kept"] += 1
+            return v
+        wts = list(getattr(v, "weights", None) or [])
+        pts = list(getattr(v, "pts", None) or [])
+        dead = [hits[i] for i in range(len(hits)) if i not in keep]
+        _stash(v, dead)
+
+        v.hits = [hits[i] for i in keep]
+        v.weights = [wts[i] for i in keep if i < len(wts)]
+        v.pts = [pts[i] for i in keep if i < len(pts)]
+        v.score = len(v.hits)
+        v.points = sum(v.pts)
+        v.wscore = sum(v.weights)
+        if need and v.score < int(need):
+            v.ok = False
+        if min_score and v.wscore < int(min_score):
+            v.ok = False
+        _rewrite(v, need, min_score, len(list(bonus or ())), dead)
+        if v.ok:
+            STATE["kept"] += 1
+        else:
+            STATE["trimmed"] += 1
+            STATE["dropped"] += len(dead)
+            _log_info(u"[关键词2] 剔除 %s（带分隔符却未字面出现）", u"、".join(dead))
+        return v
+
+    judge_fixed.__name__ = "judge"
+    judge_fixed._kwfix2 = True
+    kw.judge = judge_fixed
+    kw._kwfix2 = True
+    log("[关键词2] 已装：0-1 这类词只认真正的 0 到 1（年份/薪资不算）")
+    return True

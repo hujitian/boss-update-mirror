@@ -1,0 +1,115 @@
+# 修复记录 20261112-08：「筛选我自己设」（2.10.9）
+
+日期：2026-11-12
+版本标识：2.10.9
+用户提问（2026-11-12 15:4x）：
+
+> 「加一个手动筛岗位的按钮」
+
+---
+
+## 一、先分清三样东西，别再混
+
+| 配置 | 界面位置 | 谁管岗位 | 谁管筛选 |
+| --- | --- | --- | --- |
+| `manual_mode`（v2.9.24，早就有） | 跑法单选「手动」 | **你**（程序不读名单、不切岗） | 你（程序不动抽屉） |
+| **`filter_manual`（本版新增）** | 跑法右边那个勾「筛选我自己设」 | 程序（照旧读名单、切岗） | **你**（程序不点抽屉） |
+| 两个都不勾 | 默认 | 程序 | 程序（阶段 6 自动勾） |
+
+用户要的是中间那个：岗位照旧自动，只把「筛选」这一步让出来。
+
+## 二、为什么值得加
+
+阶段 6「先筛岗位」是本项目最贵的一步，而且会覆盖手设：
+
+| 批次（2026-11-12） | 阶段 6 耗时 |
+| --- | --- |
+| 13:15 采购机加件 | 79 s |
+| 12:55 SQA电子料 | **816 s（13.6 分钟）** |
+
+`_apply_filters()` 走 `filter_ui.apply_spec()`：开抽屉 → 逐项勾 → 点确定。
+它勾的就是**方案里那一套**，你在 BOSS 里手设的条件会被整个覆盖。所以这一档
+不是「省时间」那么简单 —— 它同时解决「我设的筛选被冲掉」。
+
+## 三、改了什么（四处，全部最小改动）
+
+### 3.1 引擎 `rpa_replica/boss_greet.py`
+
+- `GreetConfig.filter_manual: bool = False` + `from_dict` 解析（`greet.filter_manual`）。
+- `GreetRunner._filter_manual()`：读这面旗，跟 `_manual_mode()` 分开两个方法 ——
+  这两个开关的语义必须能各读各的。
+- `_greet_one_post()` 的筛选阶段多一支：
+
+```python
+if manual:                       # v2.9.24 手动模式：连框都不弹
+    ...
+elif self._filter_manual():      # v2.10.9：只让出筛选
+    _spec, _src = self._resolve_filter_spec(post)
+    log.info("【先筛岗位】岗位「%s」：筛选条件由你在 BOSS 里设（filter_manual 开着）"
+             "→ 本岗不点抽屉、不改当前筛选；关键词与次数照旧自动"
+             "（方案里还有 %d 个小节没用上，来自%s）", ...)
+elif self._apply_filters(post) == "stop":
+    ...
+```
+
+日志那行特意写了「方案里还有 N 个小节没用上」—— 不点抽屉是你的选择，
+但得让人一眼看见「这套方案这次没生效」，免得下次对着方案怀疑程序。
+
+### 3.2 界面 `boss_greet_app.py`
+
+- `var_filter_manual`（跟 `greet.filter_manual` 走）+ 跑法那一行的 Checkbutton
+  「筛选我自己设（每岗弹窗，程序不点抽屉）」。
+- `_on_mode_change()`：勾上时提示语换成「岗位照旧自动读、自动切，只把筛选让出来」；
+  切到手动模式时这个勾**灰掉**（那一档本来就不动筛选），值保留。
+- `_ask_filters()`：勾了这个选项时**每次都问**，哪怕岗位方案里有筛选
+  （原来有方案就直接 `return "go"` 静默跳过 —— 那样人永远收不到这个闸门）。
+- `_filters_dialog(post_name, manual=...)`：专门的文案 + 按钮改叫「继续开打」，
+  并且明写「程序**不会**再动筛选抽屉，也不会覆盖你设的条件」和
+  「⚠ 没勾就直接继续 = 按 BOSS 现在这个列表打」。
+- 钩子安装条件：`if (var_prompt or var_filter_manual) and not dry` ——
+  没勾「每岗提醒」但勾了「筛选我自己设」时，闸门也必须挂上，否则这一档等于没生效。
+- `_build_run` 写 `g.filter_manual = bool(var_filter_manual) and not manual`。
+- 配置键说明表加一行（设置页能看到这个键是干什么的）。
+
+## 四、有意为之的三条边界
+
+1. **不弹两次框。** 每岗本来就有 `_before_post` 闸门，这一档复用它：你点「继续」
+   就是「筛选我设好了」。再加一个框只会让人烦。
+2. **不校验筛选是否生效。** v2.9.12 那道「0 条生效就不打」的闸门仍然只在自动筛
+   那条路上；这一档由人负责，弹框里已经写明「没设就按当前列表打」。
+3. **手动模式优先。** 两个都开时走 `manual` 分支（连框都不弹），不会变成双闸门。
+
+## 五、回归
+
+- 新增 `tests/test_v2109_filter_manual.py`：**15 passed**
+  - 配置：默认关、能解析、字段进 asdict（保证存盘）；
+  - 流程：开着时 `_apply_filters` **不被调用**、`_before_post` 照旧被调用、`select_post` 照旧；
+    关着时照旧自动筛；两个都开时走手动分支（连框都不弹）；日志有「筛选条件由你在 BOSS 里设」；
+  - 界面：勾选框变量存在、保存写进 `cfg.filter_manual`、钩子安装条件含 `_filter_manual_ui()`、
+    弹框文案含「再动筛选抽屉」、手动模式下勾选框被灰掉；
+  - 行为：`_ask_filters` 有方案时默认不弹框；勾了这个选项时**必弹**且带 `manual=True`。
+- 全量（2.10.9 构建后）：**3685 passed, 22 subtests passed in 360.71s**，exit 0。
+- 顺手补的：`config.example.json` 加 `filter_manual: false` —— 否则
+  `test_config_help::test_no_stale_rows` 会把新加的说明行判成「说明没有对应的键」
+  （那份用例以 example 为基准）。**教训：加配置键要同时加 example，不只加 dataclass。**
+
+## 六、构建与部署
+
+| 产物 | 大小 | SHA-256 |
+| --- | --- | --- |
+| `dist/BOSS自动打招呼.exe`（2.10.9.0） | 38,039,210 | `E8722B2155C9683AF871495E26186858ECCAC75ED1325183B61D542FDDC52F5C` |
+| `installer/dist-installer/BOSS招聘助手-安装程序.exe` | 169,070,791 | `1A59F62307F5BD934091709EE9F7766C215AB5DFC74D5CA404BC758E78DF6D73` |
+| `dist/BOSS自动打招呼-v2.10.9.zip` | 37,779,300 | `8B642FFDD753ECB79F5176EF3EC7920029179C2E863A6496564EE1ED77DD7FBB` |
+
+- 安装包 `--selftest` → `SELFTEST OK`（problems = 无）。
+- 部署：桌面 exe 当时没被占用，部署后 sha 一致（`e8722b2155c9683a`），
+  `ProductVersion = 2.10.9.0`；`config.json` 一个字节没动（词表仍 53 条，
+  `filter_manual` 还没写进文件 = 默认关，要用得自己勾那个勾选框）。
+- 备份：`BOSS自动打招呼.exe.bak_v2109_1647`（= 2.10.8）、`使用说明.txt.bak_v2109_1647`、
+  `验收手册-v2.10.8.txt.bak_v2109_1647`。
+
+回滚一行命令：
+
+```
+copy /Y "%USERPROFILE%\Desktop\BOSS自动打招呼\BOSS自动打招呼.exe.bak_v2109_1647" "%USERPROFILE%\Desktop\BOSS自动打招呼\BOSS自动打招呼.exe"
+```

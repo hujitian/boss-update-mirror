@@ -1,0 +1,197 @@
+# -*- coding: utf-8 -*-
+"""deskguard.py —— 跑批期间盯分辨率 / DPI / 桌面会话，变了就停（2026-11-27）。
+
+现场证据
+--------
+用户 11-27 日志里有一行：
+    18:14:20 GUI 重开（窗口从 2560×1600 变 1920×1080，说明中间的会话/桌面换过）
+写操作全靠标定坐标（`greet.coords` × `coord_scale`）。一旦分辨率/DPI/缩放变了：
+  · UIA 树会休眠变空（锁屏、远程桌面接入）；
+  · 标定坐标全部点歪 —— 点歪的后果是点到别人、点到「立即重启」、点到别的程序。
+这不是逻辑错，是环境变了，程序自己还蒙在鼓里。
+
+本补丁做什么
+------------
+只在跑批期间（`_run_all` 里），做两件事：
+
+  ① **别让它睡**：`SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED |
+     ES_DISPLAY_REQUIRED)` —— 跑批时阻止自动息屏/睡眠；跑完或中止立刻复位。
+     （用户规矩本来就是「不锁屏」，这条只是把靠人守变成程序守。）
+  ② **变了就停**：每 3 秒采一次 `(屏宽, 屏高, 系统 DPI)`，和开跑时的基线比；
+     任一项变了 → 打 error 日志（写清 旧 → 新）、写进 summary、按停止整批处理
+     （`summary.aborted = True` + `mark_post_stop`），**不在坐标已失效的桌面上继续点**。
+     只警告不停批：`BOSS_DESKGUARD_ABORT=0`；整条关掉：`BOSS_DESKGUARD=0`。
+
+不碰的东西
+----------
+判定、词表、阈值、筛选、次数、点击节奏、坐标本身 —— 全不动；只读屏幕尺寸和 DPI。
+
+回滚
+----
+`bootstrap.PATCHES` 里删掉 "deskguard"；或 `BOSS_DESKGUARD=0`。
+"""
+import ctypes
+import os
+import sys
+import threading
+import time
+
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+ES_DISPLAY_REQUIRED = 0x00000002
+
+_POLL = 3.0
+_HOLD = {"flags": 0, "thread": None, "stop": None, "base": None, "fired": False}
+
+
+def _on():
+    return str(os.environ.get("BOSS_DESKGUARD", "1")).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _wake_on():
+    return str(os.environ.get("BOSS_DESKGUARD_WAKE", "1")).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _abort_on():
+    return str(os.environ.get("BOSS_DESKGUARD_ABORT", "1")).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _metrics():
+    """(屏宽, 屏高, DPI)；取不到返回 None。只读。"""
+    if not sys.platform.startswith("win"):
+        return None
+    try:
+        u32 = ctypes.windll.user32
+        w = int(u32.GetSystemMetrics(0))
+        h = int(u32.GetSystemMetrics(1))
+        try:
+            d = int(u32.GetDpiForSystem())
+        except Exception:
+            d = 0
+        if w <= 0 or h <= 0:
+            return None
+        return (w, h, d)
+    except Exception:
+        return None
+
+
+def _hold(on):
+    """开/关「别让它睡」。失败静默 —— 这是锦上添花，不该影响跑批。"""
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        k32 = ctypes.windll.kernel32
+        if on:
+            k32.SetThreadExecutionState(
+                ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
+        else:
+            k32.SetThreadExecutionState(ES_CONTINUOUS)
+    except Exception:
+        pass
+
+
+def install(log=print):
+    """装上桌面守护。返回 True = 装上了。"""
+    try:
+        from . import boss_greet
+    except Exception as exc:
+        log("[桌面守护] 装不上（不影响跑批）：%s" % exc)
+        return False
+
+    cls = getattr(boss_greet, "GreetRunner", None)
+    if cls is None:
+        log("[桌面守护] 找不到 GreetRunner（版本对不上？）")
+        return False
+    if getattr(cls, "_dg_installed", False):
+        return True
+
+    glog = getattr(boss_greet, "log", None)
+
+    def _say(level, fmt, *args):
+        for fn in (getattr(glog, level, None), getattr(glog, "info", None),
+                   log if callable(log) else None):
+            try:
+                if fn is not None:
+                    fn(fmt % args if args else fmt)
+                    return
+            except Exception:
+                continue
+
+    _orig_run_all = cls._run_all
+
+    def _run_all_guarded(self, *a, **k):
+        if not _on():
+            return _orig_run_all(self, *a, **k)
+        _HOLD["base"] = _metrics()
+        _HOLD["fired"] = False
+        if _wake_on():
+            _hold(True)
+            if _HOLD["base"]:
+                _say("info", "[桌面守护] 跑批期间已阻止自动息屏（屏 %d×%d，DPI %d）",
+                     _HOLD["base"][0], _HOLD["base"][1], _HOLD["base"][2])
+        stop = threading.Event()
+        _HOLD["stop"] = stop
+
+        def _loop():
+            while not stop.is_set():
+                stop.wait(_POLL)
+                if stop.is_set():
+                    break
+                try:
+                    now = _metrics()
+                    base = _HOLD["base"]
+                    if not now or not base or _HOLD["fired"]:
+                        continue
+                    if now == base:
+                        continue
+                    _HOLD["fired"] = True
+                    _say("error", "[桌面守护] 分辨率/DPI 变了：%d×%d DPI %d → %d×%d DPI %d"
+                                 " —— 标定坐标已经失效（锁屏/远程桌面/换显示器/改缩放都会"
+                                 "这样），不再盲点", base[0], base[1], base[2],
+                         now[0], now[1], now[2])
+                    try:
+                        self.summary.details.append(
+                            "桌面变了（%d×%d→%d×%d，DPI %d→%d）：坐标要重标定，本批已停"
+                            % (base[0], base[1], now[0], now[1], base[2], now[2]))
+                    except Exception:
+                        pass
+                    if not _abort_on():
+                        return
+                    try:
+                        mark = getattr(boss_greet, "mark_post_stop", None)
+                        if callable(mark):
+                            mark(self, "分辨率/DPI 变了（坐标要重标定）")
+                    except Exception:
+                        pass
+                    try:
+                        self.summary.aborted = True
+                    except Exception:
+                        pass
+                    _say("error", "[桌面守护] 已按停止处理：把桌面调回去/重新标定后再开跑")
+                except Exception:
+                    pass
+
+        t = threading.Thread(target=_loop, name="deskguard", daemon=True)
+        t.start()
+        _HOLD["thread"] = t
+        try:
+            return _orig_run_all(self, *a, **k)
+        finally:
+            try:
+                stop.set()
+            except Exception:
+                pass
+            _hold(False)
+            if _wake_on():
+                _say("info", "[桌面守护] 跑批结束，恢复系统的息屏/睡眠设置")
+
+    _run_all_guarded.__name__ = "_run_all"
+    _run_all_guarded.__doc__ = getattr(_orig_run_all, "__doc__", None)
+    cls._run_all = _run_all_guarded
+    cls._dg_installed = True
+    log("[桌面守护] 已装：跑批期间阻止息屏；分辨率/DPI 一变就停批并写清原因"
+        "（BOSS_DESKGUARD=0 可关）")
+    return True

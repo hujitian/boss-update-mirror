@@ -1,0 +1,124 @@
+# 修复记录 2026-11-08-04：读岗位「又慢又不全」——每轮 4 次整树扫描压到 1 次
+
+- 版本：v2.9.8（`rpa_replica/boss_greet.py`）
+- 触发：用户原话「**第二个是岗位抓取不完全数据速度还慢**」
+
+---
+
+## 一、先把「慢」和「不全」拆开看
+
+这两个不是两个 bug，是**一个根因的两种表现**：扫得太贵，等不到滚到底预算就烧完了。
+
+实测常量（这台机器、这个客户端）：
+
+| 动作 | 成本 |
+| --- | --- |
+| `find_all(control_type="Text")` 一次整树 | **2.8–3.0 秒**（约 1500 个 Text / 5801 节点） |
+| `_post_panel_rect()` 找搜索框 | 又一次整树（它自己 `_by_uia_all` 一遍） |
+| 读一次 `rect` | 很便宜，但要先有元素 |
+
+`collect_post_names` 每滚一格原来要走：
+
+```
+_post_rows()          → 整树扫描           ①
+post_items()          → _post_panel_rect() ②  + 整树扫描 ③
+scroll_post_list()    → post_items() ④  + _post_rows() ⑤
+```
+
+**每轮 4–5 次整树扫描 ≈ 12–15 秒**，而总预算是 **150 秒**（`READ_POSTS_STUCK_SEC`，
+`collect_post_names` 里写死的 `budget = 150.0`）。
+
+于是只能跑 **10 轮左右**。岗位下拉一屏 5–7 行、一次滚一格，10 轮＝只能看到 10 来行。
+**像素够多、时间不够** —— 这就是「读出来 5 个 / 后台 9 个」的另一半原因
+（前一半是 v2.9.5b 修的「残缺名单覆盖完整缓存」，见 修复记录-20261108-03）。
+
+顺带一个真 bug：`_post_panel_rect` 的 `_panel_cache` **从来没被用上**。
+它写成「先扫整树找搜索框，扫不到才看缓存」—— 缓存命中率为 0，
+注释里写的「框里一旦有字就匹配不上，所以记缓存」这个设计完全失效。
+
+## 二、改了什么（只动 `boss_greet.py`）
+
+### 2.1 面板矩形改成缓存优先
+
+```python
+cache = getattr(self, "_panel_cache", None)
+if cache:
+    r, ts = cache
+    if time.time() - ts <= 20.0 and _rect_visible(r):
+        return (r[0] - 10, r[3] - 4, r[2] + 60)
+for e in self._by_uia_all(self.spec("post_search"), texts=texts):
+    ...
+```
+
+下拉打开期间面板位置不会变，20 秒 TTL 覆盖整次读取。
+
+### 2.2 新增 `_post_view(texts=None) -> (items, rows)`
+
+一次扫描同时给出「可见岗位元素」和「(y, 名字) 行位置」。
+`post_items()` / `_post_rows()` 都改成它的薄包装，老调用点全部不受影响：
+
+```python
+def post_items(self, texts=None):  return self._post_view(texts=texts)[0]
+def _post_rows(self, items=None):
+    if items is not None:
+        return sorted((int(_safe_rect(e)[1]), e.name or "") for e in items)
+    return self._post_view()[1]
+```
+
+`_post_rows(items=...)` 传了现成的 items 就不再扫树。
+
+### 2.3 滚动判据复用同一份读数
+
+```python
+def scroll_post_list(self, direction=1, times=1, items=None, before=None):
+    if items is None: items = self.post_items()
+    if before is None: before = self._post_rows(items)
+```
+
+`collect_post_names` 主循环：
+
+```python
+items, rows = self._post_view()          # 一轮只扫一次
+names.extend(n for _y, n in rows)
+...
+if not self.scroll_post_list(1, items=items, before=rows):
+```
+
+**一轮从 4–5 次整树扫描降到 1 次**（滚动后那次必要的「动没动」复读另算，
+它是判断依据本身，省不掉）。150 秒预算现在够跑 40+ 轮，`limit = max(scroll_rounds, 40)`
+这一档才真正用得上。
+
+## 三、明确没做的事
+
+- **没改滚动/到底判据**。v2.9.1 的「第一下被吞要补滚」原样保留 —— 那是另一条已验证的修复，
+  两个原因叠在一起，只改快的那个不改对的这个，还是会丢岗位。
+- **没提高 150 秒预算**。先证明「同样预算能读全」，再谈要不要放宽；直接调大预算
+  是在给慢代码续命。
+- **没碰 GUI**。这轮只动读岗位的底层，界面一个字没改。
+
+## 四、测试
+
+`tests/test_post_collect.py`（11 条）+ `tests/test_v291_post_scroll_retry.py`（5 条）
+的假 locator 全部跟着新签名改：新增 `_post_view()`、`_by_uia_all(spec, texts=None)`、
+`_post_rows(items=None)`、`scroll_post_list(..., items=None, before=None)`。
+
+**断言一条没放松**：40 个岗位读全、20 个岗位带「旧名字」也不许丢、
+滚不动只读当前一屏、预算耗尽要置 `_collect_truncated`、下拉没开不许放宽读 ——
+全部原样通过。
+
+全套件：**2898 passed / 0 failed**（`python -m pytest tests -q`，363 秒）。
+
+## 五、还没验证的
+
+**客户端真实岗位数，以及读完一次要几秒，仍然没有实测。** 2026-11-08 凌晨主机锁屏，
+Chromium 锁屏不渲染（`desktop_locked()=True`，整树 0 个节点、截图为黑），
+UIA 这次读不到任何东西。
+
+解锁后点一次「读取岗位」，日志里会出现：
+
+```
+读岗位：N 个（滚动 R 次，T 秒）
+```
+
+这一行同时回答三件事：① 到底几个岗位；② 现在读全了没有；③ 这次提速了多少
+（对比 v2.9.7 的历史读数 `滚动次数 / 秒数`）。

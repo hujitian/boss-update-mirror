@@ -1,0 +1,463 @@
+# -*- coding: utf-8 -*-
+"""geokeep.py —— 窗口几何常驻看守（2026-11-30）。
+
+为什么加（现场，不是猜）
+------------------------
+`app-20261130.log`：
+
+    01:47:31 停整批：[[STOP:OTHER]] 客户端窗口几何漂移（不是铺满整屏），自动摆正 2 次仍不行
+    02:00:42 停整批：[[STOP:OTHER]] 客户端窗口几何漂移（不是铺满整屏），自动摆正 2 次仍不行
+
+一夜 3 个批次，2 个死在这句上；`app-20261129.log` 13:45–14:05 还能看到它反复出现的源头：
+
+    [切岗加固] 窗口=1923x1215@(318,162)；最大化=False
+
+即客户端（Electron）跑久了会把自己的主窗还原成默认尺寸、丢掉最大化状态。
+坐标是按「铺满整屏」标定的，窗口一缩，点下去就偏 —— 所以必须修。
+
+clickguard 原实现（11-29 加的）有三个硬伤，直接把「偶发漂移」放大成「整批停手」：
+
+  ① **修理额度是整进程 2 次，永不重置**。01:43 那批修过两次之后，02:00 重启后
+     第一次漂移就直接判死刑，连一次都不再试。
+  ② **它修的是「点击落点那个根窗口」**（WindowFromPoint→GA_ROOT），不是批次正在用的
+     主窗。BOSS 是多窗口 Electron，落点落在浮层/空壳上时，最大化的是浮层 —— 修两次
+     当然「仍不行」。
+  ③ **修不好就 `_risk_abort` 停整批**。代价是整批作废，而不是这一下点击落空。
+
+这一层怎么改（只替换判定函数 + 起一个看守线程，不动点击防护本身）
+------------------------------------------------------------------
+  1. `clickguard._geo_ok` 换成下面这套：
+       · 认「主窗」：runner.hwnd 活着且可见就用它，否则用 `winfix._best_window()`
+         （有标题、面积最大的那只），**不再认点击落点那个根窗口**；
+       · 判断：`IsZoomed` 或宽度 ≥ 屏宽−8 → 正常；
+       · 漂了：**按回合修**（一次漂移最多 3 次，修好即清零；下一段漂移重新有额度），
+         修法三级：ShowWindow(SW_MAXIMIZE) → SetWindowPlacement(SW_SHOWMAXIMIZED)
+         → 搬到主屏再最大化（多显示器/被系统还原到别的屏）；
+       · 修不好：**拦下这次点击**（不点错），继续按 5 秒一次重试；只有同一段漂移
+         持续 ≥180 秒或试满 24 次，才停批（那时已经确定点不了了）；
+       · 窗口句柄刚变（重启/改绑后的 20 秒）算「过渡期」：只拦点击、只静默修，
+         不计数、不停批 —— 今晚 02:00:42 就是重启后 18 秒踩进来的。
+  2. 后台看守线程（3 秒一次）：跑批中（90 秒内有点击）发现主窗没铺满就直接摆回去，
+     让点击路径**根本遇不到漂移**。不跑批时不动窗口（人还要用电脑）。
+
+不改：坐标计算、点击节奏、判定、词表、阈值、点击防护的落点校验。
+开关：`BOSS_GEOKEEP=0` 整个不装（回到 clickguard 原样）；clickguard 的老开关
+      `BOSS_CLICKGEO=0` 同样认（以前用它关过几何判定的，更新后不会「复活」）。
+回滚：从 `bootstrap.PATCHES` 里去掉 "geokeep"（文件留着）。
+"""
+import ctypes
+import os
+import threading
+import time
+from ctypes import wintypes
+
+STATE = {"episodes": 0, "repairs": 0, "kept": 0, "blocked": 0, "aborts": 0,
+         "last_click": 0.0, "last_check": 0.0, "last_keep": 0.0,
+         "hwnd": 0, "ep_t0": 0.0, "ep_tries": 0, "ep_last": 0.0,
+         "grace_until": 0.0, "stop": None, "thread": None}
+
+GAP = 2.0             # 点击前检查节流（秒）
+KEEP_EVERY = 3.0      # 后台看守周期
+KEEP_IDLE = 90.0      # 90 秒内没有点击 = 没在跑批，看守不动窗口
+REPAIR_GAP = 5.0      # 同一段漂移里两次修复尝试的最小间隔
+REPAIR_TRIES = 3      # 一次修复里最多试几种办法（最大化/强制最大化/搬主屏）
+EPISODE_MAX = 24      # 同一段漂移最多试 24 次（5 秒一次 ≈ 2 分钟）
+HOLD_SECONDS = 180.0  # 同一段漂移最多忍 180 秒
+GRACE = 20.0          # 窗口刚换过（重启/改绑）的过渡期
+REPAIR_WAIT = 3.0     # 单级修复等生效的时间
+
+SW_RESTORE, SW_MAXIMIZE, SW_SHOWNOACTIVATE = 9, 3, 4
+SW_SHOWMAXIMIZED = 3
+SWP_SHOWWINDOW, SWP_NOOWNERZORDER = 0x0040, 0x0200
+
+_u = ctypes.windll.user32
+
+
+# --------------------------------------------------------------- 开关 / 日志
+def _off(name):
+    return str(os.environ.get(name, "1")).strip().lower() in (
+        "0", "off", "false", "no")
+
+
+def _on():
+    # BOSS_CLICKGEO 是 clickguard 的老开关。原来它=0 就把几何判定整个关掉；
+    # 这里替换了 _geo_ok，必须照样认它 —— 否则谁以前用老开关关过，更新后
+    # 判定会「复活」，看着就像新问题。
+    return not (_off("BOSS_GEOKEEP") or _off("BOSS_CLICKGEO"))
+
+
+def _applog():
+    """跑批日志口（app-*.log）。装补丁时的 log 是启动器那个口，排查时不好找。"""
+    try:
+        from . import boss_greet
+        lg = getattr(boss_greet, "log", None)
+        if lg is not None and hasattr(lg, "warning"):
+            return lg
+    except Exception:
+        pass
+    return None
+
+
+def _say(sink, level, msg, *args):
+    """优先写跑批日志（app-*.log），没有再退回安装时那个 log。"""
+    for target in (_applog(), sink):
+        if target is None:
+            continue
+        try:
+            fn = getattr(target, level, None)
+            if callable(fn):
+                fn(msg, *args)
+                return
+        except Exception:
+            continue
+    try:
+        sink((msg % args) if args else msg)
+    except Exception:
+        pass
+
+
+def _runner():
+    try:
+        from . import singlewin
+        ref = getattr(singlewin, "_STATE", {}).get("runner")
+        return ref() if ref else None
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------------------- 几何读
+def _rect(hwnd):
+    try:
+        r = wintypes.RECT()
+        if not _u.GetWindowRect(int(hwnd), ctypes.byref(r)):
+            return None
+        return (int(r.left), int(r.top), int(r.right), int(r.bottom))
+    except Exception:
+        return None
+
+
+def _fmt(rect):
+    try:
+        return "%dx%d@(%d,%d)" % (rect[2] - rect[0], rect[3] - rect[1],
+                                  rect[0], rect[1])
+    except Exception:
+        return "读不到"
+
+
+def _screen_w():
+    try:
+        return int(_u.GetSystemMetrics(0) or 0)
+    except Exception:
+        return 0
+
+
+def _full(rect):
+    """宽度铺满主屏？和 winfix._is_full_screen 同口径（容差 8 像素）。"""
+    sw = _screen_w()
+    return bool(rect) and sw > 0 and (rect[2] - rect[0]) >= sw - 8
+
+
+def _ok(hwnd):
+    """这个窗口现在算不算「能按基准坐标点」。读不到就放行（fail-open）。"""
+    try:
+        h = int(hwnd or 0)
+        if not h:
+            return True
+        if _u.IsIconic(h):
+            return False
+        if _u.IsZoomed(h):
+            return True
+        r = _rect(h)
+        if not r or r[2] - r[0] <= 0 or r[3] - r[1] <= 0:
+            return True          # 0x0 = 正在重建，别当漂移
+        return _full(r)
+    except Exception:
+        return True
+
+
+def _main_hwnd():
+    """批次正在用的主窗：runner.hwnd 优先，否则 winfix 挑「有标题 + 面积最大」。
+
+    2026-12-07 修：**最小化的窗也算主窗**。以前这里要求 `not IsIconic`，客户端被
+    最小化时返回 0，`geo_ok()` 直接 fail-open 放行点击 —— 点下去落在桌面上，
+    操作者看到的就是「最前面没反应，要点好几次」。现在照样返回这只窗，
+    交给 `repair()` 先 SW_RESTORE 再最大化。
+    """
+    try:
+        r = _runner()
+        h = int(getattr(r, "hwnd", 0) or 0) if r is not None else 0
+        if h and _u.IsWindow(h) and _u.IsWindowVisible(h):
+            return h
+    except Exception:
+        pass
+    return _best_hwnd()
+
+
+def _best_hwnd():
+    """不认 runner，直接让 winfix 挑一只（有标题、面积最大）—— 修不动时的备选。"""
+    try:
+        from . import winfix
+        return int(winfix._best_window() or 0)
+    except Exception:
+        return 0
+
+
+# ------------------------------------------------------------------- 修复
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+class _WINDOWPLACEMENT(ctypes.Structure):
+    _fields_ = [("length", ctypes.c_uint), ("flags", ctypes.c_uint),
+                ("showCmd", ctypes.c_uint), ("ptMin", _POINT), ("ptMax", _POINT),
+                ("rcNormal", _RECT)]
+
+
+def _poll(hwnd, secs):
+    t0 = time.time()
+    while time.time() - t0 < max(0.2, float(secs)):
+        if _ok(hwnd):
+            return True
+        time.sleep(0.2)
+    return _ok(hwnd)
+
+
+def _place_max(hwnd):
+    """第二级：SetWindowPlacement 强制最大化（标题栏被禁用/消息被吞时仍有效）。"""
+    try:
+        wp = _WINDOWPLACEMENT()
+        wp.length = ctypes.sizeof(_WINDOWPLACEMENT)
+        if not _u.GetWindowPlacement(int(hwnd), ctypes.byref(wp)):
+            return False
+        wp.showCmd = SW_SHOWMAXIMIZED
+        return bool(_u.SetWindowPlacement(int(hwnd), ctypes.byref(wp)))
+    except Exception:
+        return False
+
+
+def _to_primary(hwnd):
+    """第三级：搬到主屏左上再最大化（多显示器 / 被系统还原到别的屏）。"""
+    try:
+        h = int(hwnd)
+        if _u.IsZoomed(h):
+            _u.ShowWindow(h, SW_RESTORE)
+            time.sleep(0.2)
+        sw, sh = _screen_w(), int(_u.GetSystemMetrics(1) or 0)
+        if sw <= 0 or sh <= 0:
+            return False
+        _u.SetWindowPos(h, 0, 0, 0, sw, sh, SWP_SHOWWINDOW | SWP_NOOWNERZORDER)
+        time.sleep(0.2)
+        _u.ShowWindow(h, SW_MAXIMIZE)
+        return True
+    except Exception:
+        return False
+
+
+def repair(hwnd, log=print, wait=None):
+    """把主窗摆回「铺满整屏」。返回 True = 现在能点。三级，逐级升级。"""
+    wait = REPAIR_WAIT if wait is None else wait
+    h = int(hwnd or 0)
+    if not h:
+        return False
+    try:
+        if _u.IsIconic(h):
+            _u.ShowWindow(h, SW_RESTORE)
+            time.sleep(0.3)
+    except Exception:
+        pass
+    if _ok(h):
+        return True
+    for i, step in enumerate((
+            lambda: _u.ShowWindow(h, SW_MAXIMIZE),
+            lambda: _place_max(h),
+            lambda: _to_primary(h))):
+        try:
+            step()
+        except Exception as exc:
+            _say(log, "debug", "[几何] 第 %d 级修复出错：%s", i + 1, exc)
+            continue
+        if _poll(h, wait):
+            _say(log, "info", "[几何] 第 %d 级修复生效（%s）", i + 1, _fmt(_rect(h)))
+            return True
+    return False
+
+
+# ------------------------------------------------------- 点击前的判定（替换）
+def _reset_episode():
+    STATE["ep_t0"] = 0.0
+    STATE["ep_tries"] = 0
+    STATE["ep_last"] = 0.0
+
+
+def geo_ok(hwnd, log=print):
+    """clickguard 每次按下前问的那句。返回 True = 这次点击可以发。
+
+    与旧实现的区别：认主窗、按回合修、修不好先拦点击（不停批）。
+    """
+    if not _on():
+        return True
+    now = time.time()
+    STATE["last_click"] = now
+    if now - STATE["last_check"] < GAP:
+        return True
+    STATE["last_check"] = now
+    h = _main_hwnd()
+    if not h:
+        return True
+    if h != STATE["hwnd"]:
+        # 换窗了（重启/改绑）：进入过渡期，只拦不判。
+        # 第一次认出主窗（原来 0）不算换窗 —— 那只是「刚开始看」。
+        prev = STATE["hwnd"]
+        STATE["hwnd"] = h
+        if prev:
+            STATE["grace_until"] = now + GRACE
+        _reset_episode()
+
+    if _ok(h):
+        if STATE["ep_t0"]:
+            _say(log, "info", "[几何] 已恢复（修了 %d 次，历时 %.0f 秒），坐标基准正常",
+                 STATE["ep_tries"], now - STATE["ep_t0"])
+        _reset_episode()
+        return True
+
+    if now < STATE["grace_until"]:
+        # 过渡期：窗口正在重建/回岗，修一下但不算账、不停批
+        if now - STATE["last_keep"] >= REPAIR_GAP:
+            STATE["last_keep"] = now
+            repair(h, log, wait=1.5)
+        STATE["blocked"] += 1
+        return False
+
+    if not STATE["ep_t0"]:
+        STATE["ep_t0"] = now
+        STATE["episodes"] += 1
+        _say(log, "warning",
+             "[几何] 主窗没铺满（%s）—— 这一段漂移开始，先拦点击再修",
+             _fmt(_rect(h)))
+
+    held = now - STATE["ep_t0"]
+    if STATE["ep_tries"] < EPISODE_MAX and now - STATE["ep_last"] >= REPAIR_GAP:
+        STATE["ep_tries"] += 1
+        STATE["ep_last"] = now
+        if repair(h, log):
+            STATE["repairs"] += 1
+            _say(log, "info", "[几何] 修好了（%s），接着跑", _fmt(_rect(h)))
+            _reset_episode()
+            return True
+        # runner.hwnd 可能是旧窗/空壳，修不动就换「有标题、面积最大」的那只再试
+        alt = _best_hwnd()
+        if alt and alt != h:
+            _say(log, "warning", "[几何] 主窗 hwnd=%s 修不动，改试 hwnd=%s", h, alt)
+            if repair(alt, log):
+                STATE["hwnd"] = alt
+                STATE["repairs"] += 1
+                _say(log, "info", "[几何] 换窗修好了（%s），接着跑", _fmt(_rect(alt)))
+                _reset_episode()
+                return True
+            h = alt
+        _say(log, "warning", "[几何] 第 %d/%d 次没修好（%s），%.0f 秒后再试",
+             STATE["ep_tries"], EPISODE_MAX, _fmt(_rect(h)), REPAIR_GAP)
+
+    if held >= HOLD_SECONDS or STATE["ep_tries"] >= EPISODE_MAX:
+        STATE["aborts"] += 1
+        why = ("客户端窗口几何漂移（%s），连续 %.0f 秒 / %d 次自动摆正都没成，"
+               "坐标点击会点错 —— 请把 BOSS 窗口拉满整屏后重跑"
+               % (_fmt(_rect(h)), held, STATE["ep_tries"]))
+        _say(log, "error", "[几何] %s", why)
+        try:
+            from . import clickguard
+            if clickguard._geo_abort(why, log):
+                return False
+        except Exception:
+            pass
+        try:
+            r = _runner()
+            if r is not None:
+                r._risk_abort(why)
+        except Exception as exc:
+            _say(log, "error", "[几何] 停批调用失败：%s", exc)
+        return False
+
+    STATE["blocked"] += 1
+    if STATE["blocked"] <= 3 or STATE["blocked"] % 20 == 0:
+        _say(log, "warning",
+             "[几何] 窗口没铺满（%s），这次点击拦下，继续修（已 %.0f 秒 / %d 次）",
+             _fmt(_rect(h)), held, STATE["ep_tries"])
+    return False
+
+
+# --------------------------------------------------------------- 后台看守
+def start_keeper(log=print, interval=KEEP_EVERY):
+    th = STATE.get("thread")
+    if th is not None and th.is_alive():
+        return False
+    stop = threading.Event()
+
+    def loop():
+        while not stop.wait(interval):
+            try:
+                if not _on():
+                    continue
+                now = time.time()
+                if now - STATE["last_click"] > KEEP_IDLE:
+                    continue                 # 没在跑批，别动人家窗口
+                h = _main_hwnd()
+                if not h or _ok(h):
+                    continue
+                if now - STATE["last_keep"] < REPAIR_GAP:
+                    continue
+                STATE["last_keep"] = now
+                if repair(h, log, wait=2.0):
+                    STATE["kept"] += 1
+                    _say(log, "info", "[几何看守] 窗口没铺满（%s）→ 已摆回（第 %d 次）",
+                         _fmt(_rect(h)), STATE["kept"])
+            except Exception:
+                pass
+
+    t = threading.Thread(target=loop, name="geokeep", daemon=True)
+    t.start()
+    STATE["stop"] = stop
+    STATE["thread"] = t
+    return True
+
+
+def stop_keeper():
+    stop = STATE.get("stop")
+    if stop is not None:
+        stop.set()
+        STATE["stop"] = None
+        STATE["thread"] = None
+
+
+def install(log=print):
+    if not _on():
+        log("[几何看守] BOSS_GEOKEEP=0 或 BOSS_CLICKGEO=0，不装"
+            "（回到 clickguard 原样：修 2 次就停批）")
+        return False
+    done = []
+    try:
+        from . import clickguard
+        if getattr(clickguard._geo_ok, "_geokeep", False):
+            return False
+        geo_ok._geokeep = True
+        geo_ok.__doc__ = getattr(clickguard._geo_ok, "__doc__", None)
+        clickguard._geo_ok = geo_ok
+        done.append("_geo_ok")
+    except Exception as exc:
+        log("[几何看守] 换不上 clickguard._geo_ok（不影响跑批）：%s" % exc)
+    try:
+        if start_keeper(log):
+            done.append("keeper")
+    except Exception as exc:
+        log("[几何看守] 看守线程起不来（不影响跑批）：%s" % exc)
+    if not done:
+        return False
+    log("[几何看守] 已装（%s）：认主窗 + 按回合修（一次漂移 %d 次）+ 修不好先拦点击，"
+        "%.0f 秒/%d 次都修不好才停批；后台每 %.0f 秒自查一次（BOSS_GEOKEEP=0 可关）"
+        % ("/".join(done), EPISODE_MAX, HOLD_SECONDS, EPISODE_MAX, KEEP_EVERY))
+    return True

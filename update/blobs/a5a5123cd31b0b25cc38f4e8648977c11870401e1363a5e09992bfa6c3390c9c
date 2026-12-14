@@ -1,0 +1,228 @@
+# -*- coding: utf-8 -*-
+"""实时监控：盯着跑批的引擎，把「现在卡在哪」一分钟内看明白。
+
+用法（跑批期间另开一个窗口）：
+    python tools/live_monitor.py                 # 每 5 秒刷一行
+    python tools/live_monitor.py --every 2       # 每 2 秒
+    python tools/live_monitor.py --logdir "C:\\Users\\Administrator\\Desktop\\BOSS自动打招呼\\logs"
+
+它只读 `logs/live.json`（引擎每走一步写一次）和当天的 `app-YYYYMMDD.log`（抓卡点行），
+不改任何东西、不碰 BOSS。看到 `idle` 超过 30 秒就标红并提示「卡在哪一步」。
+
+另外会把日志里最近一条「健康账」（DOM 节点数 / 读按钮 p50 / 内存）贴出来 ——
+**节点数涨上去就是「越刷越慢」的病根**，实时看得见，才知道该不该早重建。
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import re
+import sys
+import time
+
+STALL_SECS = 30.0
+
+# 健康账的判据（跟 rpa_replica/tuning.py 一致）
+NODE_LIMIT = 1500
+P50_SOFT = 1.0
+
+RE_HEALTH = re.compile(
+    r"\[健康账\]\s*(?P<job>.+?)\s*第\s*(?P<n>\d+)\s*人："
+    r"节点=(?P<nodes>\d+)\s+读按钮p50=(?P<p50>-?[\d.]+)秒\s+"
+    r"内存=(?P<mem>[\d.]+)MB")
+RE_REBUILD = re.compile(r"【重建列表】完成：用时\s*(?P<sec>[\d.]+)\s*秒")
+RE_BATCH = re.compile(r"\[批次开始\].*?重建阈值=(?P<th>\S+)")
+
+
+def _utf8_stdout() -> None:
+    """控制台默认是 GBK（cp936），打「⚠ / 卡住」会 UnicodeEncodeError 直接崩。
+
+    这个小工具的用途就是"人盯着看"，崩掉等于没装，所以自己把 stdout 换成 UTF-8。
+    """
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+
+def _read_json(path: str) -> dict:
+    try:
+        with io.open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh) or {}
+    except Exception:
+        return {}
+
+
+def _tail_stalls(path: str, n: int = 5):
+    """日志里最近的 [卡点] 行（只读尾部，别把几十兆日志全读进来）。"""
+    out = []
+    try:
+        size = os.path.getsize(path)
+        with io.open(path, "r", encoding="utf-8", errors="replace") as fh:
+            if size > 262144:
+                fh.seek(size - 262144)
+                fh.readline()
+            for line in fh:
+                if "[卡点]" in line:
+                    out.append(line.strip()[-160:])
+    except Exception:
+        return []
+    return out[-n:]
+
+
+def _tail_lines(path: str, want: int = 400000):
+    """读日志尾部的一批行（只读，别把几十兆全读进来）。"""
+    try:
+        size = os.path.getsize(path)
+        with io.open(path, "r", encoding="utf-8", errors="replace") as fh:
+            if size > want:
+                fh.seek(size - want)
+                fh.readline()
+            return fh.readlines()
+    except Exception:
+        return []
+
+
+class HealthTail(object):
+    """增量跟日志尾巴，专门盯「健康账 / 重建 / 重建阈值」。
+
+    日志是追加写的：第一次回填尾部 2 MB 把当前状态捞出来，
+    之后只读新追加的那一段，不用每次重扫整个文件。
+    """
+
+    BACKFILL = 2 * 1024 * 1024
+
+    def __init__(self, path: str):
+        self.path = path
+        self.pos = 0
+        self.health = None
+        self.rebuild = None
+        self.thresh = None
+        self._backfill()
+
+    def _scan(self, chunk: str):
+        for line in chunk.splitlines():
+            m = RE_BATCH.search(line)
+            if m:
+                self.thresh = m.group("th")
+            m = RE_HEALTH.search(line)
+            if m:
+                try:
+                    p50 = float(m.group("p50"))
+                except ValueError:
+                    p50 = -1.0
+                self.health = {
+                    "job": m.group("job").strip(),
+                    "n": int(m.group("n")),
+                    "nodes": int(m.group("nodes")),
+                    "p50": p50,
+                    "mem": float(m.group("mem")),
+                }
+            m = RE_REBUILD.search(line)
+            if m:
+                self.rebuild = float(m.group("sec"))
+
+    def _backfill(self):
+        try:
+            size = os.path.getsize(self.path)
+        except Exception:
+            return
+        try:
+            with io.open(self.path, "r", encoding="utf-8", errors="replace") as fh:
+                if size > self.BACKFILL:
+                    fh.seek(size - self.BACKFILL)
+                    fh.readline()
+                    self.pos = fh.tell()
+                self._scan(fh.read())
+                self.pos = fh.tell()
+        except Exception:
+            pass
+
+    def poll(self):
+        """有新内容就读一段。返回 (health, rebuild, thresh)。"""
+        try:
+            size = os.path.getsize(self.path)
+        except Exception:
+            return self.health, self.rebuild, self.thresh
+        if size < self.pos:          # 日志被轮转了，重新回填
+            self.pos = 0
+            self.health = None
+            self.rebuild = None
+            self._backfill()
+            return self.health, self.rebuild, self.thresh
+        if size > self.pos:
+            try:
+                with io.open(self.path, "r", encoding="utf-8", errors="replace") as fh:
+                    fh.seek(self.pos)
+                    chunk = fh.read()
+                    self.pos = fh.tell()
+                self._scan(chunk)
+            except Exception:
+                pass
+        return self.health, self.rebuild, self.thresh
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--logdir", default="")
+    ap.add_argument("--every", type=float, default=5.0)
+    ap.add_argument("--once", action="store_true")
+    a = ap.parse_args()
+    logdir = a.logdir or os.path.join(os.getcwd(), "logs")
+    live = os.path.join(logdir, "live.json")
+    stamp = time.strftime("%Y%m%d")
+    logf = os.path.join(logdir, "app-%s.log" % stamp)
+    _utf8_stdout()
+    print("盯着 %s（Ctrl+C 退出）" % live)
+    last_stall = ""
+    last_health = None
+    tail = HealthTail(logf)
+    while True:
+        d = _read_json(live)
+        if not d:
+            print("%s  还没有 live.json —— 程序可能没在跑批" % time.strftime("%H:%M:%S"))
+        else:
+            idle = float(d.get("idle") or 0)
+            flag = "卡住!" if idle >= STALL_SECS else "     "
+            print("%s %s 岗位=%-28s %s 已打 %s/%s 判定 %s 跨岗 %s ｜ 当前动作：%s（%.0fs 没推进）"
+                  % (time.strftime("%H:%M:%S"), flag,
+                     str(d.get("post") or "-")[:28],
+                     ("[第%d步]" % int(d.get("step") or 0)),
+                     d.get("done", 0), d.get("target", 0),
+                     d.get("judged", 0), d.get("cross", 0),
+                     str(d.get("text") or "-")[:40], idle))
+            if d.get("aborted"):
+                print("  !! 这一批已经被中止（aborted=True）")
+            stalls = _tail_stalls(logf)
+            if stalls and stalls[-1] != last_stall:
+                last_stall = stalls[-1]
+                print("  最近卡点：%s" % last_stall)
+        # 健康账：节点数涨上去就是「越刷越慢」的病根，实时看得见
+        health, rebuild, thresh = tail.poll()
+        if health:
+            key = (health["n"], health["nodes"], health["p50"])
+            if key != last_health:
+                last_health = key
+                nflag = "OK" if health["nodes"] < NODE_LIMIT else "!! 涨上来了"
+                p50s = ("%.2f 秒" % health["p50"]) if health["p50"] >= 0 else "-"
+                pflag = "" if health["p50"] < 0 or health["p50"] <= P50_SOFT else "  <- 读得慢"
+                print("  健康账 第%d人 节点=%-6d %s 读按钮p50=%-8s 内存=%.0fMB%s"
+                      % (health["n"], health["nodes"], nflag, p50s,
+                         health["mem"], pflag))
+                if thresh:
+                    print("    生效的重建阈值：%s" % thresh)
+                if rebuild:
+                    print("    最近一次重建列表：%.1f 秒" % rebuild)
+        if a.once:
+            return 0
+        time.sleep(max(0.5, float(a.every)))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(0)

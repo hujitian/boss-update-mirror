@@ -1,0 +1,268 @@
+# -*- coding: utf-8 -*-
+"""confirmguard.py —— 「确定」前后先看窗口还在不在（2026-12-10 诊断包）。
+
+真实现场（批次 083041-9fd5）
+---------------------------
+第 3 个岗位 SQA：09:55 开始设筛选，09:56:00 年龄 26-40 已经设好；
+之后点「确定」卡了 115 秒。09:57:24 窗口还是 1936x1048（最大化）；
+09:57:55 被还原成 1280x808；09:58:32 最小化成 160x28@(-32000,-32000)，
+确认点全打在空气上。日志里**没有任何程序动作**去还原/最小化窗口 ——
+是外部操作（人手或远程桌面）在「确定」卡住时动了窗口。
+
+另一个同源故障（批次 100038-7fa3 / 082035-6f23）：最大化 1936x1048，
+年龄模块却拿「还原尺寸」1280x808 做可见区判定 → 整批 0 人停。
+那一刀在 agedrift._win_box 里已经改成「最大化用 GA_ROOT 当前框」。
+
+本补丁补的是「点确定」这一段，只做四件事，不碰任何筛选判定：
+
+  ① 点「确定」之前量一次窗口（GA_ROOT 当前框 + IsIconic/离屏）：
+     已最小化/离屏 → 先尝试一次还原（SW_RESTORE + 抢前台，和 filterguard
+     第 2/3 次重试同一套动作）；还原不回来 → **2 秒内**返回 (False, 人话)，
+     一次都不点，不再盲点 115 秒；
+  ② 点完没成，再量一次：窗口被挪/被还原/被最小化 → 在原因里写明
+     「坐标作废，重开抽屉重量」，让上层别再拿旧坐标重试；
+  ③ 包 apply_spec：进门先查最小化（快速失败），失败且窗口状态变了 →
+     把原因补进 why；不改变 picked/missing 的口径；
+  ④ 所有判定只读窗口状态，不改词表/阈值/次数/筛选条件；不主动最大化，
+     只在已最小化时还原（还原是 winfix/geokeep/filterguard 已有的动作）。
+
+开关 / 回滚
+-----------
+`BOSS_CONFIRMGUARD=0` 整个不装；`BOSS_CONFIRMGUARD_RESTORE=0` 只快速报错、
+不尝试还原；删 bootstrap.PATCHES 里的 "confirmguard" 同效。
+"""
+import ctypes
+import time
+
+from . import patchutil as pu
+
+STATE = {
+    "checks": 0,       # 点确定前检查次数
+    "fast": 0,         # 最小化/离屏，快速失败次数
+    "restored": 0,     # 尝试还原次数
+    "changed": 0,      # 点完发现窗口变了次数
+    "errors": 0,
+    "last": "",
+}
+
+_LOG = [None]
+_ORIG_CONFIRM = [None]
+_ORIG_APPLY = [None]
+
+
+def _say(msg, *a):
+    pu.say(_LOG[0], msg, *a)
+
+
+def _on(name, default=True):
+    return pu.env_on(name, default)
+
+
+def _snap(main):
+    """只读窗口状态：{'rect':(l,t,r,b)|None,'min':bool,'zoom':bool}。"""
+    if not main:
+        return None
+    try:
+        from .filter_ui import user32, wintypes, _win32
+    except Exception:
+        return None
+    try:
+        root = int(user32.GetAncestor(int(main), 2) or int(main))     # GA_ROOT
+    except Exception:
+        root = int(main)
+    mini = False
+    for h in (int(main), root):
+        try:
+            if user32.IsIconic(h):
+                mini = True
+                break
+        except Exception:
+            pass
+    if not mini:
+        try:
+            mini = bool(_win32.window_is_minimized(main))
+        except Exception:
+            pass
+    rect = None
+    try:
+        r = wintypes.RECT()
+        if user32.GetWindowRect(root, ctypes.byref(r)):
+            rect = (int(r.left), int(r.top), int(r.right), int(r.bottom))
+    except Exception:
+        rect = None
+    if rect:
+        l, t, rr, b = rect
+        if l <= -10000 or t <= -10000 or (rr - l) < 200 or (b - t) < 120:
+            mini = True
+    zoom = False
+    try:
+        zoom = bool(user32.IsZoomed(root))
+    except Exception:
+        pass
+    return {"rect": rect, "min": mini, "zoom": zoom}
+
+
+def _bad(s):
+    if not s:
+        return True
+    if s.get("min"):
+        return True
+    r = s.get("rect")
+    if not r:
+        return True
+    return (r[2] - r[0]) < 200 or (r[3] - r[1]) < 120
+
+
+def _why(s):
+    r = (s or {}).get("rect") or (0, 0, 0, 0)
+    return ("客户端窗口被最小化/离屏（%dx%d@(%d,%d)）"
+            % (r[2] - r[0], r[3] - r[1], r[0], r[1]))
+
+
+def _moved(a, b, tol=8):
+    if not a or not b:
+        return False
+    return any(abs(int(a[i]) - int(b[i])) > tol for i in range(4))
+
+
+def _try_restore(main):
+    """最小化时还原一次（只还原，不最大化；抢前台沿用 filterguard 的动作）。"""
+    if not _on("BOSS_CONFIRMGUARD_RESTORE", True):
+        return None
+    STATE["restored"] += 1
+    try:
+        from .filter_ui import _win32
+        _win32.show_window(int(main), 9)          # SW_RESTORE
+        time.sleep(0.45)
+        try:
+            _win32.set_foreground(int(main))
+        except Exception:
+            pass
+        time.sleep(0.45)
+    except Exception:
+        pass
+    return _snap(main)
+
+
+def _wrap_confirm(fu):
+    orig = getattr(fu, "confirm_ex", None)
+    if not callable(orig) or getattr(orig, "_confirmguard", False):
+        return False
+    _ORIG_CONFIRM[0] = orig
+
+    def confirm_ex(main=None, timeout=8.0, log=None):
+        m = main
+        if m is None:
+            try:
+                m = fu.find_main()
+            except Exception:
+                m = None
+        STATE["checks"] += 1
+        s0 = _snap(m)
+        if _bad(s0):
+            STATE["last"] = _why(s0)
+            _say("[确定护栏] %s —— 先还原窗口再点", _why(s0))
+            s0 = _try_restore(m) if m else s0
+        if _bad(s0):
+            STATE["fast"] += 1
+            why = _why(s0) + "；一次都没点「确定」—— 先把客户端窗口还原"
+            STATE["last"] = why
+            _say("[确定护栏] %s", why)
+            return (False, why)
+        try:
+            ok, why = orig(main, timeout, log)
+        except TypeError:
+            ok, why = orig(main, timeout)
+        s1 = _snap(m)
+        if not ok and s0 and s1:
+            if s1.get("min") or _moved(s0.get("rect"), s1.get("rect")) \
+                    or s0.get("zoom") != s1.get("zoom"):
+                STATE["changed"] += 1
+                extra = ("；点「确定」期间窗口状态变了（%s → %s，最大化 %s→%s）"
+                         "—— 坐标作废，重开抽屉重量"
+                         % (s0.get("rect"), s1.get("rect"),
+                            s0.get("zoom"), s1.get("zoom")))
+                if extra not in (why or ""):
+                    why = (why or "") + extra
+                STATE["last"] = extra
+                _say("[确定护栏] %s", extra)
+        return (ok, why)
+
+    confirm_ex.__name__ = "confirm_ex"
+    confirm_ex.__doc__ = getattr(orig, "__doc__", None)
+    confirm_ex._confirmguard = True
+    fu.confirm_ex = confirm_ex
+    return True
+
+
+def _wrap_apply(fu):
+    orig = getattr(fu, "apply_spec", None)
+    if not callable(orig) or getattr(orig, "_confirmguard", False):
+        return False
+    _ORIG_APPLY[0] = orig
+
+    def apply_spec(spec, main=None, log=print, dry=False):
+        m = main
+        if m is None:
+            try:
+                m = fu.find_main()
+            except Exception:
+                m = None
+        s0 = _snap(m)
+        if _bad(s0):
+            _say("[确定护栏] 设筛选前 %s —— 先还原窗口", _why(s0))
+            s0 = _try_restore(m) if m else s0
+        if _bad(s0):
+            STATE["fast"] += 1
+            why = _why(s0) + "；这一轮没设筛选 —— 先把客户端窗口还原"
+            STATE["last"] = why
+            _say("[确定护栏] %s", why)
+            return {"ok": False, "picked": [], "missing": [], "why": why}
+        try:
+            out = orig(spec, main, log, dry)
+        except TypeError:
+            out = orig(spec, main)
+        try:
+            if isinstance(out, dict) and not out.get("ok"):
+                s1 = _snap(m)
+                if s1 and (s1.get("min") or _moved(s0.get("rect"), s1.get("rect"))):
+                    out = dict(out)
+                    extra = ("；点确定后客户端窗口被最小化/挪动 —— 先把窗口还原再重试")
+                    if extra not in str(out.get("why") or ""):
+                        out["why"] = str(out.get("why") or "") + extra
+                    STATE["changed"] += 1
+                    STATE["last"] = extra
+                    _say("[确定护栏] apply_spec 失败后窗口变了：%s", extra)
+        except Exception:
+            pass
+        return out
+
+    apply_spec.__name__ = "apply_spec"
+    apply_spec.__doc__ = getattr(orig, "__doc__", None)
+    apply_spec._confirmguard = True
+    fu.apply_spec = apply_spec
+    return True
+
+
+def install(log=None):
+    _LOG[0] = log
+    if not _on("BOSS_CONFIRMGUARD", True):
+        _say("[确定护栏] BOSS_CONFIRMGUARD=0，不装")
+        return False
+    try:
+        from . import filter_ui as fu
+    except Exception as exc:
+        _say("[确定护栏] filter_ui 导入失败，不装：%r", exc)
+        return False
+    if getattr(fu, "_confirmguard", False):
+        return False
+    ok1 = _wrap_confirm(fu)
+    ok2 = _wrap_apply(fu)
+    if not (ok1 or ok2):
+        _say("[确定护栏] 什么都没挂上（confirm_ex/apply_spec 都找不到）")
+        return False
+    fu._confirmguard = True
+    _say("[确定护栏] 已装：点「确定」前先量窗口 —— 最小化/离屏先还原一次，"
+         "还原不回来 2 秒内报清楚、一次不点；点完窗口被挪/还原/最小化会在原因里"
+         "写明「坐标作废」。不改筛选判定/词表/阈值。BOSS_CONFIRMGUARD=0 可关。")
+    return True

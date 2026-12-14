@@ -1,0 +1,116 @@
+# -*- coding: utf-8 -*-
+"""filterback.py —— 从消息页点回「推荐」后，把这一岗原来的筛选条件补回来。
+
+现场
+----
+navscan 已经能把「第 34 步读列表卡在消息页」拉回推荐页，但点回推荐后只接着读，
+没有再看筛选条件。操作者反馈：回推荐后还得自己重设筛选，否则读到的是没筛过的
+推荐列表。
+
+这个补丁只做一件事
+------------------
+navscan 确认点了「推荐」、列表回来了之后：
+  · 手动筛选模式（filter_manual）—— 只记日志，不动抽屉；
+  · 自动筛选模式 —— 拿当前岗位 _cur_post，再调一次 _apply_filters(post)，
+    把这一岗原来的筛选条件重新勾上，然后才让 _scan_cards 接着读。
+
+闸门
+----
+  · dry_run / 停止按钮 / summary.aborted：不点、不补；
+  · 拿不到当前岗位、没有 _apply_filters：跳过，照原流程读；
+  · 补筛选出错：记日志，照原流程读，不拦扫描；
+  · 不碰词表、keywords_must、阈值、次数、点击节奏；
+  · 只复用这一岗已经配置好的筛选条件，不新增、不放宽。
+
+回滚：删 bootstrap.PATCHES 里的 "filterback"；或 BOSS_FILTERBACK=0。
+"""
+import os
+
+from . import patchutil as pu
+
+
+def _on():
+    return str(os.environ.get("BOSS_FILTERBACK", "1") or "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+_say = pu.say
+
+
+def _reapply(self, why, log):
+    """回推荐后按当前岗位补一次筛选；任何异常都不拦扫描。"""
+    try:
+        if getattr(self, "dry_run", False):
+            return
+        try:
+            self._stop_gate()
+        except Exception:
+            return
+        try:
+            if getattr(getattr(self, "summary", None), "aborted", False):
+                return
+        except Exception:
+            pass
+        manual = False
+        fnm = getattr(self, "_filter_manual", None)
+        if callable(fnm):
+            try:
+                manual = bool(fnm())
+            except Exception:
+                manual = False
+        if manual:
+            _say(log, "[回推荐补筛选] %s：手动筛选模式，保持 BOSS 当前条件，不点抽屉", why)
+            return
+        post = getattr(self, "_cur_post", None)
+        if post is None:
+            _say(log, "[回推荐补筛选] %s：拿不到当前岗位，跳过（照原流程读）", why)
+            return
+        fn = getattr(self, "_apply_filters", None)
+        if not callable(fn):
+            _say(log, "[回推荐补筛选] %s：没有 _apply_filters，跳过（照原流程读）", why)
+            return
+        res = fn(post)
+        if res == "stop":
+            _say(log, "[回推荐补筛选] %s：补筛选时按了停止，收工", why)
+            try:
+                self._stop_gate()
+            except Exception:
+                pass
+        else:
+            _say(log, "[回推荐补筛选] %s：已按岗位「%s」原来的条件补筛选", why,
+                 getattr(post, "post_name", "") or "")
+    except Exception as exc:
+        _say(log, "[回推荐补筛选] %s：补筛选出错（照原流程读）：%s", why, exc)
+
+
+def install(log=print):
+    if not _on():
+        _say(log, "[回推荐补筛选] BOSS_FILTERBACK=0：本补丁不装")
+        return False
+    try:
+        from . import navscan
+    except Exception as exc:
+        _say(log, "[回推荐补筛选] 装不上（不影响跑批）：%s", exc)
+        return False
+    orig = getattr(navscan, "_ensure", None)
+    if orig is None:
+        _say(log, "[回推荐补筛选] 找不到 navscan._ensure，跳过（不影响跑批）")
+        return False
+    if getattr(orig, "_filterback", False):
+        return False
+
+    def ensure_filterback(self, why, log=log, bg=None):
+        before = int((getattr(navscan, "STATE", {}) or {}).get("ok") or 0)
+        ok = orig(self, why, log, bg)
+        after = int((getattr(navscan, "STATE", {}) or {}).get("ok") or 0)
+        if ok and after > before:
+            _reapply(self, why, log)
+        return ok
+
+    ensure_filterback.__name__ = "_ensure"
+    ensure_filterback.__doc__ = getattr(orig, "__doc__", None)
+    ensure_filterback._filterback = True
+    navscan._ensure = ensure_filterback
+    _say(log, "[回推荐补筛选] 已挂：navscan 点回「推荐」后，自动模式按当前岗位"
+              "原来的条件补筛选；手动模式不点抽屉")
+    return True

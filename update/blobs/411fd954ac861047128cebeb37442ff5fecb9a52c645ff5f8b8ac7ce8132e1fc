@@ -1,0 +1,168 @@
+# -*- coding: utf-8 -*-
+"""dropsafe.py —— 岗位下拉收不掉时，再慢收两轮（2026-11-24 13:4x）。
+
+证据
+----
+批次 123625-375d 每次切岗都在同一处告警：
+
+    12:49:10 岗位下拉没能关掉（Esc 和点选择器都试过了），它可能盖住页面，下一步小心点
+    13:03:33 岗位下拉没能关掉（同上）
+
+同一个坑在 run8-gongyong-032435-a1 里直接把整岗打废（157 秒 0/30）：
+下拉只渲染 5 行 → 搜索框按任何前缀都是 0 → 列表连滚 2 次没动 → F5 15 秒 →
+岗位跳过。所以这不是「丑一点」的问题，是能吃掉一整岗的事故源。
+
+原版 close_post_dropdown（boss_greet.pyc:6085）怎么做的
+------------------------------------------------------
+    1. press("esc")，等 0.4 秒；
+    2. 还读到岗位行 → 取选择器矩形，点一次选择器本体，等 0.5 秒；
+    3. 还读到 → warning，然后把 _panel_cache 清掉，返回。
+它判「关没关掉」靠的是 self._post_rows() 读出来几行 —— 这个判据是对的，
+问题在**等的时间**：客户端重绘下拉是异步的，0.4/0.5 秒内它还没把浮层撤掉，
+原版就已经认输走人了。走人之后浮层盖在页面上，下一次点击落在浮层上。
+
+怎么改
+------
+包一层 close_post_dropdown（注意：它在 **BossLocator** 上，不在 GreetRunner 上；
+install 时按「模块里哪个类有这个方法」去找，不写死类名）：原版跑完之后，
+如果 _post_rows() 还非空，就慢收两轮（0.8 秒、1.2 秒）：每轮先复读行数，
+还非空再点一次选择器本体。两次都收不掉才把原版那句话打出来
+（前缀换成 [下拉收尾]，方便在日志里区分）。
+
+* 只在原版已经判定失败时才多花时间（正常切岗一次都不进这条路）；
+* 每次复读行数之前先清 `_panel_cache`：那个缓存只按「矩形还在窗口里」判有效，
+  浮层关掉之后那块矩形照样在窗口里，命中缓存就会让我们以为它还开着、再点一下
+  选择器把它真的点开 —— 所以宁可多花一次扫描，也不吃这个缓存；
+* 判据、手势、点位都沿用原版，不发明新动作，不碰数据；
+* 收掉之后同样把 _panel_cache 清掉（原版就是这么收尾的），不给我们读出来的
+  那一份留在对象上。
+
+回滚：从 `bootstrap.PATCHES` 里去掉 "dropsafe" 即可（文件留着）。
+
+代价：每次切岗收尾多一次全树扫描（`_post_rows` ≈ 0.4 秒，672 个 Text）；
+一岗只切一次，整批 6 次 ≈ 2.4 秒，换的是不再出现「整岗 0/30」。
+"""
+import sys
+import time
+
+WAITS = (0.8, 1.2)      # 两轮慢收
+STATE = {"checked": 0, "fixed": 0, "still": 0}
+
+
+def _rows(self):
+    """读「下拉现在还有几行」。
+
+    先清 _panel_cache 再读：`_post_rows` → `_post_view` → `_post_panel_rect` 会
+    把面板元素写进这个缓存，而命中缓存的判据只有「矩形还在窗口里」—— 浮层关掉
+    之后那块矩形照样在窗口里，缓存会让你以为它还开着，接着我们就会再点一次
+    选择器，把它真的点开。原版在收尾时把这个缓存清成 None 正是为了这个。
+    所以每次读之前先清；读完的收尾清理由外层 finally 统一做。
+    """
+    try:
+        self._panel_cache = None
+    except Exception:
+        pass
+    try:
+        return self._post_rows()
+    except Exception:
+        return None
+
+
+def install(log=print):
+    try:
+        from . import boss_greet as bg
+        from . import win32
+    except Exception as exc:
+        log("[下拉收尾] 装不上（不影响跑批）：%s" % exc)
+        return False
+
+    cls = None
+    # 它挂在 BossLocator 上（不是 GreetRunner）：在模块里按「谁有这个方法」找，
+    # 以后字节码再挪位置也不用改这里。
+    for nm in dir(bg):
+        cand = getattr(bg, nm, None)
+        if isinstance(cand, type) and hasattr(cand, "close_post_dropdown"):
+            cls = cand
+            break
+    if cls is None:
+        log("[下拉收尾] 找不到带 close_post_dropdown 的类（版本对不上？）")
+        return False
+    if getattr(cls, "_dropsafe_installed", False):
+        return False
+    orig = getattr(cls, "close_post_dropdown", None)
+    if getattr(orig, "_dropsafe", False):
+        return False
+
+    safe_rect = getattr(bg, "_safe_rect", None)
+    rect_visible = getattr(bg, "_rect_visible", None)
+
+    def _say(level, msg):
+        """事件要进 app-*.log（跑批日志），只 print 会落到 launcher.log 里没人看。"""
+        try:
+            fn = getattr(bg.log, level, None) or bg.log.info
+            fn(msg)
+        except Exception:
+            try:
+                log(msg)
+            except Exception:
+                pass
+
+    def close_post_dropdown_safe(self):
+        out = orig(self)
+        try:
+            # 有个例外不能碰：postguard 的 _fast_dropdown 关掉半截下拉之后**马上要重开**，
+            # 我们在中间再点几下选择器会把「关了又开」搅乱（选择器是切换语义）。
+            # 那种场合只走原版，不加手势。
+            try:
+                if sys._getframe(1).f_code.co_name == "open_post_dropdown_fast":
+                    return out
+            except Exception:
+                pass
+            rows = _rows(self)
+            if not rows:
+                return out
+            STATE["checked"] += 1
+            _say("info", "[下拉收尾] 原版没关掉（还读到 %d 行），慢收两轮" % len(rows))
+            for i, gap in enumerate(WAITS):
+                time.sleep(gap)
+                rows = _rows(self)
+                if not rows:
+                    STATE["fixed"] += 1
+                    _say("info", "[下拉收尾] 第 %d 轮收掉了（多等 %.1f 秒）" % (i + 1, gap))
+                    break
+                # 还开着：再点一次选择器本体（原版用的就是这个手势，下拉会收起）
+                if safe_rect is None or rect_visible is None:
+                    continue
+                try:
+                    sel = self.post_selector()
+                    r = safe_rect(sel) if sel is not None else None
+                    if not rect_visible(r):
+                        continue
+                    win32.click((r[0] + r[2]) // 2, (r[1] + r[3]) // 2)
+                except Exception as exc:
+                    _say("warning", "[下拉收尾] 第 %d 轮点选择器出错（不再试）：%s"
+                         % (i + 1, exc))
+                    break
+            else:
+                rows = _rows(self)
+                if rows:
+                    STATE["still"] += 1
+                    _say("warning", "[下拉收尾] 慢收两轮也没关掉（还读到 %d 行），"
+                                    "下一步会小心点；需要时手动 Esc 一下" % len(rows))
+            return out
+        finally:
+            # 和原版保持一致：收完把面板缓存清掉，别把我们读出来的那份留下去
+            try:
+                self._panel_cache = None
+            except Exception:
+                pass
+
+    close_post_dropdown_safe.__name__ = "close_post_dropdown"
+    close_post_dropdown_safe.__doc__ = getattr(orig, "__doc__", None)
+    close_post_dropdown_safe._dropsafe = True
+    cls.close_post_dropdown = close_post_dropdown_safe
+    cls._dropsafe_installed = True
+
+    log("[下拉收尾] 已装（%s）：原版没关掉下拉时，隔 0.8/1.2 秒再收两轮"
+        "（判据和手势沿用原版）" % cls.__name__)
+    return True

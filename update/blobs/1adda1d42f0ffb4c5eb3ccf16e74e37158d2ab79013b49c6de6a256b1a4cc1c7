@@ -1,0 +1,1603 @@
+# -*- coding: utf-8 -*-
+"""招呼看板.pyw —— 一页看：今天/近三天/近一周/近一月打了多少、按岗位分、下一个找谁聊。
+
+存储（单独一个地方，不跟日志混）
+--------------------------------
+    data\\board.db      SQLite。三张表：
+      greet(day, uid, name, post, ts, result, hits_n, words, batch)
+          账本 ingest 过来的，一天一人一行（ok 优先于 skip）
+      score(day, uid, score, words, t)
+          加权分，后台线程从跑批日志里补（谁补过就不再补）
+      mark(day, uid, stage, t, src)
+          stage 2 = 已聊（复制即已聊）；src 记是看板标的还是排名窗标的
+    另外 meta 里存账本读到哪（增量）、迁移过没有。
+
+    原来的 logs/greet_log.jsonl 只当输入源，本页只读它；
+    老版本的 logs/board_state.json、logs/rank_state.json 里的标记会导入一次。
+
+页面（一屏内四块）
+------------------
+  ① KPI：招呼 / 读取 / 合适率 / 待聊 / 已聊（跟着范围走）
+  ② 走势：所选范围里每天打了多少个（今天在最右）
+  ③ 按岗位：每个岗位的招呼/读取/合适率/待聊/已聊，点一行只看这个岗
+  ④ 优先队列：按加权分从高到低；回车 = 复制姓名并标已聊，光标自动下一位
+     同一块卡片右上角「看：优先队列 / 边界复核」切第二张表：
+     ⑤ 边界复核（v2 加的）：跑批自己落的 logs\差一分-YYYYMMDD.csv —— 就是
+        「读到了、但正好差一条词」的人。标题那行给出「差一条 N 人 · 其中半张卡
+        M 人」，表里按「半张卡（读到 <280 字）→ 新→旧」排，可以勾「只看半张卡」。
+        这些人还没打过招呼，所以回车只复制姓名、**不标已聊**，KPI 不动。
+        只读 CSV，不写盘、不改跑批行为、不碰客户端。
+
+范围
+----
+  近 3 天（默认，跟「三天一清」一致）/ 近 7 天 / 近 30 天。切到 7/30 天时
+  老一点还没聊的人也会回来，方便一次补齐。
+
+命令行
+------
+  pythonw 招呼看板.pyw          开窗
+  python 招呼看板.pyw --check   不开窗，只打印数据库口径（自测用）
+  python 招呼看板.pyw --check --days 30
+"""
+import csv
+import ctypes
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import re
+import sqlite3
+import sys
+import threading
+import time
+import tkinter as tk
+from datetime import date, timedelta
+from tkinter import messagebox, ttk
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+LOGDIR = os.path.join(HERE, "logs")
+DATA_DIR = os.path.join(HERE, "data")
+DB_PATH = os.path.join(DATA_DIR, "board.db")
+LEDGER = os.path.join(LOGDIR, "greet_log.jsonl")
+LEGACY_BOARD = os.path.join(LOGDIR, "board_state.json")
+RANK_STATE = os.path.join(LOGDIR, "rank_state.json")
+RANK_PYW = os.path.join(HERE, "符合度排名.pyw")
+CONFIG_PATH = os.path.join(HERE, "config.json")      # 岗位名单就住在这里
+EDIT_LOG = os.path.join(LOGDIR, "board_edits.log")   # 每次改名单留一条
+
+RANGES = (("近 3 天", 3), ("近 7 天", 7), ("近 30 天", 30))
+KEEP_DAYS = 90           # 库里留三个月，够了
+TICK_MS = 5000
+QUEUE_MS = 60000
+STAGE_TODO, STAGE_DONE = 0, 2
+
+_W_LOCK = threading.Lock()
+_BACKFILL = {"running": False, "done": 0, "total": 0}
+
+
+# ================================================================== 库
+def connect(path=None):
+    path = path or DB_PATH
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    conn = sqlite3.connect(path, timeout=8)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+    except Exception:
+        pass
+    return conn
+
+
+def init_db(conn):
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+    CREATE TABLE IF NOT EXISTS greet (
+        day TEXT NOT NULL, uid TEXT NOT NULL, name TEXT, post TEXT,
+        ts TEXT, result TEXT, hits_n INTEGER DEFAULT 0, words TEXT,
+        batch TEXT, PRIMARY KEY (day, uid));
+    CREATE TABLE IF NOT EXISTS score (
+        day TEXT NOT NULL, uid TEXT NOT NULL, score INTEGER,
+        words TEXT, t INTEGER, PRIMARY KEY (day, uid));
+    CREATE TABLE IF NOT EXISTS mark (
+        day TEXT NOT NULL, uid TEXT NOT NULL, stage INTEGER NOT NULL,
+        t INTEGER, src TEXT, PRIMARY KEY (day, uid));
+    CREATE TABLE IF NOT EXISTS mark_name (
+        name TEXT PRIMARY KEY, stage INTEGER NOT NULL, t INTEGER,
+        src TEXT, day TEXT);
+    CREATE INDEX IF NOT EXISTS greet_day ON greet(day);
+    CREATE INDEX IF NOT EXISTS greet_post ON greet(post);
+    CREATE INDEX IF NOT EXISTS greet_name ON greet(name);
+    CREATE INDEX IF NOT EXISTS mark_day ON mark(day);
+    """)
+    conn.commit()
+
+
+def _meta_get(conn, k, default=None):
+    row = conn.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
+    return row["v"] if row else default
+
+
+def _meta_set(conn, k, v):
+    conn.execute("INSERT INTO meta(k,v) VALUES(?,?) "
+                 "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
+
+
+RE_HITS = re.compile(r"^(?:命中\s*)?(\d+)\s*(?:条|个)\s*[:：]\s*(.*)$")
+
+BAD_NAMES = {"", "?", "？", "-", "--", "无", "至今", "（没读到名字）"}
+
+# 账本里 uid 有时是加密 id（4b307e93daa8eea5c82d），有时直接写名字，所以跨天认人
+# 只能靠名字。但『张先生』这种一个名字底下 12 个哈希的，一标就把别人的行也标没了。
+# 闸门：名字下「不是名字的那些 uid」最多一个，才允许按人记。
+def name_safe(conn, name):
+    name = (name or "").strip()
+    if not name or name in BAD_NAMES:
+        return False
+    if name.startswith("#") or name.startswith("（"):
+        return False
+    row = conn.execute(
+        "SELECT COUNT(DISTINCT CASE WHEN uid<>name THEN uid END) h"
+        "  FROM greet WHERE name=?", (name,)).fetchone()
+    return int(row["h"] or 0) <= 1
+
+
+def prune_mark_names(conn, log=None):
+    """名字哪天冒出同名不同人，就把按人的标记撤掉 —— 宁可多显示一行，
+    也不能把别人的行替你标成已聊。返回撤掉的名字。
+
+    只在「哈希 uid 的行」或「人名表」有变化时才真查（名字变重名只可能是又来了
+    一个哈希 uid；人名表变了可能是老标记刚导进来）；都没变就一次计数查询走人，
+    跑批时每 5 秒调也不心疼。
+    """
+    try:
+        row = conn.execute(
+            "SELECT (SELECT COUNT(*) FROM greet WHERE uid<>name) c,"
+            "       (SELECT COALESCE(MAX(rowid),0) FROM greet"
+            "         WHERE uid<>name) m,"
+            "       (SELECT COUNT(*) FROM mark_name) k").fetchone()
+    except sqlite3.Error:
+        return []
+    sig = "%d:%d:%d" % (int(row["c"]), int(row["m"]), int(row["k"]))
+    if _meta_get(conn, "mark_name_sig") == sig:
+        return []
+    try:
+        names = [r["name"] for r in conn.execute("SELECT name FROM mark_name")]
+    except sqlite3.Error:
+        return []
+    bad = [x for x in names if not name_safe(conn, x)]
+    with _W_LOCK:
+        if bad:
+            conn.executemany("DELETE FROM mark_name WHERE name=?",
+                             [(x,) for x in bad])
+        _meta_set(conn, "mark_name_sig", sig)
+        conn.commit()
+    if bad and log:
+        log("[看板] 同名不同人，这些名字的已聊标记已撤销：%s"
+            % "、".join(bad[:8]))
+    return bad
+
+
+def _split_hits(s):
+    """账本里的 hits 长这样：'2个：调试、测试' 或 '命中 3 条：…'。"""
+    m = RE_HITS.search(s or "")
+    if not m:
+        return 0, (s or "")
+    return int(m.group(1)), m.group(2).strip()
+
+
+def ingest(conn, ledger=None):
+    """把账本新追加的部分吃进库里。返回 (新增行数, 账本总行数)。"""
+    ledger = ledger or LEDGER
+    try:
+        st = os.stat(ledger)
+    except OSError:
+        return 0, 0
+    sig = "%d:%d" % (int(st.st_mtime), st.st_size)
+    if _meta_get(conn, "ledger_sig") == sig:
+        return 0, int(_meta_get(conn, "ledger_rows", 0) or 0)
+    pos = int(_meta_get(conn, "ledger_pos", 0) or 0)
+    if st.st_size < pos:
+        pos = 0
+    try:
+        with io.open(ledger, "rb") as fh:
+            fh.seek(pos)
+            data = fh.read()
+    except OSError:
+        return 0, 0
+    cut = data.rfind(b"\n")
+    if cut < 0:
+        return 0, 0
+    usable = data[:cut + 1]
+    with _W_LOCK:
+        before = conn.execute("SELECT COUNT(*) c FROM greet").fetchone()["c"]
+        for raw in usable.split(b"\n"):
+            s = raw.decode("utf-8", "replace").strip()
+            if not s or '"day"' not in s:
+                continue
+            try:
+                r = json.loads(s)
+            except Exception:
+                continue
+            day = str(r.get("day") or "")
+            if len(day) < 10:
+                continue
+            uid = str(r.get("uid") or r.get("name") or "?")
+            name = str(r.get("name") or uid)
+            res = "ok" if r.get("result") == "ok" else "skip"
+            hits_n, words = _split_hits(r.get("hits") or "")
+            ts = str(r.get("ts") or "")
+            try:
+                conn.execute(
+                    "INSERT INTO greet(day,uid,name,post,ts,result,hits_n,words,batch)"
+                    " VALUES(?,?,?,?,?,?,?,?,?)"
+                    " ON CONFLICT(day,uid) DO UPDATE SET"
+                    "  result=CASE WHEN excluded.result='ok' THEN 'ok'"
+                    "              ELSE greet.result END,"
+                    "  ts=excluded.ts,"
+                    "  hits_n=MAX(greet.hits_n, excluded.hits_n),"
+                    "  words=CASE WHEN length(excluded.words)>0"
+                    "             THEN excluded.words ELSE greet.words END",
+                    (day, uid, name, str(r.get("post") or ""), ts, res,
+                     hits_n, words, str(r.get("batch") or "")))
+            except sqlite3.Error:
+                continue
+        _meta_set(conn, "ledger_pos", pos + len(usable))
+        _meta_set(conn, "ledger_sig", sig)
+        conn.commit()
+        added = conn.execute("SELECT COUNT(*) c FROM greet").fetchone()["c"] - before
+        _meta_set(conn, "ledger_rows",       # 累计吃进去的账本行（只用于显示）
+                  int(_meta_get(conn, "ledger_rows", 0) or 0) + max(added, 0))
+        conn.commit()
+    if added:
+        prune_mark_names(conn)
+    return added, 0
+
+
+RE_RAW_HITS = re.compile(r"^\s*(?:命中\s*)?\d+\s*(?:条|个)\s*[:：]")
+
+
+def normalize_hits(conn):
+    """老行把整串 '2个：调试、测试' 塞进了 words —— 按新口径重算一次（只跑一次）。"""
+    if _meta_get(conn, "hits_norm") == "2":
+        return 0
+    n = 0
+    with _W_LOCK:
+        rows = conn.execute("SELECT rowid, hits_n, words FROM greet").fetchall()
+        for r in rows:
+            raw = r["words"] or ""
+            if not RE_RAW_HITS.match(raw):
+                continue
+            h, w = _split_hits(raw)
+            conn.execute("UPDATE greet SET hits_n=?, words=? WHERE rowid=?",
+                         (h, w, r["rowid"]))
+            n += 1
+        _meta_set(conn, "hits_norm", "2")
+        conn.commit()
+    return n
+
+
+def migrate_marks(conn):
+    """老 JSON 里已经标过的东西导入一次（board_state.json + rank_state.json）。"""
+    if _meta_get(conn, "migrated_json") == "1":
+        return 0
+    n = 0
+    for path, src in ((LEGACY_BOARD, "board.json"), (RANK_STATE, "rank.json")):
+        try:
+            data = json.load(io.open(path, encoding="utf-8"))
+        except Exception:
+            continue
+        days = data.get("days") if isinstance(data, dict) and "days" in data \
+            else data
+        if not isinstance(days, dict):
+            continue
+        with _W_LOCK:
+            for day, items in days.items():
+                if not isinstance(items, dict):
+                    continue
+                for uid, v in items.items():
+                    if isinstance(v, dict):
+                        stage = int(v.get("s") or 0)
+                        t = int(v.get("t") or 0)
+                    elif isinstance(v, (int, float)):
+                        stage, t = int(v), int(v)
+                    else:
+                        continue
+                    if stage < STAGE_DONE:
+                        continue
+                    conn.execute("INSERT INTO mark(day,uid,stage,t,src)"
+                                 " VALUES(?,?,?,?,?)"
+                                 " ON CONFLICT(day,uid) DO NOTHING",
+                                 (str(day), str(uid), stage, t, src))
+                    n += 1
+            _meta_set(conn, "migrated_json", "1")
+            conn.commit()
+    if _meta_get(conn, "mark_name_v1") != "1":
+        with _W_LOCK:
+            conn.execute(
+                "INSERT OR IGNORE INTO mark_name(name,stage,t,src,day)"
+                " SELECT g.name, m.stage, m.t, m.src, m.day FROM mark m"
+                "   JOIN greet g ON g.day=m.day AND g.uid=m.uid"
+                "  WHERE g.name IS NOT NULL AND g.name<>''")
+            _meta_set(conn, "mark_name_v1", "1")
+            conn.commit()
+    return n
+
+
+def days_back(n, today=None):
+    today = today or date.today()
+    return [(today - timedelta(days=i)).isoformat() for i in range(n)]
+
+
+def _in_sql(days):
+    return ",".join("?" * len(days))
+
+
+def counts_by_day(conn, days, post=None):
+    """每天 (读取, 招呼)。post 传岗位全名就只算这个岗。"""
+    out = {d: [0, 0] for d in days}
+    sql = ("SELECT day, COUNT(*) n, SUM(result='ok') ok FROM greet"
+           " WHERE day IN (%s)" % _in_sql(days))
+    args = list(days)
+    if post:
+        sql += " AND post=?"
+        args.append(post)
+    for r in conn.execute(sql + " GROUP BY day", args).fetchall():
+        out[r["day"]] = [int(r["n"] or 0), int(r["ok"] or 0)]
+    return out
+
+
+def counts_by_post_exact(conn, days):
+    """岗位**全名** → (读取, 招呼)。下拉框每一行用它，含 skip 的读取数。"""
+    out = {}
+    for r in conn.execute(
+            "SELECT post, COUNT(*) n, SUM(result='ok') ok FROM greet"
+            " WHERE day IN (%s) GROUP BY post" % _in_sql(days), days):
+        out[str(r["post"] or "")] = (int(r["n"] or 0), int(r["ok"] or 0))
+    return out
+
+
+def counts_by_post(conn, days):
+    """按岗位**简称**归并：同名的岗位被重建过（薪资写成 14-19K / 14-20K）就合成一行。"""
+    rows = conn.execute(
+        "SELECT post, COUNT(*) n, SUM(result='ok') ok FROM greet"
+        " WHERE day IN (%s) GROUP BY post" % _in_sql(days), days).fetchall()
+    agg = {}
+    for r in rows:
+        post = r["post"] or "（没记岗位）"
+        short = post.split(" _ ")[0]
+        a = agg.setdefault(short, {"short": short, "posts": [], "read": 0, "ok": 0})
+        a["posts"].append(post)
+        a["read"] += int(r["n"] or 0)
+        a["ok"] += int(r["ok"] or 0)
+    out = list(agg.values())
+    for p in out:
+        p["rate"] = (100.0 * p["ok"] / p["read"]) if p["read"] else None
+    out.sort(key=lambda x: (-x["ok"], -x["read"], x["short"]))
+    return out
+
+
+_CFG_CACHE = {"key": None, "names": []}
+
+
+def config_post_names():
+    """跑批认的那份岗位名单：config.json → greet.post_names。
+
+    按 mtime 缓存：界面 5 秒刷一次，别每次都去解析 74KB；文件被别处
+    （主程序「管理岗位」或手工）改了，mtime 一变就读新的。
+    """
+    try:
+        st = os.stat(CONFIG_PATH)
+    except OSError:
+        return []
+    key = st.st_mtime
+    if _CFG_CACHE["key"] == key:
+        return list(_CFG_CACHE["names"])
+    try:
+        with io.open(CONFIG_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+        names = [str(x) for x in (data.get("greet", {}).get("post_names") or [])]
+    except Exception:
+        return []
+    _CFG_CACHE["key"] = key
+    _CFG_CACHE["names"] = names
+    return list(names)
+
+
+def config_has_profile(name):
+    """这个岗位有没有岗位方案（筛选/关键词）。没有也能加，只是跑批时按通用设置。"""
+    try:
+        with io.open(CONFIG_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return name in (data.get("greet", {}).get("post_profiles") or {})
+    except Exception:
+        return False
+
+
+def config_write_post_names(names):
+    """写回 greet.post_names。先备份、再 tmp 替换；写法和主程序「管理岗位」一致
+    （indent=2 + 结尾换行），所以文件里别的键一个字节都不动。返回备份路径。"""
+    with io.open(CONFIG_PATH, encoding="utf-8") as fh:
+        raw = fh.read()
+    data = json.loads(raw)
+    g = data.setdefault("greet", {})
+    old = [str(x) for x in (g.get("post_names") or [])]
+    names = [str(x) for x in names]
+    if old == names:
+        return None
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    bak = CONFIG_PATH + ".bak_postmgr_" + stamp
+    with io.open(bak, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(raw)
+    g["post_names"] = names
+    tmp = CONFIG_PATH + ".tmp_board"
+    with io.open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    os.replace(tmp, CONFIG_PATH)
+    _CFG_CACHE["key"] = None          # 自己写的，缓存作废
+    try:
+        with io.open(EDIT_LOG, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write("%s  岗位名单 %d → %d 个｜删 %s｜加 %s｜备份 %s\n"
+                     % (time.strftime("%Y-%m-%d %H:%M:%S"), len(old), len(names),
+                        "、".join(x for x in old if x not in names) or "无",
+                        "、".join(x for x in names if x not in old) or "无",
+                        os.path.basename(bak)))
+    except OSError:
+        pass
+    return bak
+
+
+def runner_recent(limit=180):
+    """最近几分钟跑批有没有动静（账本或今天的 app 日志在动）。只用来提示，不拦人。"""
+    now = time.time()
+    for p in (LEDGER, os.path.join(LOGDIR, "app-%s.log"
+                                   % time.strftime("%Y%m%d"))):
+        try:
+            if now - os.path.getmtime(p) < limit:
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def db_post_names(conn, days=30):
+    """库里出现过的岗位全名：{全名: (读取, 招呼)}。"""
+    out = {}
+    ds = days_back(days)
+    for r in conn.execute(
+            "SELECT post, COUNT(*) n, SUM(result='ok') ok FROM greet"
+            " WHERE day IN (%s) GROUP BY post" % _in_sql(ds), ds):
+        out[str(r["post"] or "")] = (int(r["n"] or 0), int(r["ok"] or 0))
+    return out
+
+
+def queue_rows(conn, days, posts=None):
+    # 加权分按**名字**关联：账本里有的 uid 是哈希（4b307e93…），名字才是两边都有的。
+    sql = ("SELECT g.day, g.uid, g.name, g.post, g.ts, g.hits_n, g.words,"
+           "       s.score, s.words AS s_words,"
+           "       MAX(COALESCE(m.stage,0), COALESCE(mn.stage,0)) AS stage"
+           "  FROM greet g"
+           "  LEFT JOIN score s ON s.day=g.day AND s.uid=g.name"
+           "  LEFT JOIN mark  m ON m.day=g.day AND m.uid=g.uid"
+           "  LEFT JOIN mark_name mn ON mn.name=g.name"
+           " WHERE g.result='ok' AND g.day IN (%s)" % _in_sql(days))
+    args = list(days)
+    if posts:
+        sql += " AND g.post IN (%s)" % _in_sql(posts)
+        args.extend(posts)
+    sql += (" ORDER BY (s.score IS NULL), s.score DESC,"
+            "          g.hits_n DESC, g.day DESC, g.ts DESC")
+    out = []
+    for r in conn.execute(sql, args):
+        out.append({
+            "id": "%s|%s" % (r["day"], r["uid"]),
+            "uid": r["uid"], "day": r["day"], "name": r["name"],
+            "post": r["post"] or "", "post_short": (r["post"] or "").split(" _ ")[0],
+            "ts": (r["ts"] or "")[11:16],
+            "score": r["score"], "hits": int(r["hits_n"] or 0),
+            "words": (r["s_words"] or r["words"] or ""),
+            "stage": int(r["stage"] or 0),
+        })
+    return out
+
+
+# ---------------------------------------------------------------- 边界复核
+# 「差一分待复核」名单是跑批自己落的 logs\差一分-YYYYMMDD.csv，表头：
+#   日期,岗位,姓名,uid,命中,要求,原因
+# 记的是「读到了、但加权差一点」的人；原因尾巴带「读了 N 字」——读到不足
+# 280 字的基本就是半张卡（和 cardretry 的 SOFT_MIN 同一条线），这批人才是
+# 极速档真正的漏点：卡片没画全 → 少一条词 → 正好被门槛挡住。
+#
+# 本页只读这些 CSV，不写、不改跑批行为、不碰 BOSS 客户端。
+BORDER_SHORT = 280
+BORDER_SHOW_MAX = 600            # 一屏最多列这么多行（再多也翻不动）
+RE_BORDER_LEN = re.compile(r"读了\s*(\d+)\s*字")
+RE_BORDER_GAP = re.compile(r"加权\s*(\d+)\s*分.*?要求\s*(\d+)\s*分")
+
+_BORDER_CACHE = {"key": None, "rows": []}
+
+
+def border_files(days, logdir=None):
+    """近 N 天里真实存在的差一分 CSV：[(day, path), ...]（老 → 新）。"""
+    d = logdir or LOGDIR
+    out = []
+    for day in days:
+        p = os.path.join(d, "差一分-%s.csv" % str(day).replace("-", ""))
+        if os.path.exists(p):
+            out.append((str(day), p))
+    out.sort()
+    return out
+
+
+def border_rows(days, post=None, only_short=False, logdir=None):
+    """读近 N 天的差一分名单。
+
+    返回 [dict]：day / post / name / uid / hits / need / gap / txlen / reason
+    / short。txlen=-1 = CSV 里没写字数（老文件），short=False 当作「不知道」。
+    去重键是 (天, uid, 岗位)：跑批会把同一条重复写进 CSV（实测 11-23 一天多出
+    507 行，全是整行重复），但同一个人被两个岗位各判一次是两条不同的事，不能合并。
+    排序：日期新→旧，半张卡永远在最上面。
+    """
+    files = border_files(days, logdir)
+    try:
+        key = tuple((d, os.path.getmtime(p), os.path.getsize(p)) for d, p in files)
+    except OSError:
+        key = None
+    if key is not None and _BORDER_CACHE["key"] == key:
+        rows = _BORDER_CACHE["rows"]
+    else:
+        rows = []
+        seen = set()
+        for day, p in files:
+            try:
+                with io.open(p, encoding="utf-8-sig", errors="replace",
+                             newline="") as fh:
+                    for rec in csv.reader(fh):
+                        if len(rec) < 6:
+                            continue
+                        if (rec[0] or "").strip() == "日期":
+                            continue
+                        name = (rec[2] or "").strip()
+                        uid = (rec[3] or "").strip()
+                        _post = (rec[1] or "").strip()
+                        k = (day, uid or name, _post)
+                        if k in seen:
+                            continue
+                        seen.add(k)
+                        reason = (rec[6] if len(rec) > 6 else "").strip()
+                        try:
+                            hits = int(str(rec[4]).strip())
+                        except Exception:
+                            hits = -1
+                        try:
+                            need = int(str(rec[5]).strip())
+                        except Exception:
+                            need = -1
+                        m1 = RE_BORDER_LEN.search(reason)
+                        txlen = int(m1.group(1)) if m1 else -1
+                        rows.append({
+                            "day": day,
+                            "post": _post,
+                            "name": name,
+                            "uid": uid,
+                            "hits": hits,
+                            "need": need,
+                            "gap": (need - hits) if (hits >= 0 and need >= 0) else -1,
+                            "txlen": txlen,
+                            "reason": reason,
+                            "short": txlen >= 0 and txlen < BORDER_SHORT,
+                        })
+            except Exception:
+                continue
+        rows.sort(key=lambda r: (r["day"], r["name"]), reverse=True)
+        rows.sort(key=lambda r: 0 if r["short"] else 1)   # 半张卡永远在最上面
+        _BORDER_CACHE["key"] = key
+        _BORDER_CACHE["rows"] = rows
+    out = rows
+    if post:
+        out = [r for r in out if r["post"] == post]
+    if only_short:
+        out = [r for r in out if r["short"]]
+    return out
+
+
+def border_stats(rows):
+    """一行字要用的几个数：总数 / 半张卡（读到 <280 字）/ 岗位数 / 今天几条。
+
+    注意：这份名单本身就只收「正好差一条」的人（CSV 的第 5、6 列永远是 n / n+1），
+    所以「差几分」不用算 —— 要看的只有「差的那一条是不是因为卡片没画全」，
+    也就是 short 这一栏。
+    """
+    short = sum(1 for r in rows if r["short"])
+    posts = len(set(r["post"] for r in rows))
+    today = max((r["day"] for r in rows), default="")
+    n_today = sum(1 for r in rows if r["day"] == today) if today else 0
+    return {"n": len(rows), "short": short, "posts": posts,
+            "today": today, "n_today": n_today}
+
+
+def set_mark(conn, day, uid, stage, name=None, src="board"):
+    """标已聊（stage=2）/ 撤销（stage=0）。同时写「这一天这个人」和「这个人」两张表。"""
+    if not name:
+        row = conn.execute("SELECT name FROM greet WHERE day=? AND uid=?",
+                           (day, uid)).fetchone()
+        name = row["name"] if row else None
+    now = int(time.time())
+    with _W_LOCK:
+        if stage <= STAGE_TODO:
+            conn.execute("DELETE FROM mark WHERE day=? AND uid=?", (day, uid))
+            if name:
+                conn.execute("DELETE FROM mark_name WHERE name=?", (name,))
+        else:
+            conn.execute("INSERT INTO mark(day,uid,stage,t,src) VALUES(?,?,?,?,?)"
+                         " ON CONFLICT(day,uid) DO UPDATE SET"
+                         " stage=excluded.stage, t=excluded.t, src=excluded.src",
+                         (day, uid, int(stage), now, src))
+            if name and name_safe(conn, name):
+                conn.execute(
+                    "INSERT INTO mark_name(name,stage,t,src,day) VALUES(?,?,?,?,?)"
+                    " ON CONFLICT(name) DO UPDATE SET"
+                    " stage=excluded.stage, t=excluded.t, src=excluded.src,"
+                    " day=excluded.day",
+                    (name, int(stage), now, src, day))
+        conn.commit()
+
+
+def prune(conn, keep_days=KEEP_DAYS, today=None):
+    """库里只留 keep_days 天（默认 90）。返回删掉的行数。"""
+    edge = days_back(keep_days + 1, today)[-1]
+    with _W_LOCK:
+        n = 0
+        for table in ("greet", "score", "mark"):
+            n += conn.execute("DELETE FROM %s WHERE day < ?" % table,
+                              (edge,)).rowcount
+        # 人名表不按天删（它是「这个人」，不是「这一天」）：库里查不到这个名字、
+        # 而且标记本身超过保留期了才删。
+        n += conn.execute(
+            "DELETE FROM mark_name WHERE name NOT IN (SELECT name FROM greet"
+            " WHERE name IS NOT NULL) AND COALESCE(t,0) < ?",
+            (int(time.time()) - keep_days * 86400,)).rowcount
+        conn.commit()
+    return n
+
+
+# ---------------------------------------------------------------- 加权分回填
+SCORE_FILL_MIN = 0.95        # 分表行数要盖住当天 ok 的 95% 才算补完
+SCORE_RETRY_GAP = 120        # 同一天两次重扫的间隔（秒）
+SCORE_TRY_MAX = 5            # 同一天量不涨的情况下最多试 5 次
+
+
+def _score_days_missing(conn, days):
+    """还没补够的天（新的在前）。"""
+    got = {r["day"]: int(r["n"] or 0) for r in conn.execute(
+        "SELECT day, COUNT(*) n FROM score WHERE day IN (%s) GROUP BY day"
+        % _in_sql(days), days)}
+    ok = {r["day"]: int(r["n"] or 0) for r in conn.execute(
+        "SELECT day, COUNT(*) n FROM greet WHERE result='ok'"
+        "   AND day IN (%s) GROUP BY day" % _in_sql(days), days)}
+    now = int(time.time())
+    todo = []
+    for d in days:
+        n_ok = ok.get(d, 0)
+        if n_ok <= 0:                      # 这天一个都没打成，没什么可补
+            continue
+        if got.get(d, 0) >= n_ok * SCORE_FILL_MIN:
+            continue
+        at = int(_meta_get(conn, "score_at:" + d, 0) or 0)
+        if now - at < SCORE_RETRY_GAP:      # 刚扫过，等会儿
+            continue
+        tries, seen = _score_tries(conn, d)
+        if seen == n_ok and tries >= SCORE_TRY_MAX:   # 量没涨还扫不出来，放弃
+            continue
+        todo.append(d)
+    return todo
+
+
+def _score_tries(conn, day):
+    """(这天试了几次, 上次试的时候当天有多少条 ok)。"""
+    raw = str(_meta_get(conn, "score_try:" + day, "0:0") or "0:0")
+    try:
+        a, b = raw.split(":", 1)
+        return int(a), int(b)
+    except Exception:
+        return 0, 0
+
+
+def _load_rank_module():
+    if "rankboard" in sys.modules:
+        return sys.modules["rankboard"]
+    if not os.path.exists(RANK_PYW):
+        return None
+    try:
+        loader = importlib.machinery.SourceFileLoader("rankboard", RANK_PYW)
+        spec = importlib.util.spec_from_loader("rankboard", loader)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["rankboard"] = mod
+        loader.exec_module(mod)
+        return mod
+    except Exception:
+        sys.modules.pop("rankboard", None)
+        return None
+
+
+BACKFILL_MAX_DAYS = 7       # 只给最近 7 天补加权分（更老的按命中词数排）
+
+
+def backfill_scores(conn, days, log=print):
+    """后台补加权分：一次只扫一天（扫一天要过一遍跑批日志，别一起上）。"""
+    # 只补最近 7 天：30 天档传进来 30 个日子，切一刀只留最新的 7 个；
+    # 真正要补的取第一个（最新的那天），一次只跑一个，别把磁盘读满。
+    todo = _score_days_missing(conn, days)[:BACKFILL_MAX_DAYS]
+    if not todo or _BACKFILL["running"]:
+        return False
+    todo = todo[:1]
+    rank = _load_rank_module()
+    if rank is None:
+        return False
+    _BACKFILL.update({"running": True, "done": 0, "total": len(todo)})
+
+    def run():
+        wconn = None
+        try:
+            wconn = connect(os.path.abspath(DB_PATH))
+            for day in todo:
+                n_ok = wconn.execute(
+                    "SELECT COUNT(*) c FROM greet WHERE result='ok' AND day=?",
+                    (day,)).fetchone()["c"]
+                tries, seen = _score_tries(wconn, day)
+                if seen != n_ok:
+                    tries = 0                  # 当天的量又长了，重新给次数
+                _meta_set(wconn, "score_try:" + day, "%d:%d" % (tries + 1, n_ok))
+                _meta_set(wconn, "score_at:" + day, int(time.time()))
+                wconn.commit()
+                try:
+                    rows = rank.load_rows(day)
+                except Exception as exc:
+                    log("[看板] 补 %s 的加权分失败：%s" % (day, exc))
+                    continue
+                with _W_LOCK:
+                    for r in rows:
+                        name = r.get("name") or ""
+                        if not name:
+                            continue
+                        wconn.execute(
+                            "INSERT INTO score(day,uid,score,words,t)"
+                            " VALUES(?,?,?,?,?)"
+                            " ON CONFLICT(day,uid) DO UPDATE SET"
+                            " score=excluded.score, words=excluded.words,"
+                            " t=excluded.t",
+                            (day, name, r.get("score"), r.get("words") or "",
+                             int(time.time())))
+                    wconn.commit()
+                _BACKFILL["done"] += 1
+        finally:
+            _BACKFILL["running"] = False
+            try:
+                if wconn:
+                    wconn.close()
+            except Exception:
+                pass
+
+    threading.Thread(target=run, name="board-backfill", daemon=True).start()
+    return True
+
+
+# ---------------------------------------------------------------- 一页汇总
+def snapshot(conn, n_days=3, post=None, today=None):
+    """post 传岗位**全名**（config／账本里那份完整写法）；None = 全部岗位。"""
+    days = days_back(n_days, today)
+    by_day = counts_by_day(conn, days, post)
+    posts = counts_by_post(conn, days)
+    exact = counts_by_post_exact(conn, days)
+    all_rows = queue_rows(conn, days)
+    rows = all_rows if not post else [r for r in all_rows if r["post"] == post]
+    todo = [r for r in rows if r["stage"] < STAGE_DONE]
+    read = sum(v[0] for v in by_day.values())
+    ok = sum(v[1] for v in by_day.values())
+    for p in posts:      # 按岗位汇总始终是整个范围（下拉框里的数字要用）
+        sub = [r for r in all_rows if r["post"] in p["posts"]]
+        p["todo"] = sum(1 for r in sub if r["stage"] < STAGE_DONE)
+        p["done"] = len(sub) - p["todo"]
+    return {"days": days, "by_day": by_day, "posts": posts, "rows": rows,
+            "exact": exact, "todo": todo, "done": len(rows) - len(todo),
+            "read": read, "ok": ok, "post": post,
+            "posts_filter": ([post] if post else None)}
+
+
+# ================================================================== 窗口
+def _elide(text, n):
+    text = text or ""
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
+class _PostAddDialog(object):
+    """加一个岗位进名单：可以手打全名，也可以从「库里有、名单里没有」的里面挑。
+
+    只加名字。岗位方案（筛选/关键词）不跟着建 —— 那是有后果的东西，不在看板里
+    偷偷生成；加完去主程序的「管理岗位」里配。
+    """
+
+    def __init__(self, board):
+        self.board = board
+        self.result = None
+        ui = board.ui
+        win = tk.Toplevel(board.root)
+        self.win = win
+        win.title("加入岗位名单")
+        win.transient(board.root)
+        win.configure(bg=ui.BG)
+        win.geometry("%dx%d" % (int(640 * board.scale), int(240 * board.scale)))
+
+        pad = tk.Frame(win, bg=ui.BG)
+        pad.pack(fill="both", expand=True, padx=16, pady=14)
+        tk.Label(pad, text="岗位全名（跟客户端下拉里一字不差，形如「名字 _ 城市 薪资」）",
+                 bg=ui.BG, fg=ui.INK, font=(ui.FONT, 10, "bold")).pack(anchor="w")
+
+        try:
+            have = set(config_post_names())
+            per = db_post_names(board.conn)
+            cands = [k for k in sorted(per, key=lambda x: -per[x][1])
+                     if k and k not in have]
+        except Exception:
+            cands = []
+        self.var = tk.StringVar()
+        cb = ttk.Combobox(pad, textvariable=self.var, font=(ui.FONT, 11),
+                          values=cands)
+        cb.pack(fill="x", pady=(8, 0), ipady=3)
+        tk.Label(pad, text="列表里是「库里打过、名单里还没有」的岗位，选一个也行。"
+                           "只加名字：岗位方案（筛选/关键词）不跟着建。",
+                 bg=ui.BG, fg=ui.MUTED, font=(ui.FONT, 9),
+                 wraplength=int(580 * board.scale), justify="left").pack(
+            anchor="w", pady=(8, 0))
+
+        row = tk.Frame(pad, bg=ui.BG)
+        row.pack(fill="x", pady=(14, 0))
+        tk.Button(row, text="取消", command=self.close, bg=ui.SOFT_BG, fg=ui.INK,
+                  activebackground=ui.BORDER, relief="flat", bd=0, cursor="hand2",
+                  font=(ui.FONT, 10), padx=16, pady=5).pack(side="right")
+        tk.Button(row, text="加进名单", command=self.ok, bg=ui.ACCENT,
+                  fg="#ffffff", activebackground=ui.ACCENT_DARK,
+                  activeforeground="#ffffff", relief="flat", bd=0, cursor="hand2",
+                  font=(ui.FONT, 10, "bold"), padx=16,
+                  pady=5).pack(side="right", padx=(0, 8))
+
+        cb.focus_set()
+        win.bind("<Return>", lambda _e: self.ok())
+        win.bind("<Escape>", lambda _e: self.close())
+        win.protocol("WM_DELETE_WINDOW", self.close)
+        try:
+            win.grab_set()
+        except Exception:
+            pass
+
+    def show(self):
+        self.win.wait_window()
+        return self.result
+
+    def ok(self):
+        self.result = (self.var.get() or "").strip()
+        self.close()
+
+    def close(self):
+        try:
+            self.win.grab_release()
+        except Exception:
+            pass
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+
+def _enable_dpi():
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def _single_instance(title_part="招呼看板"):
+    hits = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def _cb(hwnd, _lp):
+        if not ctypes.windll.user32.IsWindowVisible(hwnd):
+            return True
+        n = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
+        if n <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(n + 1)
+        ctypes.windll.user32.GetWindowTextW(hwnd, buf, n + 1)
+        if title_part in (buf.value or ""):
+            hits.append(hwnd)
+        return True
+
+    try:
+        ctypes.windll.user32.EnumWindows(_cb, 0)
+    except Exception:
+        return False
+    if not hits:
+        return False
+    u = ctypes.windll.user32
+    try:
+        u.ShowWindow(hits[0], 9)
+        u.SetForegroundWindow(hits[0])
+        u.BringWindowToTop(hits[0])
+    except Exception:
+        pass
+    return True
+
+
+class Board(object):
+    def __init__(self, root, conn=None):
+        import ui_modern as ui
+        self.ui = ui
+        self.root = root
+        self.conn = conn or connect()
+        init_db(self.conn)
+        ingest(self.conn)
+        normalize_hits(self.conn)
+        migrate_marks(self.conn)
+        # 老标记是按天/按名字导进来的，可能带进「张先生」这种同名不同人 —— 导完立刻过一遍闸门
+        prune_mark_names(self.conn)
+        prune(self.conn)
+        self.range_days = 3
+        self.post = None
+        self._post_labels = []
+        self._post_values = []
+        self.snap = None
+        self._last_build = 0.0
+        self._bf_seen = -1
+        self._flash_job = None
+
+        root.title("BOSS自动打招呼 · 招呼看板")
+        root.minsize(1180, 700)
+        self.scale = ui.prep(root, 1360, 860, 1180, 700)
+        ui.apply(root, "Board.Treeview", row_h=int(30 * self.scale))
+        self._build()
+        self.refresh(force=True)
+        self.root.after(TICK_MS, self._tick)
+
+    # ---- 布局
+    def _build(self):
+        ui = self.ui
+        head = tk.Frame(self.root, bg=ui.BG)
+        head.pack(fill="x", padx=18, pady=(14, 6))
+        tk.Label(head, text="招呼看板", bg=ui.BG, fg=ui.INK,
+                 font=(ui.FONT, 16, "bold")).pack(side="left")
+        tk.Label(head, text="选岗位 · 每天打多少 · 下一个找谁聊",
+                 bg=ui.BG, fg=ui.MUTED,
+                 font=(ui.FONT, 9)).pack(side="left", padx=(10, 0), pady=(5, 0))
+        self.seg_range = ui.Segmented(
+            head, RANGES, self.range_days, change=self._on_range, leading="范围")
+        self.seg_range.pack(side="right")
+        self.lbl_src = tk.Label(head, text="", bg=ui.BG, fg=ui.MUTED,
+                                font=(ui.FONT, 9))
+        self.lbl_src.pack(side="right", padx=(0, 12))
+
+        # 岗位：名单就是 config.json 的 greet.post_names（跑批认的那份）
+        postbar = tk.Frame(self.root, bg=ui.BG)
+        postbar.pack(fill="x", padx=18, pady=(0, 6))
+        tk.Label(postbar, text="岗位", bg=ui.BG, fg=ui.MUTED,
+                 font=(ui.FONT, 9, "bold")).pack(side="left")
+        self.cb_post = ttk.Combobox(postbar, state="readonly", width=68,
+                                    font=(ui.FONT, 10))
+        self.cb_post.pack(side="left", padx=(8, 8), ipady=2)
+        self.cb_post.bind("<<ComboboxSelected>>", self._on_post_pick)
+        self.btn_add = tk.Button(
+            postbar, text="＋ 加入名单", command=self.add_post, bg=ui.SOFT_BG,
+            fg=ui.INK, activebackground=ui.BORDER, relief="flat", bd=0,
+            cursor="hand2", font=(ui.FONT, 9), padx=10, pady=3)
+        self.btn_add.pack(side="left")
+        self.btn_del = tk.Button(
+            postbar, text="－ 移出名单", command=self.del_post, bg=ui.SOFT_BG,
+            fg=ui.INK, activebackground=ui.BORDER, relief="flat", bd=0,
+            cursor="hand2", font=(ui.FONT, 9), padx=10, pady=3)
+        self.btn_del.pack(side="left", padx=(6, 0))
+        self.lbl_postinfo = tk.Label(postbar, text="", bg=ui.BG, fg=ui.MUTED,
+                                     font=(ui.FONT, 9))
+        self.lbl_postinfo.pack(side="right")
+
+        cards = tk.Frame(self.root, bg=ui.BG)
+        cards.pack(fill="x", padx=18, pady=(0, 8))
+        specs = (("ok", "招呼", ui.GREEN, ui.GREEN),
+                 ("read", "读取", ui.INK, ui.ACCENT),
+                 ("rate", "合适率", ui.INK, ui.ACCENT),
+                 ("todo", "待聊", ui.INK, ui.AMBER),
+                 ("done", "已聊", ui.INK, ui.ACCENT))
+        self.cards = {}
+        for i, (key, cap, color, accent) in enumerate(specs):
+            box, val = ui.stat_card(cards, cap, color, accent=accent)
+            box.grid(row=0, column=i, sticky="nsew",
+                     padx=(0 if i == 0 else 10, 0))
+            self.cards[key] = val
+        for i in range(len(specs)):
+            cards.grid_columnconfigure(i, weight=1)
+
+        # 走势
+        chart = tk.Frame(self.root, bg=ui.CARD, highlightbackground=ui.BORDER,
+                         highlightthickness=1)
+        chart.pack(fill="x", padx=18, pady=(0, 8))
+        self.lbl_chart = tk.Label(chart, text="每天打了多少", bg=ui.CARD,
+                                  fg=ui.MUTED, font=(ui.FONT, 9, "bold"))
+        self.lbl_chart.pack(anchor="w", padx=14, pady=(8, 0))
+        self.canvas = tk.Canvas(chart, bg=ui.CARD, height=int(84 * self.scale),
+                                highlightthickness=0)
+        self.canvas.pack(fill="x", padx=10, pady=(2, 8))
+        self.canvas.bind("<Configure>", lambda _e: self.draw_chart())
+
+        # 底栏先占位置（先底后扩张，不然窗口不够高时按钮会被挤出屏幕）
+        bar = tk.Frame(self.root, bg=ui.BG)
+        bar.pack(side="bottom", fill="x", padx=18, pady=(6, 12))
+        self.btn_copy = tk.Button(
+            bar, text="复制并标已聊（回车）", command=self.copy_next,
+            bg=ui.ACCENT, fg="#ffffff", activebackground=ui.ACCENT_DARK,
+            activeforeground="#ffffff", relief="flat", bd=0, cursor="hand2",
+            font=(ui.FONT, 10, "bold"), padx=18, pady=7)
+        self.btn_copy.pack(side="left")
+        self.btn_undo = tk.Button(
+            bar, text="撤销（Backspace）", command=self.undo, bg=ui.SOFT_BG,
+            fg=ui.INK, activebackground=ui.BORDER, relief="flat", bd=0,
+            cursor="hand2", font=(ui.FONT, 10), padx=14, pady=7)
+        self.btn_undo.pack(side="left", padx=(10, 0))
+        self.btn_sync = tk.Button(
+            bar, text="重算", command=lambda: self.refresh(force=True),
+            bg=ui.SOFT_BG, fg=ui.INK, activebackground=ui.BORDER,
+            relief="flat", bd=0, cursor="hand2", font=(ui.FONT, 10),
+            padx=14, pady=7)
+        self.btn_sync.pack(side="left", padx=(10, 0))
+        self.lbl_status = tk.Label(bar, text="", bg=ui.BG, fg=ui.MUTED,
+                                   font=(ui.FONT, 9))
+        self.lbl_status.pack(side="right")
+
+        # 下面：优先队列（整宽，左边那张岗位表拆了）
+        right = tk.Frame(self.root, bg=ui.CARD, highlightbackground=ui.BORDER,
+                         highlightthickness=1)
+        right.pack(fill="both", expand=True, padx=18, pady=(0, 6))
+        rbar = tk.Frame(right, bg=ui.CARD)
+        rbar.pack(fill="x", padx=12, pady=(10, 2))
+        self.lbl_pane = tk.Label(rbar, text="优先队列", bg=ui.CARD, fg=ui.INK,
+                                  font=(ui.FONT, 10, "bold"))
+        self.lbl_pane.pack(side="left")
+        self.view = "queue"
+        self.seg_view = ui.Segmented(
+            rbar, (("优先队列", "queue"), ("边界复核", "border")),
+            "queue", change=self._on_view, leading="看")
+        self.seg_view.pack(side="left", padx=(12, 0))
+        self.var_short = tk.BooleanVar(value=False)
+        self.chk_short = ttk.Checkbutton(
+            rbar, text="只看半张卡（读到 <280 字）", variable=self.var_short,
+            command=self.render_border)
+        self.lbl_scope = tk.Label(rbar, text="", bg=ui.CARD, fg=ui.FAINT,
+                                  font=(ui.FONT, 9))
+        self.lbl_scope.pack(side="left", padx=(8, 0))
+        self.seg_stage = ui.Segmented(
+            rbar, (("待聊", "待聊"), ("已聊", "已聊"), ("全部", "全部")),
+            "待聊", change=self._on_stage, leading="显示")
+        self.seg_stage.pack(side="right")
+        self.stage = "待聊"
+
+        rhold = tk.Frame(right, bg=ui.CARD)
+        rhold.pack(fill="both", expand=True, padx=6, pady=(0, 8))
+        qcols = (("no", "#", 40, "center"),
+                 ("score", "加权", 56, "center"), ("name", "姓名", 110, "w"),
+                 ("post", "岗位", 300, "w"), ("words", "命中词", 320, "w"),
+                 ("day", "来源", 64, "center"), ("ts", "时间", 56, "center"),
+                 ("stage", "状态", 60, "center"))
+        self.tree = ui.make_tree(rhold, qcols, "Board.Treeview", self.scale,
+                                 stretch_col="words")
+        vs = ui.scrollbar(rhold, self.tree, self.scale)
+        self.tree.pack(side="left", fill="both", expand=True)
+        vs.pack(side="right", fill="y")
+        self.tree.tag_configure("done", foreground=ui.FAINT)
+        self.tree.tag_configure("top", foreground=ui.GREEN)
+        self.tree.bind("<Double-1>", self.copy_next)
+        self.tree.bind("<Return>", self.copy_next)
+        self.tree.bind("<BackSpace>", self.undo)
+        self.tree.bind("<Control-c>", self.copy_next)
+        self.tree.bind("<Delete>", self.undo)
+        self.pane_q = rhold
+        self._build_border_pane(right)
+
+
+    # ---- 交互
+    def _on_range(self, val):
+        try:
+            self.range_days = int(val)
+        except Exception:
+            self.range_days = 3
+        seg = getattr(self, "seg_range", None)
+        if seg is not None and getattr(seg, "value", None) != self.range_days:
+            try:
+                seg.set(self.range_days, fire=False)   # 程序里切的，别再回调自己
+            except Exception:
+                pass
+        self.refresh(force=True)
+
+    def _on_stage(self, val):
+        self.stage = str(val or "待聊")
+        seg = getattr(self, "seg_stage", None)
+        if seg is not None and getattr(seg, "value", None) != self.stage:
+            try:
+                seg.set(self.stage, fire=False)
+            except Exception:
+                pass
+        self.render_queue()
+
+    def _on_post_pick(self, _evt=None):
+        i = self.cb_post.current()
+        if i < 0 or i >= len(self._post_values):
+            return
+        val = self._post_values[i] or None
+        if val != self.post:
+            self.set_post(val)
+
+    def set_post(self, post):
+        """post = 岗位全名；None = 全部岗位。"""
+        self.post = post
+        self.refresh(force=True)
+
+    # ---- 岗位名单（跟 config.json / 跑批名单联动）
+    def add_post(self):
+        name = _PostAddDialog(self).show()
+        if not name:
+            return
+        names = config_post_names()
+        if name in names:
+            self._flash("名单里已经有这个岗位了", self.ui.AMBER)
+            return
+        config_write_post_names(names + [name])
+        tip = "" if config_has_profile(name) else "（没有岗位方案：筛选/关键词还是空的）"
+        self.set_post(name)
+        self._flash("已加入名单：%s%s%s" % (
+            _elide(name, 24), tip,
+            " · 跑批中，下一岗/下一批生效" if runner_recent() else ""),
+            self.ui.AMBER if tip else self.ui.GREEN)
+
+    def del_post(self):
+        post = self.post
+        if not post:
+            self._flash("先在上面选一个岗位（「全部岗位」不能删）", self.ui.MUTED)
+            return
+        if not messagebox.askyesno(
+                "移出名单",
+                "把这个岗位移出跑批名单？\n\n%s\n\n"
+                "只动名单：岗位方案（筛选/关键词）留在 config 里，随时能加回来。\n"
+                "改动前会自动备份 config.json。" % post):
+            return
+        config_write_post_names([x for x in config_post_names() if x != post])
+        self.set_post(None)
+        self._flash("已移出名单：%s%s" % (
+            _elide(post, 22),
+            " · 跑批中，下一岗/下一批生效" if runner_recent() else ""),
+            self.ui.GREEN)
+
+    # ---- 刷新
+    def refresh(self, force=False):
+        added, _n = ingest(self.conn)
+        now = time.time()
+        if _BACKFILL["done"] != self._bf_seen:   # 加权分补进来一批就重排一次
+            self._bf_seen = _BACKFILL["done"]
+            force = True
+        if force or not self.snap or now - self._last_build >= QUEUE_MS / 1000.0:
+            self.snap = snapshot(self.conn, self.range_days, self.post)
+            self._last_build = now
+        if not _BACKFILL["running"]:
+            backfill_scores(self.conn, self.snap["days"],
+                            log=lambda s: None)
+        s = self.snap
+        ui = self.ui
+        self.cards["ok"].config(text=str(s["ok"]), fg=ui.GREEN)
+        self.cards["read"].config(text=str(s["read"]))
+        self.cards["rate"].config(
+            text=("%.1f%%" % (100.0 * s["ok"] / s["read"])) if s["read"] else "—")
+        self.cards["todo"].config(text=str(len(s["todo"])))
+        self.cards["done"].config(text=str(s["done"]))
+        self.draw_chart()
+        self.render_posts()
+        self.render_queue()
+        self.render_border()
+        rows_total = self.conn.execute("SELECT COUNT(*) c FROM greet").fetchone()["c"]
+        today_ok = s["by_day"].get(s["days"][0], [0, 0])[1] if s["days"] else 0
+        self.lbl_src.config(text="今天 %d · 库 %d 行 · %s" % (
+            today_ok, rows_total, os.path.basename(DB_PATH)))
+        if self.post:
+            self.lbl_postinfo.config(
+                text="这个岗 · 近 %d 天：招呼 %d / 读取 %d" % (
+                    self.range_days, s["ok"], s["read"]))
+        else:
+            self.lbl_postinfo.config(
+                text="%d 个岗位进名单 · 近 %d 天全算" % (
+                    len(config_post_names()), self.range_days))
+        bf = _BACKFILL
+        tail = ""
+        if bf["running"]:
+            tail = " · 补加权分 %d/%d" % (bf["done"], bf["total"])
+        elif added:
+            tail = " · 新增 %d 行" % added
+        self.lbl_status.config(
+            text="待聊 %d · 已聊 %d · 库 %d 行%s" % (
+                len(s["todo"]), s["done"], rows_total, tail))
+
+    def draw_chart(self):
+        ui = self.ui
+        c = self.canvas
+        c.delete("all")
+        if not self.snap:
+            return
+        days = self.snap["days"]
+        vals = [self.snap["by_day"].get(d, [0, 0])[1] for d in days]
+        w = max(200, c.winfo_width() - 20)
+        H = int(84 * self.scale)
+        top_pad, bottom_pad = 12, 18          # 上面留给数字，下面留给日期
+        plot_h = max(10, H - top_pad - bottom_pad)
+        n = len(days)
+        gap = 4
+        bw = max(4.0, (w - gap * (n - 1)) / float(max(1, n)))
+        vmax = max(vals) or 1
+        for i, v in enumerate(vals):
+            x0 = 10 + i * (bw + gap)
+            bh = plot_h * v / float(vmax)
+            base = top_pad + plot_h
+            y0 = base - bh
+            color = ui.GREEN if i == 0 else ui.ACCENT
+            c.create_rectangle(x0, y0, x0 + bw, base, fill=color, outline="")
+            if n <= 10 or i in (0, n - 1) or v == vmax:
+                c.create_text(x0 + bw / 2, y0 - 7, text=str(v),
+                              fill=ui.MUTED, font=(ui.FONT, 7))
+            if n <= 10 or i in (0, n - 1) or i == n // 2:
+                c.create_text(x0 + bw / 2, H - 8,
+                              text=days[i][5:], fill=ui.FAINT,
+                              font=(ui.FONT, 7))
+
+    def render_posts(self):
+        """把岗位下拉框填好：名单（config）按顺序在前，库里有名单没有的排后面。
+        每一行带这个岗近 N 天的「招呼 / 读取」，一眼看得出哪岗值得先聊。"""
+        s = self.snap or {}
+        exact = s.get("exact") or {}
+        names = config_post_names()
+        extra = [x for x in exact if x and x not in names]
+        extra.sort(key=lambda x: -exact[x][1])
+        labels = ["全部岗位 · 招呼 %d" % int(s.get("ok") or 0)]
+        values = [""]
+        for full in names + extra:
+            rd, ok = exact.get(full, (0, 0))
+            tail = "" if full in names else "  · 库里"
+            labels.append("%s  %d/%d%s" % (full, ok, rd, tail))
+            values.append(full)
+        if labels != self._post_labels or values != self._post_values:
+            self._post_labels = labels
+            self._post_values = values
+            self.cb_post["values"] = labels
+        if self.post and self.post in values:
+            want = labels[values.index(self.post)]
+        else:
+            want = labels[0]
+            if self.post:                    # 名单里被删掉了 → 自动回「全部」
+                self.post = None
+        if self.cb_post.get() != want:
+            self.cb_post.set(want)
+
+    def render_queue(self):
+        ui = self.ui
+        mode = getattr(self, "stage", "待聊")
+        days = self.snap["days"] if self.snap else []
+        self.tree.delete(*self.tree.get_children())
+        shown = 0
+        for i, r in enumerate((self.snap or {}).get("rows", [])):
+            done = r["stage"] >= STAGE_DONE
+            if mode == "待聊" and done:
+                continue
+            if mode == "已聊" and not done:
+                continue
+            tags = ["done"] if done else (["top"] if i < 3 else [])
+            self.tree.insert("", "end", iid=r["id"], tags=tags, values=(
+                shown + 1,
+                "—" if r["score"] is None else r["score"],
+                r["name"],
+                _elide(r["post_short"], 26),
+                _elide(r["words"], 40),
+                "今天" if r["day"] == days[0] else r["day"][5:],
+                r["ts"],
+                "已聊" if done else "待聊"))
+            shown += 1
+        scope = "全部岗位" if not self.post else \
+            _elide((self.post or "").split(" _ ")[0], 22)
+        self.lbl_scope.config(text="· %s · 近 %d 天 · %d 行" % (
+            scope, self.range_days, shown))
+        kids = self.tree.get_children()
+        if kids:
+            sel = self.tree.selection()
+            if not sel or sel[0] not in kids:
+                self.tree.selection_set(kids[0])
+                self.tree.focus(kids[0])
+                self.tree.see(kids[0])
+
+    # ---- 边界复核（差一条名单）
+    def _build_border_pane(self, right):
+        """第二张表：跑批自己落的「差一分」名单。只读 CSV，不写任何东西。"""
+        ui = self.ui
+        self.pane_b = tk.Frame(right, bg=ui.CARD)
+        bbar = tk.Frame(self.pane_b, bg=ui.CARD)
+        bbar.pack(fill="x", padx=12, pady=(6, 2))
+        self.lbl_bscope = tk.Label(bbar, text="", bg=ui.CARD, fg=ui.MUTED,
+                                   font=(ui.FONT, 9))
+        self.lbl_bscope.pack(side="left")
+        bhold = tk.Frame(self.pane_b, bg=ui.CARD)
+        bhold.pack(fill="both", expand=True, padx=6, pady=(0, 8))
+        bcols = (("no", "#", 40, "center"),
+                 ("name", "姓名", 100, "w"),
+                 ("post", "岗位", 240, "w"),
+                 ("score", "命中/要求", 90, "center"),
+                 ("txlen", "读到字数", 84, "center"),
+                 ("day", "日期", 64, "center"),
+                 ("reason", "为什么差这一条", 430, "w"))
+        self.btree = ui.make_tree(bhold, bcols, "Board.Treeview", self.scale,
+                                  stretch_col="reason")
+        bvs = ui.scrollbar(bhold, self.btree, self.scale)
+        self.btree.pack(side="left", fill="both", expand=True)
+        bvs.pack(side="right", fill="y")
+        self.btree.tag_configure("short", foreground=ui.AMBER)
+        self.btree.bind("<Double-1>", self.copy_border)
+        self.btree.bind("<Return>", self.copy_border)
+        self.btree.bind("<Control-c>", self.copy_border)
+
+    def _on_view(self, val):
+        self.view = "border" if str(val) == "border" else "queue"
+        want_b = self.view == "border"
+        seg = getattr(self, "seg_view", None)
+        if seg is not None and seg.value != self.view:
+            try:
+                seg.set(self.view, fire=False)
+            except Exception:
+                pass
+        for w, on in ((getattr(self, "pane_q", None), not want_b),
+                      (getattr(self, "pane_b", None), want_b)):
+            if w is None:
+                continue
+            try:
+                if on:
+                    w.pack(fill="both", expand=True, padx=6, pady=(0, 8))
+                else:
+                    w.pack_forget()
+            except Exception:
+                pass
+        try:
+            if want_b:
+                self.seg_stage.pack_forget()
+                self.chk_short.pack(side="right", padx=(8, 0))
+                self.lbl_pane.config(text="边界复核")
+            else:
+                self.chk_short.pack_forget()
+                self.seg_stage.pack(side="right")
+                self.lbl_pane.config(text="优先队列")
+        except Exception:
+            pass
+        if want_b:
+            self.render_border()
+
+    def render_border(self):
+        """填「边界复核」那张表，并把一行统计挂在表头。"""
+        t = getattr(self, "btree", None)
+        if t is None or not self.snap:
+            return
+        days = self.snap["days"]
+        only = bool(getattr(self, "var_short", None) and self.var_short.get())
+        rows = border_rows(days, self.post, only_short=only)
+        st = border_stats(rows)
+        if getattr(self, "view", "queue") == "border":
+            kids = t.get_children()
+            if kids:
+                t.delete(*kids)
+            for i, r in enumerate(rows[:BORDER_SHOW_MAX]):
+                t.insert("", "end",
+                         iid="%s|%s|%s" % (r["day"], r["uid"] or r["name"], r["post"]),
+                         tags=(["short"] if r["short"] else []),
+                         values=(i + 1, r["name"],
+                                 _elide(r["post"].split(" _ ")[0], 24),
+                                 ("%d/%d" % (r["hits"], r["need"]))
+                                 if r["hits"] >= 0 else "—",
+                                 ("%d" % r["txlen"]) if r["txlen"] >= 0 else "—",
+                                 "今天" if days and r["day"] == days[0] else r["day"][5:],
+                                 _elide(r["reason"], 78)))
+            kids = t.get_children()
+            if kids and not t.selection():
+                t.selection_set(kids[0])
+                t.focus(kids[0])
+        scope = "全部岗位" if not self.post else _elide((self.post or "").split(" _ ")[0], 22)
+        more = "（表里只列前 %d）" % BORDER_SHOW_MAX if len(rows) > BORDER_SHOW_MAX else ""
+        self.lbl_bscope.config(
+            text="· %s · 近 %d 天 · 差一条 %d 人（今天 %d）· 其中半张卡 %d 人（%.0f%%）· %d 个岗位%s"
+            % (scope, self.range_days, st["n"], st["n_today"], st["short"],
+               (100.0 * st["short"] / st["n"]) if st["n"] else 0, st["posts"], more))
+
+    def copy_border(self, _evt=None):
+        """边界表里回车 = 只复制姓名（不标已聊：这些人还没打过招呼）。"""
+        t = getattr(self, "btree", None)
+        if t is None:
+            return "break"
+        sel = t.selection()
+        kids = list(t.get_children())
+        if not sel:
+            if not kids:
+                self._flash("边界复核这张表是空的", self.ui.AMBER)
+                return "break"
+            sel = (kids[0],)
+        vals = t.item(sel[0], "values")
+        name = str(vals[1]) if len(vals) > 1 else ""
+        if not name:
+            return "break"
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(name)
+            self.root.update_idletasks()
+        except Exception as exc:
+            self._flash("剪贴板写不进去：%s" % exc, self.ui.RED)
+            return "break"
+        if sel[0] in kids:
+            nxt = min(kids.index(sel[0]) + 1, len(kids) - 1)
+            try:
+                t.selection_set(kids[nxt])
+                t.focus(kids[nxt])
+                t.see(kids[nxt])
+            except Exception:
+                pass
+        self._flash("已复制「%s」· %s —— 这个不算已聊，扫一眼再决定"
+                    % (name, vals[2] if len(vals) > 2 else ""), self.ui.ACCENT)
+        return "break"
+
+    # ---- 动作
+    def _row(self, iid=None):
+        if not iid:
+            sel = self.tree.selection()
+            if not sel:
+                kids = self.tree.get_children()
+                sel = [kids[0]] if kids else []
+            iid = sel[0] if sel else ""
+        for r in (self.snap or {}).get("rows", []):
+            if r["id"] == iid:
+                return r
+        return None
+
+    def _flash(self, text, color=None):
+        self.lbl_status.config(text=text, fg=color or self.ui.MUTED)
+        if self._flash_job:
+            try:
+                self.root.after_cancel(self._flash_job)
+            except Exception:
+                pass
+
+        def back():
+            self.refresh()
+
+        self._flash_job = self.root.after(3000, back)
+
+    def copy_next(self, _evt=None):
+        # 边界复核在前台时，那颗大按钮/回车也只该复制姓名 —— 别去动隐藏着的队列
+        if getattr(self, "view", "queue") == "border":
+            return self.copy_border(_evt)
+        r = self._row()
+        if not r:
+            self._flash("没有可复制的行", self.ui.AMBER)
+            return "break"
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(r["name"])
+            self.root.update_idletasks()
+        except Exception as exc:
+            self._flash("剪贴板写不进去：%s" % exc, self.ui.RED)
+            return "break"
+        kids = list(self.tree.get_children())
+        nxt = kids.index(r["id"]) + 1 if r["id"] in kids else 0
+        set_mark(self.conn, r["day"], r["uid"], STAGE_DONE)
+        r["stage"] = STAGE_DONE
+        self.snap = snapshot(self.conn, self.range_days, self.post)
+        self.refresh()
+        kids = list(self.tree.get_children())
+        if kids:
+            pick = kids[min(nxt, len(kids) - 1)]
+            self.tree.selection_set(pick)
+            self.tree.focus(pick)
+            self.tree.see(pick)
+        self._flash("已复制「%s」并标已聊（%s）" % (
+            r["name"], r["post_short"][:18]), self.ui.GREEN)
+        return "break"
+
+    def undo(self, _evt=None):
+        r = self._row()
+        if not r:
+            return "break"
+        if getattr(self, "view", "queue") == "border":
+            self._flash("边界复核这张表没有「已聊」可撤 —— 切回优先队列再按",
+                        self.ui.MUTED)
+            return "break"
+        if r["stage"] < STAGE_DONE:
+            self._flash("这一行还没标已聊，不用撤销", self.ui.MUTED)
+            return "break"
+        set_mark(self.conn, r["day"], r["uid"], STAGE_TODO)
+        r["stage"] = STAGE_TODO
+        self.snap = snapshot(self.conn, self.range_days, self.post)
+        self.refresh()
+        kids = list(self.tree.get_children())
+        try:
+            if r["id"] in kids:
+                self.tree.selection_set(r["id"])
+                self.tree.see(r["id"])
+            elif kids:
+                self.tree.selection_set(kids[0])
+                self.tree.see(kids[0])
+        except Exception:
+            pass
+        self._flash("已撤销「%s」，回到待聊" % r["name"], self.ui.AMBER)
+        return "break"
+
+    def _tick(self):
+        try:
+            self.refresh()
+        except Exception as exc:
+            self._flash("刷新出错：%s" % exc, self.ui.RED)
+        self.root.after(TICK_MS, self._tick)
+
+
+def main():
+    _enable_dpi()
+    if "--allow-multi" not in sys.argv and _single_instance():
+        return
+    root = tk.Tk()
+    Board(root)
+    root.mainloop()
+
+
+def _check():
+    n = 3
+    if "--days" in sys.argv:
+        try:
+            n = int(sys.argv[sys.argv.index("--days") + 1])
+        except Exception:
+            n = 3
+    conn = connect()
+    init_db(conn)
+    migrate_marks(conn)
+    prune(conn)
+    added, _ = ingest(conn)
+    fixed = normalize_hits(conn)
+    if fixed:
+        print("修正命中词格式 %d 行" % fixed)
+    dropped = prune_mark_names(conn, log=print)
+    print("按人记的已聊剩 %d 个名字，本次撤掉 %d 个（同名不同人或脏名字）" % (
+        conn.execute("SELECT COUNT(*) c FROM mark_name").fetchone()["c"],
+        len(dropped)))
+    print("库：%s（存在 %s）" % (DB_PATH, os.path.exists(DB_PATH)))
+    print("本次新入库 %d 行，库内 greet %d 行" % (
+        added, conn.execute("SELECT COUNT(*) c FROM greet").fetchone()["c"]))
+    for rng in (3, 7, 30):
+        s = snapshot(conn, rng)
+        print()
+        print("== 近 %d 天：招呼 %d / 读取 %d / 合适率 %s / 待聊 %d / 已聊 %d"
+              % (rng, s["ok"], s["read"],
+                 ("%.1f%%" % (100.0 * s["ok"] / s["read"])) if s["read"] else "—",
+                 len(s["todo"]), s["done"]))
+        for p in s["posts"][:8]:
+            print("   %-34s 招呼 %3d 读取 %4d 合适率 %s 待聊 %3d 已聊 %2d"
+                  % (p["short"][:34], p["ok"], p["read"],
+                     ("%3.0f%%" % p["rate"]) if p["rate"] is not None else "  — ",
+                     p["todo"], p["done"]))
+        bs = border_stats(border_rows(s["days"]))
+        print("   边界复核（差一条）：%d 人，其中半张卡 %d 人（%.0f%%），%d 个岗位"
+              % (bs["n"], bs["short"],
+                 (100.0 * bs["short"] / bs["n"]) if bs["n"] else 0, bs["posts"]))
+
+
+if __name__ == "__main__":
+    if "--check" in sys.argv:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        _check()
+    else:
+        main()

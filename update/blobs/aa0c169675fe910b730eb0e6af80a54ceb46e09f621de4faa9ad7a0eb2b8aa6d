@@ -1,0 +1,219 @@
+# 修复记录 20261205-01 · 安全整改 + 打招呼中断修复
+
+日期：2026-12-05
+触发：操作者原话「作废那把 GitHub 钥匙，并从代码里删掉 / 堵掉假锁那条退路，只认真签名 /
+自动上传默认关掉，改成你点『导出诊断』才传 / 上传前把日志里的人名、公司打码 /
+接收端加看板口令、每台机器一个口令」，以及「现在打招呼没打完就中断了」，
+再往后是「我要的是方便」。
+
+---
+
+## 一、这一版改了什么
+
+### 1. 更新通道：只认真签名
+
+- `rpa_replica/updater.py`：`verify()` 没有 Ed25519 签名（`sig_ed`）一律拒收；
+  运行时缺 `cryptography` 也拒收，**不许降级到 HMAC**。
+  原来「清单没有 sig_ed 就退回 HMAC」，而 HMAC 的密钥就写在随包的 `updater.py` 里 ——
+  中间人把 `sig_ed` 去掉、用随包密钥重签就能过，签名体系等于白做。
+
+### 2. 那把 GitHub 只读钥匙：从代码、预设、配置里全清掉
+
+- `rpa_replica/diagbtn.py`：内置更新源不再带公网 GitHub 源，也不再带只读令牌；
+  新增 `_scrub_secrets()`，启动时把本机 `config.json` 里历史遗留的令牌和已作废的
+  公网源删掉（原文件留 `.bak`）。
+- `rpa_replica/cfgsafe.py`（**这是本次查出来的真洞**）：它启动时会把
+  `update_preset.json` 的 `update` 段整个补回 `config.json`，包括令牌和公网源。
+  而 `bootstrap.install_all` 按 `PATCHES` 顺序装 —— `diagbtn` 先删、`cfgsafe` 后补，
+  **每次启动那把钥匙都会回来**。现在填之前先把预设洗一遍：令牌类键不补，
+  已作废的公网源剪掉，跳过了什么写一行日志。
+- `D:\7z\BOSS发布\生成本机中转配置.py` 重写：预设不再写任何更新口令、不再写公网源；
+  自动上传默认关；支持 `tailscale=` 外网地址；`relay_open=1` 时中转端免口令
+  （客户端零配置）；控制台**不再打印任何口令值**。
+
+### 3. 上传：默认关，点「导出诊断」才传
+
+- `rpa_replica/logship.py`：`upload()` 里加了总闸 —— 调用方是
+  `自动巡检 / batchship / telemetry` 时，除非 `logs.ship.auto_upload=true`
+  或 `BOSS_LOG_AUTO=1`，否则包只留本地。
+- `自动巡检.pyw`：`do_upload` 没有 `auto_upload` 就不传；手动点的那一次
+  （`force=True`）临时置 `BOSS_LOG_AUTO=1`，传完清掉。
+- 预设里 `logs.ship.after_batch=false`、`logs.ship.auto_upload=false`。
+
+### 4. 上传前脱敏
+
+- `rpa_replica/logship.py`：强规则（令牌 / 手机号 / 邮箱 / 证件号 / 卡号 / 微信 QQ）
+  + **中文白名单**（先按白名单放行，剩下的中文连续段整段打码）。
+  `texts` 这类列表只留条数和哈希；原始 `config.json` 永不打进包。
+
+### 5. 接收端：看板口令必填 + 每机口令
+
+- `D:\7z\BOSS发布\日志接收端.py`：
+  - 看板口令（`--view-token`）留空也**不放行**，启动时随机生成一把；
+  - `--add-client 机器名` 给某台机器生成专属上传口令（`clients.json` 的 `tokens` 段），
+    配了专属口令之后共用口令对它失效；
+  - 禁用/解禁：带对看板口令就行，**在本机（127.0.0.1）上直接点也行**（不用再输一遍）。
+- 口令比较改成按 UTF-8 字节比（`_eq`）。原来用 `hmac.compare_digest(str, str)`，
+  客户端只要带一个非 ASCII 字符就抛 `TypeError` → 处理器 500、连接被重置。
+  `D:\7z\BOSS发布\更新中转端.py` 同一个坑，一起修了。
+
+### 6. 发布端 / 打包端：发不出去带钥匙的包
+
+- `D:\7z\BOSS发布\发布更新.py`：
+  - **没有 Ed25519 私钥一律不发布**（原来只是提醒一句然后只签 HMAC —— 那种清单
+    现在的客户端会整包拒收，等于发出去谁也装不上）；
+  - 发之前扫一遍要发的文件 + 安装包，扫到令牌/私钥就致命退出，
+    只报「哪条规则 + 哪个文件」，**不报命中的值**；
+  - `min_build` 默认抬到本版 build（防旧清单回放降级；客户端本地版本低不受影响）。
+- `D:\7z\BOSS发布\打包.py`：打完 `payload.zip` 扫一遍 payload，exe 出来再扫一遍，
+  扫到就 fail closed 不出包。（实测：`payload\app` 里当时还留着带令牌的旧
+  `update_preset.json` 和 `diagbtn.py`，不同步就重打包等于把钥匙又发一遍。）
+
+### 7. 打招呼没打完就中断
+
+`rpa_replica/backhome.py`（今天早上发出去的那个补丁）两处：
+
+- ③ `clientback._readable` 的有界版：读字超时就返回 0 =「没有可读客户端」，
+  下游 `_healthy` 会**整只重启客户端**、`_wrap_selector` 会**停整批**。
+  慢机器上 UIA 读字十几秒很常见（那台虚拟机冷启动 170 秒），「慢」被当成了「死」。
+  改成：超时时先看窗口还在不在、卡没卡 —— 还在且没未响应就按「客户端还在」处理。
+- ④ 包 `GreetRunner._goto_recommend`（回推荐失败时补点「推荐」）**默认不挂**：
+  这个调用点在 msgnav/navback/recyclegate/runsteady 里都会触发，打招呼进行中
+  一点就把人从聊天页拽走。要开就 `BOSS_BACKHOME_GOTO=1`。重启后那条路不受影响。
+
+---
+
+## 二、证据（全部离线沙箱，没动真机、没起 GUI、没联网）
+
+| 套件 | 结果 |
+|---|---|
+| `_test_redact.py` | 19 通过 / 0 失败 |
+| `_test_backhome.py` | 70 项跑过，0 项有问题 |
+| `_test_clients_sink.py` | 43 通过 / 0 失败 |
+| `_test_scrub_sources.py` | 55 通过 / 0 失败（含「连跑三轮 scrub→cfgsafe，钥匙始终没回来」） |
+| `_test_diagfix.py` | 34 通过 / 0 失败 |
+| `_test_preset_gen.py` | 45 通过 / 0 失败 |
+| `_test_publish_scan.py` | 21 通过 / 0 失败 |
+| `_test_update_heal.py` | 更新自愈：A（按清单补齐文件）判 latest；B（只有 bootstrap.py）**不判** latest |
+| `_test_pack_preset_clean.py` | 随包预设洗口令 8 通过 / 0 失败 |
+| 全量离线回归 | **86 套，0 项有问题**（`D:\7z\BOSS发布\全量回归-20261205-21601.log`；1 项环境受阻：树活那套要活着的 BOSS 客户端） |
+| 验收 | **30 套 rc 全 0**（`验收运行-20261205-21601.log`；树活同样环境受阻，原因写在输出里） |
+| 端到端 ×4 | 覆盖安装（装完 config 里**不带任何口令**）／全新装查更新（没配口令 → 直说「本机没配更新口令」）／离线 2.15.98→2.16.01／问题上传 20 项（含看板 401、每机口令、中文口令 401 不是 500） |
+| 交付终检 | **193 项检查，0 失败，6 项真机受阻**（`验收-终检-v21601.txt`） |
+
+---
+
+## 三、开关与回滚
+
+| 开关 | 作用 |
+|---|---|
+| `BOSS_LOG_AUTO=1` | 强制允许自动上传（默认关） |
+| `logs.ship.auto_upload` | 自动巡检/batchship/telemetry 传不传（默认 false） |
+| `BOSS_BACKHOME=0` | 关掉整个回推荐补丁 |
+| `BOSS_BACKHOME_BOUND=0` | 关掉 ③（有界读字） |
+| `BOSS_BACKHOME_GOTO=1` | 打开 ④（回推荐失败时补点「推荐」，会打断打招呼） |
+| `BOSS_CFGSAFE=0` | 关掉配置兜底 |
+| `relay_open=1`（tokens.txt） | 更新中转端免口令 |
+
+回滚：每个改过的文件都留了 `.bak_20261205_*`（`logship.py`、`自动巡检.pyw`、
+`日志接收端.py`、`更新中转端.py`、`backhome.py`、`cfgsafe.py`、`diagbtn.py`、
+`生成本机中转配置.py`、`发布更新.py`、`打包.py`），另外本机 `config.json`、
+`tokens.txt`、`update_preset.json` 也各留了一份带时间戳的备份。
+
+---
+
+## 四、还没做、要你定的
+
+1. **吊销那把 GitHub 只读钥匙**（GitHub → Settings → Developer settings →
+   Personal access tokens → 找到它 → Delete）。中转端是用 Windows 凭据管理器里的
+   `gh:github.com:hujitian` 拉仓库的，吊销这把只读 PAT 不影响中转端；吊销后看中转端
+   `/health` 的 `pull_ok` 确认。
+2. **推不推仓库**：更新包已经能在本机生成，但 `hujitian/boss-update` 是私有仓库，
+   没你明确点头我不动 `git push`。
+3. **中转端要不要免口令**：`tokens.txt` 里加 `relay_open=1` 再重跑
+   `生成本机中转配置.py`。免口令 = 客户端零配置（你说过「我要的是方便」），
+   代价是同网段/Tailscale 上的机器都能下载更新包（内容有 Ed25519 签名，改不了）。
+4. **外网更新地址**：`tokens.txt` 里加 `tailscale=http://你的Tailscale主机名:8766/update`
+   再重跑同一个脚本。
+5. 那台虚拟机上之前为了止血加的两个 `setx` 变量，等这一版装上之后可以删了。
+
+---
+
+## 五、没验证的
+
+- 这一版**还没装到那台虚拟机上跑过**，「打招呼中断」是不是完全好了要以真机为准；
+  ④ 关掉之后，「回推荐失败」这条兜底就没了（重启后那条路照旧）。
+- `_test_treealive2.py` 要活着的 BOSS 客户端才能跑，本机客户端关着 → 环境受阻，
+  不算代码问题，但也没验证。
+- 看板/接收端/中转端都只在本机回环地址上测过，没在真实局域网/Tailscale 上跑。
+
+---
+
+## 六、定版收尾阶段（2026-12-05 下午）又查出来并修掉的四条
+
+### 8. 随包预设里带着接收端共用上传口令（等于「每机一口令」白做）
+
+- 现象：打包端那道 secrets 闸第一次跑就拦下 —— `payload\app\update_preset.json`
+  里带着 `logs.ship.token` 的真值。装完的机器因此全都拿着同一把共用上传口令，
+  `--add-client` 发的那把专属口令就失去意义了。
+- 修法：`打包.py` 里加 `_ship_preset_clean()` / `_strip_secret_keys()`，
+  打包时把 `token` / `pass` / `secret` / `apikey` / `authorization` 这类键**全剪掉**；
+  预设读不了就 fail closed 不出包（不猜内容）。
+- `D:\7z\BOSS发布\update_preset.json` 本身没动（那是这台机器的模板）。
+- 覆盖安装实测：装完 `config.json` 里 `update.token` / `update.token_bearer` /
+  `logs.ship.token` / `logs.ship.password` **全是空**。
+
+### 9. 中转端一次都没拉成仓库（你看到的「改动推不到虚拟机」）
+
+- 现象：中转端 `pull_ok=False, pulls=0`，每次 `[WinError 2]`。
+- 根因：`git` 只装在 User PATH（`D:\ruanjian\tools\mingit\cmd`），
+  中转端进程继承的环境里没有 → `subprocess` 找不到 exe，**静默失败**后照旧发本地磁盘那版，
+  虚拟机看到的永远是旧清单。
+- 修法：`更新中转端.py` 加 `_git_exe()`：PATH → `ProgramFiles` / `ProgramFiles(x86)` /
+  `LOCALAPPDATA` / `%USERPROFILE%\AppData\Local\Programs\Git\cmd` → 注册表
+  `HKCU\Environment` 与 `HKLM\...\Session Manager\Environment` 的 Path；
+  找不到就明说「不拉仓库，继续发本地磁盘上这版」，不再假装拉过。
+  本机实测解析到 `D:\ruanjian\tools\mingit\cmd\git.EXE`。
+- ⚠ **中转端（8766）和接收端（8765）现在跑的还是改之前的代码，要重启一次才生效。**
+
+### 10. 更新自愈的判据（原来会把「文件不对」当成「已是最新」）
+
+- 原来：版本号对得上就判 `latest` 并只补 build/戳/补丁数。
+  结果是文件被改坏/被删了一半也报「已是最新」。
+- 现在：版本对得上 **且** `plan(appdir, man)` 为空才自愈并返回 `latest`；
+  文件跟清单不一致就**不当「已是最新」**，继续按 build 走下载。
+- 回归拆成两例：A（按内容寻址 blob 补齐 → latest）PASS；
+  B（只有 bootstrap.py → 不判 latest）PASS。
+
+### 11. 交付目录和旧包里还留着钥匙/口令（已洗，原件隔离）
+
+- 查法：全盘扫 `github_pat_` / 私钥块 / 本机口令真值（只报「文件 + 规则」，不报值）。
+  结果：**305 份散文件 + 9 个旧完整体 zip** 还带着那把钥匙或中转端/接收端口令明文。
+- 交付目录（`D:\7z\交付-20261130-多机更新与安装包`）已洗：
+  - 第一轮 8 个文件（`02-新文件` / `03-改动文件` 下的 `diagbtn.py`、`tokens.txt`、
+    `update_preset.json`、两个启动 `.bat`）；
+  - 第二轮 8 个「改前备份」`diagbtn.py.bak_*`（里面写死了那把钥匙 **和** 中转端更新口令明文）；
+  - 原件整份挪到 `D:\7z\BOSS发布\_secrets_quarantine_20261205\<相对路径>`（可搬回）；
+  - `03-改动文件\回滚件说明.txt` 写清了哪几个被洗、逐字节原件在哪。
+  - 复扫交付目录：**0 处残留**。
+- 9 个旧 zip **没动**（2.15.49/50/52/60/78/95 带钥匙；2.15.98/99/2.16.00 带中转端更新口令
+  和接收端上传口令明文）：改 zip 会让历史 `SHA256SUMS` 全对不上。删不删你定；
+  钥匙在 GitHub 上删掉之后这些都是死字符串。
+- 交付包出包前那道闸（`_pack_full_21601.py`）现在扫 **全部条目**：GitHub 钥匙、
+  私钥块、本机口令真值，扫到就**不落最终文件名**（包留在 `.scanning` 名字下）。
+  这道闸当场拦下过 5 个条目，其中 3 个是测试脚本里的**假**钥匙/假私钥字面量 ——
+  已改成拼接生成，并重跑三套（55/0、45/0、21/0，见
+  `验收输出-补测-三个脚本去字面量-v21601.log`）。
+- `发布更新.py` 里**没有**私钥（私钥是 `D:\7z\BOSS发布\keys\update_signing.key`，
+  32 字节裸私钥）；包里那份 `发布更新.py.私钥已抹.txt` 是加了说明头的说明版。
+
+---
+
+## 七、定版时的两个自查坑（已修，记一下别再犯）
+
+1. 打包脚本的验收通配写成 `"-v%s." % V`，而 `V` 本身已经带 `v` → 变成 `-vv21601.`，
+   结果**一个验收输出都没进包**（包从 66 条变 103 条才发现）。已改成 `"-%s." % V`。
+2. 文档里把「回推荐失败时补点推荐」的开关写成了 `BOSS_BACKHOME_RECLICK`，
+   代码里实际是 **`BOSS_BACKHOME_GOTO`**。已全部改正。
+3. 交付目录的 secrets 扫描原来按扩展名筛文件，`.bak_20261205_xxx` 这类回滚件
+   没有正常扩展名 → **整批漏扫**。已改成不按扩展名筛（≤8 MB 全扫）。

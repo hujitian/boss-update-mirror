@@ -1,0 +1,226 @@
+# -*- coding: utf-8 -*-
+"""postclosed.py —— 「岗位已关闭/停止招聘」提前识别，跳过它、别空烧续命（2026-11-30）。
+
+为什么加
+--------
+这一条是从 AI自动化 `c_4jqDpIlmbI/KHgpJ.py:50-64` 抄的判据：
+他们点开岗位后先读岗位页文本，含「已关闭」就直接把这一岗判成
+`岗位已关闭` 退出，不点卡片、不打招呼。
+
+我们冻结层里没有任何「已关闭」字样（`boss_greet.pyc` 全 consts 扫过，
+只有「当前职位尚未开放」那种「没打开职位」的弹窗，是另一回事）。
+所以现在的行为是：已关闭的岗位照样能选中（顶部岗位名读得出来、身份核对
+也过），然后 greet_loop 在推荐页上找不到卡/只找到空壳，接着
+`endurance` → `gainstop` 的续命阶梯（放宽 → 再放宽 → 重建列表）把几分钟
+烧在一个人都没有的岗位上，最后才换岗。
+
+怎么判（只读，两层，都要求「看到两次」）
+----------------------------------------
+  ① 岗位下拉里的行名带标记（BOSS 会把已关闭的岗位标在后面，形如
+     「采购项目代表（已关闭）」）→ `collect_post_names` 包装一层，把带标记的
+     行名记下来（**不过滤、不改名单**），并按「去掉标记/括号后的岗位名」
+     建索引；`select_post` 进门先查这张表，命中就直接跳过，连下拉都不用开。
+  ② 顶部岗位选择器（`post_selector`）的控件名带标记 —— 这是「已经在它上面」
+     的证据。`select_post` 原版返回 True 之后，隔 1.0 秒再读一次，两次都带
+     标记才算关闭；只看到一次（界面重绘瞬间）不算。
+
+判定为关闭之后：日志写 `[岗位已关闭]`、`summary.details` 记一笔、
+`select_post` 返回 False —— 原版 `_greet_one_post` 对 False 的语义就是
+「岗位切换失败，跳过本岗位」，整批继续，不进续命阶梯。
+
+误判保护
+--------
+  · 只认「岗位名控件/下拉行名」里的标记，不扫整窗文本（聊天记录、卡片里
+    的「已关闭」一概不认）；
+  · 标记默认 `已关闭 / 停止招聘 / 已下线 / 已结束`，可用
+    `BOSS_POSTCLOSED_WORDS=已关闭|停止招聘` 覆盖；
+  · 两次读到才算；读不到/读不出 = 不算，照原流程跑（fail-open）。
+
+不改：岗位名单、筛选、词表、阈值、点击动作、任何数据。
+开关：`BOSS_POSTCLOSED=0` 整个不装。
+回滚：从 `bootstrap.PATCHES` 里去掉 "postclosed" 即可（文件留着）。
+"""
+import os
+import time
+
+DEFAULT_WORDS = ("已关闭", "停止招聘", "已下线", "已结束")
+STATE = {"seen": {}, "skipped": 0, "hits": 0}
+
+# 归一化时抹掉的字符：括号、空白、常见分隔符
+_DROP = "（）()【】[]{}<>《》 \t\r\n_—-·.,，。:：/\\|"
+
+
+def _on():
+    return str(os.environ.get("BOSS_POSTCLOSED", "1")).strip().lower() not in (
+        "0", "off", "false", "no")
+
+
+def words():
+    raw = os.environ.get("BOSS_POSTCLOSED_WORDS") or ""
+    out = [w.strip() for w in raw.replace(",", "|").split("|") if w.strip()]
+    return tuple(out) or DEFAULT_WORDS
+
+
+def _norm(text):
+    s = str(text or "")
+    for ch in _DROP:
+        s = s.replace(ch, "")
+    return s.lower()
+
+
+def marker_of(label, marks=None):
+    """返回命中的标记（没有返回空串）。"""
+    s = str(label or "")
+    for w in (marks or words()):
+        if w and w in s:
+            return w
+    return ""
+
+
+def base_name(label, marks=None):
+    """「采购（已关闭）」→「采购」：去掉标记本身和常见括号壳。"""
+    s = str(label or "")
+    for w in (marks or words()):
+        s = s.replace(w, "")
+    return _norm(s)
+
+
+def is_closed_label(label, marks=None):
+    """行名/控件名本身带标记 → True。"""
+    return bool(marker_of(label, marks))
+
+
+def install(log=print):
+    if not _on():
+        log("[岗位已关闭] BOSS_POSTCLOSED=0，不装（已关闭岗位照旧跑）")
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        log("[岗位已关闭] 装不上（不影响跑批）：%s" % exc)
+        return False
+
+    loc_cls = getattr(bg, "BossLocator", None)
+    cls = getattr(bg, "GreetRunner", None)
+    if loc_cls is None or cls is None:
+        log("[岗位已关闭] 找不到 BossLocator/GreetRunner（版本对不上？）")
+        return False
+    if getattr(cls, "_postclosed_installed", False):
+        return False
+
+    glog = getattr(bg, "log", None)
+
+    def _log(level, fmt, *args):
+        try:
+            if glog is not None:
+                getattr(glog, level)(fmt, *args)
+                return
+        except Exception:
+            pass
+        try:
+            log(fmt % args if args else fmt)
+        except Exception:
+            pass
+
+    # ① 下拉行名：只记录，不过滤
+    orig_collect = getattr(loc_cls, "collect_post_names", None)
+    if orig_collect is not None and not getattr(orig_collect, "_postclosed", False):
+        def collect_post_names_marked(self, *a, **k):
+            names = orig_collect(self, *a, **k)
+            try:
+                marks = words()
+                seen = STATE["seen"]
+                fresh = []
+                for nm in list(names or []):
+                    s = str(nm or "").strip()
+                    if not s or not is_closed_label(s, marks):
+                        continue
+                    base = base_name(s, marks)
+                    if base and base not in seen:
+                        seen[base] = s
+                        fresh.append(s)
+                if fresh:
+                    _log("info", "[岗位已关闭] 下拉里读到 %d 个带关闭标记的岗位：%s"
+                                 "（切到它们会直接跳过，不进续命阶梯）",
+                         len(fresh), "、".join(fresh[:6]))
+            except Exception:
+                pass
+            return names
+
+        collect_post_names_marked.__name__ = "collect_post_names"
+        collect_post_names_marked.__doc__ = getattr(orig_collect, "__doc__", None)
+        collect_post_names_marked._postclosed = True
+        loc_cls.collect_post_names = collect_post_names_marked
+
+    # ② select_post：进门查表 + 出来后两次确认顶部选择器
+    orig_sel = getattr(cls, "select_post", None)
+    if orig_sel is None or getattr(orig_sel, "_postclosed", False):
+        return False
+
+    def _selector_label(self):
+        """顶部岗位选择器的控件名（读不到返回空串）。"""
+        try:
+            el = self.loc.post_selector()
+        except Exception:
+            return ""
+        if el is None:
+            return ""
+        try:
+            return str(getattr(el, "name", "") or "").strip()
+        except Exception:
+            return ""
+
+    def _skip(self, post, raw, why):
+        name = str(getattr(post, "post_name", "") or "")
+        STATE["skipped"] += 1
+        _log("warning",
+             "[岗位已关闭] 「%s」%s（读到 %r）—— 跳过本岗位，整批继续；"
+             "这一岗不进放宽/重建那套续命阶梯", name, why, raw)
+        try:
+            self.summary.details.append(
+                "%s：岗位已关闭/停止招聘（界面读到 %r），本岗位没跑" % (name, raw))
+        except Exception:
+            pass
+        return False
+
+    def select_post_closed_aware(self, post, *a, **k):
+        name = str(getattr(post, "post_name", "") or "")
+        marks = words()
+        # ① 下拉名单里已经看到「岗位名（已关闭）」
+        try:
+            hit = STATE["seen"].get(_norm(name))
+            if hit:
+                return _skip(self, post, hit, "在下拉名单里就是关闭状态")
+        except Exception:
+            pass
+        ok = orig_sel(self, post, *a, **k)
+        if not ok:
+            return ok
+        # ② 顶部选择器两次都带标记 → 关闭
+        try:
+            raw1 = _selector_label(self)
+            if not is_closed_label(raw1, marks):
+                return ok
+            time.sleep(1.0)
+            raw2 = _selector_label(self)
+            if not is_closed_label(raw2, marks):
+                _log("debug", "[岗位已关闭] 顶部选择器只一次带标记（%r → %r），"
+                              "当重绘瞬间，不算关闭", raw1, raw2)
+                return ok
+            STATE["hits"] += 1
+            return _skip(self, post, raw2, "顶部岗位选择器两次都带关闭标记")
+        except Exception as exc:
+            _log("debug", "[岗位已关闭] 判定出错，按原流程继续：%s", exc)
+            return ok
+
+    select_post_closed_aware.__name__ = "select_post"
+    select_post_closed_aware.__doc__ = getattr(orig_sel, "__doc__", None)
+    select_post_closed_aware._postclosed = True
+    select_post_closed_aware._postclosed_state = STATE
+    cls.select_post = select_post_closed_aware
+    cls._postclosed_installed = True
+
+    log("[岗位已关闭] 已装：下拉行名/顶部选择器两次带「%s」→ 跳过本岗，不进续命阶梯"
+        "（BOSS_POSTCLOSED=0 可关，BOSS_POSTCLOSED_WORDS=词1|词2 可改）"
+        % "/".join(words()))
+    return True

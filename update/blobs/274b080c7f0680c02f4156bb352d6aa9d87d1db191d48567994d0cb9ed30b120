@@ -1,0 +1,151 @@
+# 修复记录 20261112-10：未响应判据补一道深探（2.10.11）
+
+日期：2026-11-12
+版本标识：2.10.11
+上一版：`修复记录-20261112-09-未响应兜底与健康账.md`（2.10.10）
+
+## 一、这一版从哪来
+
+2.10.10 的实机自检（`tools/_live_hang_selfcheck.py`）本来打算用「把 BOSS 主进程挂起
+12 秒」造一次真实的未响应，结果发现造不出来 —— 顺手挖出一个产品级盲区：
+
+| 探针 | 挂起 12 秒期间的结果 |
+| --- | --- |
+| `SendMessageTimeoutW(hwnd, WM_NULL, SMTO_BLOCK\|SMTO_ABORTIFHUNG, 400ms)` | **0 = 超时，确实不响应** |
+| `IsHungAppWindow(hwnd)`（产品唯一判据） | **全程 False = 「响应」** |
+
+`NtSuspendProcess` 这种「整进程冻住」的状态，`IsHungAppWindow` 认不出来。用户眼里窗口
+一样是不动的，程序却以为一切正常，继续往那个窗口发 UIA 调用，然后一条条吊死在里面 ——
+这正是「打到后期卡死」那条链上最短的一环。
+
+上一版 MD 的 §六 把这条写成待办（「单独立一版，别混在本版里」），本版就是那一版。
+
+## 二、改了什么
+
+### 2.1 `rpa_replica/win32.py`：新增 `not_responding(hwnd, timeout_ms=400)`
+
+```python
+u.SendMessageTimeoutW.argtypes = [H, D, wintypes.WPARAM, wintypes.LPARAM,
+                                  D, D, ctypes.POINTER(ctypes.c_size_t)]
+u.SendMessageTimeoutW.restype  = ctypes.c_ssize_t
+
+got = _user32.SendMessageTimeoutW(hwnd, 0, 0, 0, SMTO_BLOCK | SMTO_ABORTIFHUNG,
+                                 timeout_ms, byref(out))
+return not bool(got)
+```
+
+四条边界：
+
+1. `hwnd` 为 0 / 不是窗口（`IsWindow` 说没有）→ 返回 False。**「窗口关了」不许说成
+   「卡住了」** —— 那是 `_alive` 的活。
+2. 任何异常 → False。探测本身绝不许误杀流程（跟 `is_hung()` / `_alive()` 同一条规矩）。
+3. 只发 `WM_NULL`：对端收到的是空消息，不会触发任何重排/渲染副作用。
+4. 返回 `bool`，不是原始 LRESULT。
+
+`is_hung()` 的 docstring 里把这个盲区写清楚了（以后谁想合并两个函数，先读那段）。
+
+### 2.2 `rpa_replica/boss_greet.py`：`_hung(deep=False)`
+
+```python
+def _hung(self, deep: bool = False) -> bool:
+    ... is_hung 说卡 → True（不花那 400 毫秒复核）
+    ... is_hung 抛异常 → _hung_unknown=True；deep=False 就在这里收手
+    ... deep=True → not_responding() 复核：
+          超时 → True（并清掉 _hung_unknown：深探给了明确答案）
+          答了 → False（同样清掉 _hung_unknown）
+```
+
+`HUNG_PROBE_MS = 400`。
+
+### 2.3 开销点只有一个：`_note_uia_hang()`
+
+```python
+self._hung_gate(post, what, deep=True)
+```
+
+`_note_uia_hang` 是 `_uia_bounded()` 的两条失败路径（**超时**、**僵尸满额拒发**）共同的
+出口，所以「深探只在已经有坏消息时发」这条约束是结构性的，不靠自觉。`_hung_gate` 把
+`deep` 原样传给它自己和轮询循环里的每一次复查 —— 否则「等」会第一轮就以为好了。
+
+**没有加在任何健康路径上**：正常跑批一次都不发。单测
+`test_deep_true_only_from_note_uia_hang` 用 AST 钉死「全源码带 `deep=True` 的调用只有
+一处，且必须落在 `_note_uia_hang` 体内」（第一版按行扫描，被 `_hung()` docstring 里的
+`deep=True` 三个字误报，所以改成 AST）。
+
+## 三、代价（诚实写明）
+
+| 项 | 值 |
+| --- | --- |
+| 正常路径新增调用 | 0 次 |
+| 单次深探最长耗时 | 400 毫秒（`HUNG_PROBE_MS`） |
+| 实测空载耗时 | **0.000 秒**（窗口答了就立刻返回，真机在 BOSS 窗口上量的） |
+| 什么时候会等满 400 毫秒 | 客户端 UI 线程正忙/真冻住 —— 也就是本来就要等它的时候 |
+
+400 毫秒是**上限**不是常态：`SendMessageTimeout` 是对端一答就返回的。
+
+## 四、回归
+
+- 新增 `tests/test_v2111_deep_probe.py`：**17 passed**
+  - `not_responding`：0 / 不存在的句柄 / None 都不许炸；真控制台窗口必须答「False」；
+    源码里必须有 `SMTO_ABORTIFHUNG` 和 `c_ssize_t` restype；`HUNG_PROBE_MS` 在 100~1000；
+  - `_hung(deep)`：浅探一次都不发探测；`is_hung` 说卡就不复核；深探抓到「冻住」并删掉
+    未知标记；深探答「响应」；探测抛异常当没卡；`is_hung` 挂了但深探能给出答案（两种答案
+    都对，且都清掉未知）；`is_hung` 挂了且 `deep=False` 仍记「未知」；
+  - 接线：`deep=True` 全源码唯一一处且位于 `_note_uia_hang`；两处 `_note_uia_hang`
+    调用点；`_hung_gate` 的形参默认值是 False；闸门轮询带 `deep`。
+- 全量（三遍，数字都是实跑）：
+  1. 第一次 **3719 passed / 4 failed**，4 条全是这次契约变更的连带 —— 2 条替身签名、
+     1 条等重新打包、1 条等新版验收手册；逐条处理见下；
+  2. 处理完再跑 **3723 passed, 22 subtests passed in 402.26s**，exit 0；
+  3. 改完上面那句 docstring 重新打包后，又在**出厂那一份**上跑了一遍：
+     **3723 passed, 22 subtests passed in 397.18s**，exit 0。
+- 改的老用例（都是签名/契约真的变了，不是为了让测试变绿）：
+  1. `test_v2944_hung_gate::_Runner._hung` 加 `deep=False` 形参 + 记 `deep_flags`；
+  2. `test_detection_logging` 的 `fake_hung()` 加 `deep=False`；
+  3. `test_v2105_fp_budget` / `test_v2106_anchors_and_zombies` 的 `_hung_gate` 替身加
+     `deep=False`，并把闸门记录扩成三元组、**新增断言「读超时/僵尸满额之后必须带
+     deep=True」** —— 这两条是本次真正的行为契约，不能只让测试变绿；
+  4. `test_branding` 那条 `build/installer_version_info.txt` 与 brand 不一致 → 跑一次
+     `build_installer.py` 自动转绿（它本来就写着「没人重新打包时它就是旧的」）；
+  5. `test_packaging` 那条要求 `验收手册-v<版本>.txt` 存在 → 补了
+     `验收手册-v2.10.11.md` 之后转绿。
+
+## 五、构建与部署
+
+| 产物 | 大小 | SHA-256 |
+| --- | --- | --- |
+| `dist/BOSS自动打招呼.exe`（2.10.11.0） | 38,045,316 | `5BCEA97FC006FA07BF6F36531E47269AC0E7A94AE867D4E6F53571DA3CE66151` |
+| `installer/dist-installer/BOSS招聘助手-安装程序.exe` | 169,071,507 | `FAD3B8D470080303595F33FEFF7ED40B620A59CE6FA1062B68FC728222C0D9CD` |
+| `dist/BOSS自动打招呼-v2.10.11.zip` | 37,779,657 | `AA742A0085F450394D62D51975787125FB4A131A9DEBD4064FC8ED0717E8ABB9` |
+
+**打了两遍**，原因写在前面：第一遍（`64E5F76B…`，38,045,066）已经全量验过，收尾时发现
+`win32.not_responding()` 的 docstring 把 `SMTO_ABORTIFHUNG` 说成「对方不泵消息就立刻
+返回」—— 实际只有系统已经判对方 hung 时才提前返回，对方只是忙的时候会实打实等满
+timeout。这种注释以后一定会误导人（「既然是立刻返回，那到处都能调」），所以改掉重新
+打包，源码与出厂 exe 必须是一份。第二遍只动了注释，没有一行逻辑变化。
+
+- 安装包 `--selftest`（装到 `%TEMP%\setup-test-2111d`）→ `SELFTEST OK`、
+  `problems = 无`，包里的手册是 `验收手册-v2.10.11.txt`。
+  踩到一次：`--log <路径>` 这个参数在打出来的安装包里**没生效**（日志文件根本没生成），
+  所以别指望事后翻日志看结论 —— 直接把 stdout 抓下来看最后一行 `SELFTEST …`。
+- 部署：桌面 exe sha `5bcea97fc006fa07` 与 dist 一致、`ProductVersion = 2.10.11.0`；
+  `config.json` 一个字节没动（mtime 还是 17:35，部署在 00:14）。
+- 备份：**`BOSS自动打招呼.exe.bak_v21011_0005` = 2.10.10**（38,044,311，
+  sha `902af028…`），回滚用这一只。`bak_v21011_0014` 是第一遍打的 2.10.11
+  （38,045,066），留着只是因为它被后一次部署自动备份了，别拿它当上一版。
+  **命名规律**：部署脚本按「新版本号 + 时间」给旧件起名字，后缀是新版号、内容是上一版。
+- 部署脚本顺手清掉了更老的 `bak_v2107_1453`、`bak_v2106_1208`（各 36.3 MB），
+  并备份了旧 `使用说明.txt`。
+
+回滚一行命令（回到 2.10.10）：
+
+```
+copy /Y "%USERPROFILE%\Desktop\BOSS自动打招呼\BOSS自动打招呼.exe.bak_v21011_0005" "%USERPROFILE%\Desktop\BOSS自动打招呼\BOSS自动打招呼.exe"
+```
+
+## 六、这一版**没有**解决什么
+
+- 「越打越慢/越打越容易卡」的根因还在：P0 健康账这一版才开始记数，等真机一批数据回来
+  才能定 P1①（一屏从下往上点）和 P2④（按人数换新）的阈值。**不猜。**
+- 深探也认不出「窗口响应、但树已经烂了」（渲染进程死了但主进程还能泵消息）。那条由
+  `a11y_tree_dead`（2.9.49）管，不是这一版的活。

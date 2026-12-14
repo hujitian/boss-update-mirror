@@ -1,0 +1,440 @@
+# -*- coding: utf-8 -*-
+"""pagename.py —— 筛选链路补上「页面身份」（缺陷④-D，2026-12-06）。
+
+现场
+----
+2026-12-06 实机只读（`probe\\_live_docs.py`，消息页，主窗 hwnd=4986136 /
+活根 13112026 / 278 节点）：
+
+  · 活根上的 Document 只有两颗：`BOSS直聘`（101 个直接子节点 / 273 个后代）和一颗
+    名字为空、0 子节点的空壳 —— **根本没有「推荐牛人」这颗 Document**。
+  · `filter_ui.doc(main)` → **None**（0.351s）；`filter_ui.chip_count(main)` → **0**；
+    `docroot.chip_probe(main)` → `state='unreadable'`，而它的 `why` 是
+    「读不到「推荐牛人」Document（主根和渲染子窗都没有）：」—— **冒号后面是空的**。
+    这句诊断是**假的**：根读得好好的（273 个后代），只是这一页不是推荐页。
+  · 于是在调用方眼里，「筛选条件 0 条」和「根本不在列表页」**完全一样** ——
+    `majorcommit` 会按「专业未设」记账，操作者看到的就是「我选了专业，上面却显示不出来」。
+
+反汇编冻结 `filter_ui.doc()`（`probe\\_live_doc_src.py`）核到两颗雷：
+
+  ① **名字写死**：`if e.control_type == 'Document' and (e.name or '') == '推荐牛人'`
+     —— 精选牛人 / 新牛人（顶部页签，`uinav.TAB_ALIASES` 认的就是这三颗）整条筛选链路
+     直接瞎掉。操作者要的「最新↔推荐 切换刷新」因此是死的。
+  ② **缓存零页面身份**：`_doc_cache[int(main)]` —— 键只有主窗 hwnd。命中后只做一件事：
+     `hit.children` 不抛就原样返回。应用内切页签时旧 Document 节点多半还活着，于是
+     **切页之后 `doc()` 会把上一页的「推荐牛人」接着发下去** —— 筛选链路会在
+     **当前看不见的那一页**上读徽标、算坐标、点条件。
+
+这个补丁做什么
+--------------
+  ① **页面身份**（新增 `filter_ui.page_id(main)`，只读）：枚举活根上的 Document，
+     按名字认出当前是哪个列表页（`推荐牛人 / 精选牛人 / 新牛人`），并核对该页里
+     有没有「筛选」。返回 `{page, kind, doc, docs, why}`，2 秒缓存（按 hwnd）。
+     认不出来（有 Document 但都不在名单里）就 `kind="other"`，并把**活根上真实的
+     Document 名字**写进 `why` —— 下次要扩白名单，看日志就够了，不用再猜。
+     **一颗 Document 都读不到 → `kind="unreadable"`（不判页面）**：那多半是没读到活树，
+     判成「不是列表页」会把正常机器误伤成拒点。
+  ② **名字无关的 `doc()` 兜底**（主修）：`doc()` 返回 None 而页面身份认出是
+     精选牛人 / 新牛人 → 直接给那一页的 Document。`BOSS_PAGENAME_RELAX=0` 可只留诊断。
+  ③ **陈旧缓存作废**（安全修）：`doc()` 返回了「推荐牛人」而页面身份说当前是别的页
+     （别的列表页 / 非列表页）→ 那是**上一页的缓存**，清掉 `_doc_cache`、计数、
+     响亮报出来，按页面身份返回值（别的列表页给对的 Document，非列表页给 None）。
+     这一条**默认开**，它防的是「在看不见的那一页上点筛选条件」。
+  ④ **静默 0 改成带页面名的原因**：`chip_probe` 的 `why` 补上真实页面和真实
+     Document 名单；`doc()` 返回 None 时响亮报「当前不是候选人列表页（活根上的
+     Document：…）」，20 秒限流。
+
+判定表（fail-open 写清楚）
+--------------------------
+    页面身份              冻结 doc()   本补丁动作
+    ------------------    ----------   ------------------------------------------
+    读不到根 / 枚举失败 / **0 颗 Document**   任意   **原样返回，不碰缓存**（绝不因为闸门自己瞎了把正常机器搞坏）
+    list，page=推荐牛人     非 None      原样返回
+    list，page=推荐牛人     None         补 info["doc"]（冻结的深 10 走树偶尔够不着）
+    list，page=精选/新牛人   非 None      **陈旧缓存** → 清缓存 + 计数 + 响亮 → 返回 info["doc"]
+    list，page=精选/新牛人   None         返回 info["doc"]（名字无关兜底，核心修复）
+    list_nofilter           非 None      原样返回（抽屉打开时别误杀）
+    list_nofilter           None         None + 响亮「这一页没有筛选按钮」
+    other（枚举成功）        非 None      **陈旧缓存** → 清缓存 + 计数 + 响亮 → None
+    other（枚举成功）        None         None + 响亮（带真实 Document 名单）
+
+不做的事
+--------
+只读 UIA。**不点界面、不动窗口、不抢前台、不杀进程、不重开客户端、不碰登录态/验证码**，
+不改词表/阈值/次数/节奏。只改「筛选链路拿到的是不是当前这一页」。
+
+闸门与回滚
+----------
+  · `BOSS_PAGENAME=0` 整个不装；删 `bootstrap.PATCHES` 里的 "pagename" 同效。
+  · `BOSS_PAGENAME_RELAX=0` 只留诊断 + 陈旧缓存作废，**不**把精选/新牛人交给 doc()。
+  · `BOSS_PAGENAME_CACHE=0` 不清冻结 `_doc_cache`（只覆盖返回值）。
+  · `BOSS_PAGENAME_DOCS=推荐牛人,精选牛人,新牛人` 改白名单（现场看到新名字时用）。
+  · `BOSS_PAGENAME_TTL=<秒>` 改页面身份缓存秒数（默认 2.0）。
+"""
+import time
+
+from . import patchutil as pu
+
+DEFAULT_DOCS = ("推荐牛人", "精选牛人", "新牛人")
+FILTER_MARKS = ("筛选", "筛选条件")
+PAGE_TTL = 2.0
+LOUD_GAP = 20.0
+
+STATE = {
+    "calls": 0,             # doc() 被调几次
+    "page_reads": 0,        # 真去枚举 Document 几次（缓存命中不算）
+    "relaxed": 0,           # 靠名字无关兜底救回 doc() 几次
+    "stale": 0,             # 抓到「上一页的缓存」几次
+    "cache_drops": 0,       # 清冻结 _doc_cache 几次
+    "refused": 0,           # 因为不是列表页把 doc() 变成 None 几次
+    "errors": 0,            # 本补丁自己抛错几次（一律放行）
+    "loud": 0,
+    "last_page": "",
+    "last_kind": "",
+    "last_why": "",
+}
+
+_LOG = [None]
+_LOUD_T = [0.0]
+_PAGE = {"hwnd": 0, "t": 0.0, "info": None}
+
+
+def _on(name, default=True):
+    return pu.env_on(name, default)
+
+
+def _say(msg, *a):
+    pu.say(_LOG[0], msg, *a)
+
+
+def _loud(msg, *a):
+    now = time.time()
+    if STATE["loud"] and now - _LOUD_T[0] < LOUD_GAP:
+        return
+    _LOUD_T[0] = now
+    STATE["loud"] += 1
+    _say(msg, *a)
+
+
+def report():
+    return dict(STATE)
+
+
+def _ttl():
+    try:
+        import os
+        v = float(os.environ.get("BOSS_PAGENAME_TTL") or PAGE_TTL)
+        return v if v > 0 else PAGE_TTL
+    except Exception:
+        return PAGE_TTL
+
+
+def _doc_names():
+    try:
+        import os
+        raw = os.environ.get("BOSS_PAGENAME_DOCS") or ""
+        names = tuple(x.strip() for x in raw.replace("，", ",").split(",") if x.strip())
+        return names or DEFAULT_DOCS
+    except Exception:
+        return DEFAULT_DOCS
+
+
+# ------------------------------------------------------------------ 读活根
+def _live_root(main):
+    """能读到 Document 的活根；拿不到返回 None。"""
+    h = 0
+    try:
+        h = int(main or 0)
+    except Exception:
+        h = 0
+    if not h:
+        try:
+            from . import filter_ui as fu
+            h = int(fu.find_main() or 0)
+        except Exception:
+            h = 0
+    if not h:
+        return None
+    # ① rootfind：它自己会把「主窗下面没有渲染子窗」时把整个 boss 进程扫一遍，
+    #    而且它的读走 raw()，不会跟 liveread 的换根互相改写。
+    try:
+        from . import rootfind as rf
+        info = rf.resolve(h)
+        el = info.get("el") if isinstance(info, dict) else None
+        if el is not None:
+            return el
+    except Exception:
+        pass
+    # ② docroot：筛选链路自己的换根（它的 _render_children 已经被 rootfind 换成进程级扫描）
+    try:
+        from . import docroot as dr
+        el = dr.live_root(h)
+        if el is not None:
+            return el
+    except Exception:
+        pass
+    # ③ 最后才退回主根（liveread 装了就还是活根）
+    try:
+        from . import uia as U
+        return U.find_window(h)
+    except Exception:
+        return None
+
+
+def _filter_state(doc):
+    """这一页里有没有「筛选」：'yes' / 'no' / 'unknown'（读不到按 unknown，fail-open）。"""
+    try:
+        els = doc.find_all("Text") or []
+    except Exception:
+        return "unknown"
+    try:
+        for e in els:
+            nm = str(getattr(e, "name", "") or "")
+            if any(m in nm for m in FILTER_MARKS):
+                return "yes"
+    except Exception:
+        return "unknown"
+    return "no"
+
+
+def _read_page(main):
+    """真去读一次页面身份。返回 dict（kind 一定在里面）。"""
+    out = {"page": "", "kind": "unreadable", "doc": None, "docs": [],
+           "filter": "", "why": ""}
+    root = None
+    try:
+        root = _live_root(main)
+    except Exception:
+        root = None
+    if root is None:
+        out["why"] = "读不到活根（主窗 / 渲染子窗都拿不到）"
+        return out
+    try:
+        docs = root.find_all("Document") or []
+    except Exception as exc:
+        out["why"] = "枚举 Document 抛 %r" % (exc,)
+        return out
+    if not docs:
+        # 0 颗 Document = 我们多半**没读到活树**（主根塌了 / 拿到的不是活根），
+        # 这时候**不许判页面** —— 判成「不是列表页」会把正常机器误伤成拒点。
+        out["kind"] = "unreadable"
+        out["why"] = ("读到的根上一颗 Document 都没有（可能没读到活树）—— 不判页面，"
+                      "原样交给冻结 doc()")
+        return out
+
+    names = []
+    for d in docs:
+        try:
+            names.append(str(getattr(d, "name", "") or ""))
+        except Exception:
+            names.append("<读名抛>")
+    out["docs"] = names
+
+    white = _doc_names()
+    cand = None
+    for d, nm in zip(docs, names):
+        if nm in white:
+            cand = (d, nm)
+            break
+    if cand is None:
+        out["kind"] = "other"
+        out["why"] = ("当前不是候选人列表页：活根上的 Document 是 %s，"
+                      "不在名单 %s 里"
+                      % ("、".join(repr(n) for n in names) or "（无）",
+                         "、".join(white)))
+        return out
+
+    doc, nm = cand
+    out["page"] = nm
+    out["doc"] = doc
+    fs = _filter_state(doc)
+    out["filter"] = fs
+    if fs == "no":
+        out["kind"] = "list_nofilter"
+        out["why"] = ("当前是「%s」页，但这颗 Document 里没有「筛选」按钮"
+                      "（抽屉可能没开完，或这一页本来就没有筛选）" % nm)
+    else:
+        out["kind"] = "list"
+        out["why"] = "当前是「%s」页（筛选按钮：%s）" % (nm, fs)
+    return out
+
+
+def page_id(main=None):
+    """当前页面身份。2 秒缓存（按 hwnd）；任何失败 → kind='unreadable'。"""
+    h = 0
+    try:
+        h = int(main or 0)
+    except Exception:
+        h = 0
+    now = time.time()
+    p = _PAGE
+    if p["info"] is not None and p["hwnd"] == h and now - p["t"] < _ttl():
+        return p["info"]
+    STATE["page_reads"] += 1
+    try:
+        info = _read_page(h)
+    except Exception as exc:
+        STATE["errors"] += 1
+        info = {"page": "", "kind": "unreadable", "doc": None, "docs": [],
+                "filter": "", "why": "读页面身份抛 %r" % (exc,)}
+    p.update({"hwnd": h, "t": now, "info": info})
+    STATE["last_page"] = info.get("page") or ""
+    STATE["last_kind"] = info.get("kind") or ""
+    STATE["last_why"] = info.get("why") or ""
+    return info
+
+
+# ------------------------------------------------------------------ 挂点
+def _drop_cache(fu, main):
+    """把冻结 doc() 的缓存作废（键只有主窗 hwnd，页面换了它就是陈旧的）。"""
+    if not _on("BOSS_PAGENAME_CACHE", True):
+        return False
+    try:
+        key = int(main or 0)
+    except Exception:
+        key = 0
+    try:
+        cache = getattr(fu, "_doc_cache", None)
+        if not isinstance(cache, dict):
+            return False
+        if key in cache:
+            cache.pop(key, None)
+            STATE["cache_drops"] += 1
+            return True
+    except Exception:
+        STATE["errors"] += 1
+    return False
+
+
+def _wrap_doc(fu):
+    orig = getattr(fu, "doc", None)
+    if not callable(orig) or getattr(orig, "_pagename", False):
+        return False
+    relax = _on("BOSS_PAGENAME_RELAX", True)
+
+    def doc(*a, **kw):
+        STATE["calls"] += 1
+        main = a[0] if a else kw.get("main")
+        try:
+            info = page_id(main)
+        except Exception as exc:
+            STATE["errors"] += 1
+            info = {"kind": "unreadable", "page": "", "doc": None, "docs": [],
+                    "why": "page_id 抛 %r" % (exc,)}
+        kind = info.get("kind") or "unreadable"
+        page = info.get("page") or ""
+        if kind == "unreadable":
+            # 读不到根：绝不因为本补丁自己瞎了把正常机器搞坏 —— 原样交给冻结 doc()
+            return orig(*a, **kw)
+
+        d = orig(*a, **kw)
+        if kind == "list":
+            if page == "推荐牛人":
+                if d is not None:
+                    return d
+                if relax and info.get("doc") is not None:
+                    STATE["relaxed"] += 1
+                    return info["doc"]
+                return None
+            # 别的列表页（精选牛人 / 新牛人）
+            if d is not None:
+                STATE["stale"] += 1
+                _drop_cache(fu, main)
+                _loud("[页面身份] doc() 给的是「推荐牛人」，但当前页是「%s」—— 那是"
+                      "**上一页的缓存**，已作废，改用「%s」这一页的 Document。"
+                      % (page, page))
+            if not relax:
+                return None
+            if info.get("doc") is not None:
+                STATE["relaxed"] += 1
+                return info["doc"]
+            return None
+        if kind == "list_nofilter":
+            if d is not None:
+                return d                     # fail-open：抽屉开一半时别误杀
+            STATE["refused"] += 1
+            _loud("[页面身份] doc() 返回空：%s" % (info.get("why") or ""))
+            return None
+        # kind == "other"：确凿不是列表页
+        if d is not None:
+            STATE["stale"] += 1
+            _drop_cache(fu, main)
+            _loud("[页面身份] doc() 给的是「推荐牛人」，但%s —— 那是**上一页的缓存**，"
+                  "已作废并返回空；筛选链路不会在非列表页上读条件/点条件。"
+                  % (info.get("why") or "当前不是候选人列表页"))
+            return None
+        STATE["refused"] += 1
+        _loud("[页面身份] doc() 返回空：%s" % (info.get("why") or ""))
+        return None
+
+    doc.__name__ = getattr(orig, "__name__", "doc")
+    doc.__doc__ = getattr(orig, "__doc__", None)
+    doc._pagename = True
+    fu.doc = doc
+    return True
+
+
+def _wrap_chip_probe(fu):
+    """把 docroot.chip_probe 的「假原因」补成带页面名的真原因（只加键，不改结构）。"""
+    orig = getattr(fu, "chip_probe", None)
+    if not callable(orig) or getattr(orig, "_pagename", False):
+        return False
+
+    def chip_probe(*a, **kw):
+        out = orig(*a, **kw)
+        if not isinstance(out, dict):
+            return out
+        main = a[0] if a else kw.get("main")
+        try:
+            info = page_id(main)
+        except Exception:
+            return out
+        new = dict(out)
+        new["page"] = info.get("page") or ""
+        new["kind"] = info.get("kind") or ""
+        if new.get("state") == "unreadable":
+            new["why"] = ("读不到筛选徽标，**不是「0 条条件」**：%s"
+                          % (info.get("why") or "（页面身份读不出来）"))
+        return new
+
+    chip_probe.__name__ = getattr(orig, "__name__", "chip_probe")
+    chip_probe.__doc__ = getattr(orig, "__doc__", None)
+    chip_probe._pagename = True
+    fu.chip_probe = chip_probe
+    return True
+
+
+def install(log=None):
+    """装补丁。开关关掉 / 找不到 filter_ui / 已经装过 → 返回 False。"""
+    _LOG[0] = log
+    if not _on("BOSS_PAGENAME", True):
+        _say("[页面身份] BOSS_PAGENAME=0，不装")
+        return False
+    try:
+        from . import filter_ui as fu
+    except Exception as exc:
+        _say("[页面身份] filter_ui 导入失败，不装：%r" % (exc,))
+        return False
+    if getattr(fu, "_pagename", False):
+        return False
+
+    done = []
+    if _wrap_doc(fu):
+        done.append("filter_ui.doc")
+    if _wrap_chip_probe(fu):
+        done.append("filter_ui.chip_probe")
+    try:
+        fu.page_id = page_id
+        done.append("filter_ui.page_id")
+    except Exception as exc:
+        _say("[页面身份] 挂 page_id 失败：%r" % (exc,))
+    if not done:
+        _say("[页面身份] 什么都没挂上")
+        return False
+    fu._pagename = True
+    _say("[页面身份] 已装：%s —— doc() 只认「推荐牛人」+ 缓存键没有页面身份（切页后会"
+         "把上一页的 Document 发下来）。本补丁按活根上的 Document 名字认页面"
+         "（%s），认出别的列表页就交给 doc()，认出非列表页就把陈旧缓存作废并返回空；"
+         "读不到根一律原样放行。BOSS_PAGENAME=0 可关，BOSS_PAGENAME_RELAX=0 只留诊断。"
+         % ("、".join(done), "、".join(_doc_names())))
+    return True

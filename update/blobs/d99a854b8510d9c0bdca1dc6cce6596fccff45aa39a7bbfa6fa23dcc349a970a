@@ -1,0 +1,666 @@
+# Source Generated with Decompyle++
+# File: D:\recovered\pyc\rpa_replica_uia.pyc (Python 3.10)
+
+'''纯 ctypes 的 Windows UI Automation 封装（零第三方依赖）。
+
+只覆盖 BOSS 打招呼流程需要的那部分：按窗口句柄取根元素、按控件类型 / 名称 /
+AutomationId 查找、读名称与矩形、Invoke / SetValue 模式。
+
+设计约束：
+  * 只用标准库（ctypes / ctypes.wintypes / time / dataclasses）。
+  * 不做 COM 引用计数的完整管理，对象存活期跟随进程；量级只有几十个元素，
+    泄漏可以忽略。真需要时可显式调用 Element.release()。
+  * 所有 HRESULT 失败抛 UiaError，不吞异常 —— 调用方要能区分"没找到"和"接口炸了"。
+'''
+from __future__ import annotations
+import ctypes
+import os
+import threading
+from ctypes import POINTER, byref, c_int, c_long, c_uint, c_void_p, c_wchar_p
+from ctypes import wintypes
+_ole32 = ctypes.oledll.ole32
+_oleaut32 = ctypes.WinDLL('oleaut32')
+_user32 = ctypes.windll.user32
+# oledll 默认把返回值当 32 位 HRESULT：SysAllocString 返回的 64 位 BSTR 指针会被截断，
+# 存进 VARIANT 再交给 UIA 就是 access violation reading 0x00000000xxxxxxxx。
+_oleaut32.SysAllocString.restype = c_void_p
+_oleaut32.SysAllocString.argtypes = [c_wchar_p]
+_oleaut32.SysFreeString.restype = None
+_oleaut32.SysFreeString.argtypes = [c_void_p]
+CLSID_CUIAutomation = '{FF48DBA4-60EF-4201-AA87-54103EEF594E}'
+IID_IUIAutomation = '{30CBE57D-D9D0-452A-AB13-7AC5AC4825EE}'
+CLSCTX_INPROC_SERVER = 1
+SCOPE_CHILDREN = 2
+SCOPE_DESCENDANTS = 4
+PID_PROCESSID = 30002
+PID_CONTROLTYPE = 30003
+PID_BOUNDINGRECT = 30001
+PID_NAME = 30005
+PID_AUTOMATIONID = 30011
+PID_CLASSNAME = 30012
+PATTERN_INVOKE = 10000
+PATTERN_SELECTIONITEM = 10010
+PATTERN_VALUEPATTERN = 10002
+PATTERN_LEGACYIACCESSIBLE = 10018
+VT_EMPTY = 0
+VT_I4 = 3
+VT_BSTR = 8
+VT_BOOL = 11
+VT_ARRAY = 8192
+CT = {
+    'Button': 50000,
+    'Calendar': 50001,
+    'CheckBox': 50002,
+    'ComboBox': 50003,
+    'Edit': 50004,
+    'Hyperlink': 50005,
+    'Image': 50006,
+    'ListItem': 50007,
+    'List': 50008,
+    'Menu': 50009,
+    'MenuBar': 50010,
+    'MenuItem': 50011,
+    'ProgressBar': 50012,
+    'RadioButton': 50013,
+    'ScrollBar': 50014,
+    'Slider': 50015,
+    'Spinner': 50016,
+    'StatusBar': 50017,
+    'Tab': 50018,
+    'TabItem': 50019,
+    'Text': 50020,
+    'ToolBar': 50021,
+    'ToolTip': 50022,
+    'Tree': 50023,
+    'TreeItem': 50024,
+    'Custom': 50025,
+    'Group': 50026,
+    'Thumb': 50027,
+    'DataGrid': 50028,
+    'DataItem': 50029,
+    'Document': 50030,
+    'SplitButton': 50031,
+    'Window': 50032,
+    'Pane': 50033,
+    'Header': 50034,
+    'HeaderItem': 50035,
+    'Table': 50036,
+    'TitleBar': 50037,
+    'Separator': 50038 }
+CT_NAME = (lambda _0: { v: k for k, v in _0 })(CT.items())
+
+class UiaError(RuntimeError):
+    pass
+
+
+def _check(hr, what):
+    if hr < 0:
+        raise UiaError('%s 失败 hr=0x%08X' % (what, hr & 0xFFFFFFFF))
+    return hr
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [
+        ('Data1', c_uint),
+        ('Data2', ctypes.c_ushort),
+        ('Data3', ctypes.c_ushort),
+        ('Data4', ctypes.c_ubyte * 8)]
+
+
+def _guid(text):
+    g = GUID()
+    _ole32.CLSIDFromString(c_wchar_p(text), byref(g))
+    return g
+
+
+class _VARIANT_UNION(ctypes.Union):
+    _fields_ = [
+        ('llVal', ctypes.c_longlong),
+        ('lVal', c_long),
+        ('dblVal', ctypes.c_double),
+        ('boolVal', wintypes.VARIANT_BOOL),
+        ('bstrVal', c_void_p),
+        ('punkVal', c_void_p),
+        ('pdispVal', c_void_p),
+        ('parray', c_void_p),
+        ('piVal', POINTER(c_int)),
+        ('uiVal', c_uint),
+        ('ullVal', ctypes.c_ulonglong),
+        ('puiVal', c_void_p)]
+
+
+class VARIANT(ctypes.Structure):
+    _anonymous_ = ('u',)
+    _fields_ = [
+        ('vt', ctypes.c_ushort),
+        ('wReserved1', ctypes.c_ushort),
+        ('wReserved2', ctypes.c_ushort),
+        ('wReserved3', ctypes.c_ushort),
+        ('u', _VARIANT_UNION)]
+
+
+def _variant_int(v):
+    var = VARIANT()
+    var.vt = VT_I4
+    var.lVal = v
+    return var
+
+
+def _variant_bstr(text):
+    var = VARIANT()
+    var.vt = VT_BSTR
+    var.bstrVal = _oleaut32.SysAllocString(c_wchar_p(text))
+    return var
+
+
+def _vtbl(ptr):
+    return ctypes.cast(ptr, POINTER(POINTER(c_void_p)))[0]
+
+
+def _release(ptr):
+    """IUnknown::Release（vtable 下标 2）。空指针直接返回。"""
+    if ptr:
+        _method(ptr, 2)(ptr)
+
+
+def _method(ptr, index, *argtypes):
+    '''按 vtable 下标取接口方法。取到的函数指针第一个参数是 this，其余是调用点给的。'''
+    proto = ctypes.WINFUNCTYPE(c_long, c_void_p, *argtypes)
+    return proto(_vtbl(ptr)[index])
+
+_COINIT_APARTMENTTHREADED = 2
+_COINIT_DISABLE_OLE1DDE = 4
+_RPC_E_CHANGED_MODE = -2147417850
+_S_FALSE = 1
+
+# 条件树里中间节点的引用释放（默认开，BOSS_COND_RELEASE=0 可关）。
+# `CreateAndCondition` 会把两个子条件各 AddRef 一份，子条件是我们自己造的，
+# 拼完该放掉自己那份 —— 否则每次 find/find_all 都漏 2(N-1) 个 COM 对象。
+_COND_RELEASE = str(os.environ.get("BOSS_COND_RELEASE", "1")).strip().lower() not in (
+    "0", "false", "off", "no")
+
+def co_initialize():
+    '''把当前线程切到 STA。重复调用安全；已处于别的 apartment 时静默接受。'''
+    hr = _ole32.CoInitializeEx(None, _COINIT_APARTMENTTHREADED | _COINIT_DISABLE_OLE1DDE)
+    if hr < 0 and hr != _RPC_E_CHANGED_MODE:
+        raise UiaError('CoInitializeEx 失败 hr=0x%08X' % (hr & 0xFFFFFFFF))
+    return hr
+
+
+def co_uninitialize():
+    
+    try:
+        _ole32.CoUninitialize()
+        return None
+    except Exception:
+        return None
+
+
+_DPI_READY = [
+    False]
+
+def ensure_dpi_aware():
+    '''让本进程按物理像素工作，必须在任何 UIA 查询之前调用。
+
+    实测（2560x1440 @150% 缩放）：不调用时 UIA 返回 1707x960 的虚拟化矩形，
+    调用后返回 2560x1440 物理像素，与 SetCursorPos 用的坐标系一致。
+    两套坐标混用会让"点元素中心"偏移 1.5 倍，看起来像元素没找到。
+    '''
+    if _DPI_READY[0]:
+        return None
+    _DPI_READY[0] = True
+    
+    try:
+        from . import win32
+        win32.set_dpi_aware()
+        return None
+    except Exception:
+        
+        try:
+            _user32.SetProcessDpiAwarenessContext(c_void_p(-4))
+            return None
+        except Exception:
+            return None
+
+
+
+
+class _Automation:
+    
+    def __init__(self):
+        ensure_dpi_aware()
+        co_initialize()
+        self._ptr = c_void_p()
+        _check(_ole32.CoCreateInstance(byref(_guid(CLSID_CUIAutomation)), None, CLSCTX_INPROC_SERVER, byref(_guid(IID_IUIAutomation)), byref(self._ptr)), 'CoCreateInstance(CUIAutomation)')
+
+    
+    def ptr(self):
+        return self._ptr
+
+    ptr = property(ptr)
+    
+    def _true_condition(self):
+        cond = c_void_p()
+        _check(_method(self._ptr, 21, POINTER(c_void_p))(self._ptr, byref(cond)), 'CreateTrueCondition')
+        return cond
+
+    
+    def _prop_condition(self, prop_id, var):
+        cond = c_void_p()
+        fn = _method(self._ptr, 23, c_int, VARIANT, POINTER(c_void_p))
+        try:
+            _check(fn(self._ptr, prop_id, var, byref(cond)), 'CreatePropertyCondition')
+        finally:
+            # CreatePropertyCondition 内部 VariantCopy 一份，BSTR 归我们释放。
+            # 不释放的话每次拼条件都漏一个字符串（取卡片时一屏十来个条件）。
+            if var.vt == VT_BSTR and var.bstrVal:
+                _oleaut32.SysFreeString(c_void_p(var.bstrVal))
+                var.bstrVal = None
+        return cond
+
+    
+    def _and_condition(self, a, b):
+        cond = c_void_p()
+        fn = _method(self._ptr, 25, c_void_p, c_void_p, POINTER(c_void_p))
+        _check(fn(self._ptr, a, b, byref(cond)), 'CreateAndCondition')
+        return cond
+    
+    def _or_condition(self, a, b):
+        '''两个条件取或（v2.10.8）。
+
+        vtable 顺序按 Windows SDK 的 IUIAutomation：23 CreatePropertyCondition、
+        25 CreateAndCondition、**28 CreateOrCondition**。同一次 FindAll 用 OR 条件
+        拿两种控件，只走一遍树；分两次 FindAll 就是两遍（这台机器一遍固定 1.4~2.5 秒，
+        跟树大小成正比，跟结果条数无关）。
+        '''
+        cond = c_void_p()
+        fn = _method(self._ptr, 28, c_void_p, c_void_p, POINTER(c_void_p))
+        _check(fn(self._ptr, a, b, byref(cond)), 'CreateOrCondition')
+        return cond
+
+    
+    def element_from_handle(self, hwnd):
+        elem = c_void_p()
+        fn = _method(self._ptr, 6, wintypes.HWND, POINTER(c_void_p))
+        _check(fn(self._ptr, hwnd, byref(elem)), 'ElementFromHandle')
+        if not elem:
+            raise UiaError('ElementFromHandle 返回空元素 hwnd=%r' % (hwnd,))
+        return Element(elem, self)
+
+    
+    def element_from_point(self, x, y):
+        elem = c_void_p()
+        pt = wintypes.POINT(x, y)
+        fn = _method(self._ptr, 7, wintypes.POINT, POINTER(c_void_p))
+        _check(fn(self._ptr, pt, byref(elem)), 'ElementFromPoint')
+        if not elem:
+            raise UiaError('ElementFromPoint(%d,%d) 返回空元素' % (x, y))
+        return Element(elem, self)
+
+    
+    def root(self):
+        elem = c_void_p()
+        _check(_method(self._ptr, 5, POINTER(c_void_p))(self._ptr, byref(elem)), 'GetRootElement')
+        return Element(elem, self)
+
+
+_LOCAL = threading.local()
+
+def count_matching(el, control_type = None, name = None, automation_id = None, class_name = None, scope = 'descendants'):
+    '''数一数匹配条件的后代/子节点有多少个，但**不把元素取回 Python**。
+
+    为什么不走 `len(el.find_all(...))`：FindAll 的代价有两半 —— 客户端遍历整棵树
+    （省不掉），以及把命中的每个元素用 GetElement 逐个取回来、在 Python 里造一个
+    Element。第二个半在几千个节点时是几千次 COM 往返，而且取回来的引用没人释放
+    （Element.release 从没被调用）—— 健康账每采一次样就漏几千个 COM 引用。
+    只关心「有没有 / 有多少」时，拿到数组的 Length 就够了。
+
+    v2.11.22（2026-11-19 越刷越慢）：健康账 `count_descendants` 和界面可读性判断
+    `_text_count` 都改走这里。
+    '''
+    cond = el._cond(control_type, name, automation_id, class_name)
+    sc = SCOPE_DESCENDANTS if scope == 'descendants' else SCOPE_CHILDREN
+    arr = c_void_p()
+    fn = _method(el.ptr, 6, c_int, c_void_p, POINTER(c_void_p))
+    try:
+        _check(fn(el.ptr, sc, cond, byref(arr)), 'FindAll(计数)')
+        if not arr:
+            return 0
+        n = c_int(0)
+        _check(_method(arr, 3, POINTER(c_int))(arr, byref(n)), 'get_Length')
+        return int(n.value)
+    finally:
+        if arr:
+            _method(arr, 2)(arr)
+        if cond:
+            _method(cond, 2)(cond)
+
+
+def count_descendants(el = None):
+    '''这个元素下面有多少个后代元素（v2.10.10 健康账用）。
+
+    为什么要它：读一次整树的成本**跟树的节点数成正比、跟条件写多宽没关系**
+    （本机 5800~6400 个节点时一遍 FindAll 1.4~2.5 秒）。跑批久了「越打越慢、
+    最后卡死」这个怀疑，只有把节点数跟耗时画在同一条时间轴上才能证实或推翻。
+    调用方自己负责把它放进预算/线程里 —— 它跟别的 FindAll 一样会吊。
+
+    v2.11.22：只取数组长度，不再逐个 GetElement（见 count_matching）。
+    '''
+    return count_matching(el)
+
+
+def automation():
+    '''当前线程独占的 CUIAutomation 实例。
+
+    绝不能全局共享：_Automation 是在创建它的线程里 CoCreateInstance 出来的
+    STA 对象，原始接口指针跨线程用没有封送，UIA 调用会静默返回空结果 ——
+    GUI 里「刷新状态」和「从客户端读取岗位」是两个 worker 线程，症状就是
+    状态 unknown、岗位读到 0 个，而同样的代码在命令行单线程里完全正常。
+    '''
+    auto = getattr(_LOCAL, 'auto', None)
+    if auto is None:
+        auto = _Automation()
+        _LOCAL.auto = auto
+    return auto
+
+
+class Element:
+    __slots__ = ('ptr', '_auto', '_tid')
+    
+    def __init__(self, ptr, auto):
+        self.ptr = ptr
+        self._auto = auto
+        # 创建它的线程：COM 接口指针是 STA 的，跨线程裸调 Release 是原生崩溃源
+        # （uiafast 的 __del__ 会看这个值，跨线程就跳过释放、只记数）。
+        self._tid = threading.get_ident()
+
+    
+    def _prop(self, prop_id):
+        var = VARIANT()
+        fn = _method(self.ptr, 10, c_int, POINTER(VARIANT))
+        _check(fn(self.ptr, prop_id, byref(var)), 'GetCurrentPropertyValue(%d)' % prop_id)
+        try:
+            if var.vt == VT_BSTR:
+                if not var.bstrVal:
+                    return ''
+                return ctypes.wstring_at(var.bstrVal)
+            if var.vt == VT_I4:
+                return var.lVal
+            if var.vt == VT_BOOL:
+                return var.boolVal != 0
+            return None
+        finally:
+            if var.vt == VT_BSTR and var.bstrVal:
+                _oleaut32.SysFreeString(c_void_p(var.bstrVal))
+
+
+    
+    def name(self):
+        return self._prop(PID_NAME) or ''
+
+    name = property(name)
+    
+    def control_type(self):
+        return CT_NAME.get(self._prop(PID_CONTROLTYPE), '?')
+
+    control_type = property(control_type)
+    
+    def automation_id(self):
+        return self._prop(PID_AUTOMATIONID) or ''
+
+    automation_id = property(automation_id)
+    
+    def class_name(self):
+        return self._prop(PID_CLASSNAME) or ''
+
+    class_name = property(class_name)
+    
+    def pid(self):
+        return self._prop(PID_PROCESSID)
+
+    pid = property(pid)
+    
+    def rect(self):
+        r = wintypes.RECT()
+        fn = _method(self.ptr, 43, POINTER(wintypes.RECT))
+        _check(fn(self.ptr, byref(r)), 'get_CurrentBoundingRectangle')
+        return (r.left, r.top, r.right, r.bottom)
+
+    rect = property(rect)
+    
+    def center(self):
+        (l, t, r, b) = self.rect
+        return ((l + r) // 2, (t + b) // 2)
+
+    center = property(center)
+    
+    def is_offscreen(self):
+        var = VARIANT()
+        fn = _method(self.ptr, 38, POINTER(VARIANT))
+        _check(fn(self.ptr, byref(var)), 'get_CurrentIsOffscreen')
+        if var.vt != VT_BOOL:
+            return True
+        return var.boolVal != 0
+
+    is_offscreen = property(is_offscreen)
+    
+    def _cond(self, control_type = None, name = None, automation_id = None, class_name = None):
+        conds = []
+        if control_type is not None:
+            conds.append(self._auto._prop_condition(PID_CONTROLTYPE, _variant_int(_ct(control_type))))
+        if name is not None:
+            conds.append(self._auto._prop_condition(PID_NAME, _variant_bstr(name)))
+        if automation_id is not None:
+            conds.append(self._auto._prop_condition(PID_AUTOMATIONID, _variant_bstr(automation_id)))
+        if class_name is not None:
+            conds.append(self._auto._prop_condition(PID_CLASSNAME, _variant_bstr(class_name)))
+        if not conds:
+            return self._auto._true_condition()
+        cond = conds[0]
+        for extra in conds[1:]:
+            merged = self._auto._and_condition(cond, extra)
+            # CreateAndCondition 会把两个子条件各 AddRef 一份；子条件是我们自己
+            # 造的，拼完就该放手，否则每拼一次漏两个 COM 对象。
+            if _COND_RELEASE:
+                try:
+                    _release(cond)
+                    _release(extra)
+                except Exception:
+                    pass
+            cond = merged
+        return cond
+
+    
+    def find(self, control_type = None, name = None, automation_id = None, class_name = None, scope = 'descendants'):
+        '''找不到返回 None，不抛异常。'''
+        cond = self._cond(control_type, name, automation_id, class_name)
+        out = c_void_p()
+        sc = SCOPE_DESCENDANTS if scope == 'descendants' else SCOPE_CHILDREN
+        fn = _method(self.ptr, 5, c_int, c_void_p, POINTER(c_void_p))
+        _check(fn(self.ptr, sc, cond, byref(out)), 'FindFirst')
+        if out:
+            return Element(out, self._auto)
+
+    
+    def find_all(self, control_type = None, name = None, automation_id = None, class_name = None, scope = 'descendants'):
+        cond = self._cond(control_type, name, automation_id, class_name)
+        sc = SCOPE_DESCENDANTS if scope == 'descendants' else SCOPE_CHILDREN
+        arr = c_void_p()
+        fn = _method(self.ptr, 6, c_int, c_void_p, POINTER(c_void_p))
+        _check(fn(self.ptr, sc, cond, byref(arr)), 'FindAll')
+        if not arr:
+            return []
+        
+        try:
+            n = c_int(0)
+            _check(_method(arr, 3, POINTER(c_int))(arr, byref(n)), 'get_Length')
+            items = []
+            get = _method(arr, 4, c_int, POINTER(c_void_p))
+            for i in range(n.value):
+                e = c_void_p()
+                _check(get(arr, i, byref(e)), 'GetElement(%d)' % i)
+                if e:
+                    items.append(Element(e, self._auto))
+        finally:
+            _method(arr, 2)(arr)
+        return items
+
+
+    
+    def children(self):
+        return self.find_all(scope = 'children')
+
+    children = property(children)
+    
+    def find_all_cond(self, cond, scope = 'descendants'):
+        '''用外面拼好的条件跑一次 FindAll（v2.10.8）。
+
+        给「一次遍历同时拿两种控件」用：条件由 `Automation._or_condition` 拼好，
+        这里只负责跑和收元素 —— 别在循环里对每个节点问 control_type 再筛，
+        那是 N 次 COM 往返（5801 个节点就是几秒）。
+        '''
+        sc = SCOPE_DESCENDANTS if scope == 'descendants' else SCOPE_CHILDREN
+        arr = c_void_p()
+        fn = _method(self.ptr, 6, c_int, c_void_p, POINTER(c_void_p))
+        _check(fn(self.ptr, sc, cond, byref(arr)), 'FindAll(cond)')
+        if not arr:
+            return []
+        
+        try:
+            n = c_int(0)
+            _check(_method(arr, 3, POINTER(c_int))(arr, byref(n)), 'get_Length')
+            items = []
+            get = _method(arr, 4, c_int, POINTER(c_void_p))
+            for i in range(n.value):
+                e = c_void_p()
+                _check(get(arr, i, byref(e)), 'GetElement(%d)' % i)
+                if e:
+                    items.append(Element(e, self._auto))
+        finally:
+            _method(arr, 2)(arr)
+        return items
+
+
+    
+    def parent(self):
+        out = c_void_p()
+        fn = _method(self.ptr, 18, POINTER(c_void_p))
+        _check(fn(self.ptr, byref(out)), 'GetCachedParent')
+        if out:
+            return Element(out, self._auto)
+
+    parent = property(parent)
+    
+    def _pattern(self, pattern_id):
+        punk = c_void_p()
+        fn = _method(self.ptr, 16, c_int, POINTER(c_void_p))
+        _check(fn(self.ptr, pattern_id, byref(punk)), 'GetCurrentPattern(%d)' % pattern_id)
+        if not punk:
+            raise UiaError('元素 %r 不支持 pattern %d' % (self.name, pattern_id))
+        return punk
+
+    
+    def invoke(self):
+        punk = self._pattern(PATTERN_INVOKE)
+        
+        try:
+            _check(_method(punk, 3)(punk), 'InvokePattern.Invoke')
+        finally:
+            # 只释放一次。以前 finally 里还有一句 `return None` —— finally 里的 return
+            # 会把这个方法抛出的 UiaError 全部吞掉，调用方就分不清「点没点着」和「接口炸了」。
+            _method(punk, 2)(punk)
+
+
+    
+    def set_value(self, text):
+        punk = self._pattern(PATTERN_VALUEPATTERN)
+        try:
+            b = _oleaut32.SysAllocString(c_wchar_p(text))
+            try:
+                _check(_method(punk, 3, c_void_p)(punk, c_void_p(b)), 'ValuePattern.SetValue')
+            finally:
+                _oleaut32.SysFreeString(c_void_p(b))
+        finally:
+            # 同一个 punk 以前被释放两次（try 末尾一次 + finally 一次）。引用计数为 1 时
+            # 第二次 Release 是双重释放：轻则破坏堆，重则无 traceback 的 0xC0000005。
+            _method(punk, 2)(punk)
+
+
+
+    
+    def get_value(self):
+        punk = self._pattern(PATTERN_VALUEPATTERN)
+        try:
+            out = c_void_p()
+            _check(_method(punk, 4, POINTER(c_void_p))(punk, byref(out)), 'ValuePattern.get_CurrentValue')
+            try:
+                return ctypes.wstring_at(out) if out else ''
+            finally:
+                if out:
+                    _oleaut32.SysFreeString(out)
+        finally:
+            _method(punk, 2)(punk)
+
+
+
+    
+    def set_focus(self):
+        _check(_method(self.ptr, 3)(self.ptr), 'SetFocus')
+
+    
+    def release(self):
+        if self.ptr:
+            _method(self.ptr, 2)(self.ptr)
+            self.ptr = c_void_p()
+            return None
+
+    
+    def __repr__(self):
+        
+        try:
+            return '<%s name=%r auto_id=%r rect=%r>' % (self.control_type, self.name, self.automation_id, self.rect)
+        except Exception:
+            return '<Element dead>'
+
+
+
+
+def _ct(control_type):
+    if isinstance(control_type, int):
+        return control_type
+    
+    try:
+        return CT[control_type]
+    except KeyError:
+        raise UiaError('未知控件类型 %r' % (control_type,))
+
+
+
+def find_window(hwnd):
+    return automation().element_from_handle(hwnd)
+
+
+def dump_tree(elem, max_depth=6, max_children=80, _depth=0, _out=None, _path=''):
+    '''把 UIA 子树摊平成 [(depth, path, control_type, name, auto_id, class_name, rect)]。'''
+    if _out is None:
+        _out = []
+    if _depth > max_depth:
+        return _out
+    
+    try:
+        kids = elem.children
+    except UiaError:
+        return _out
+
+    for idx, kid in enumerate(kids[:max_children]):
+        
+        try:
+            seg = '%s/%s' % (kid.control_type, idx)
+            path = _path + seg
+            _out.append((_depth, path, kid.control_type, kid.name, kid.automation_id, kid.class_name, kid.rect))
+        except UiaError:
+            continue
+
+        dump_tree(kid, max_depth, max_children, _depth + 1, _out, path + '')
+    return _out
+

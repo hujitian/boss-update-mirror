@@ -1,0 +1,98 @@
+# -*- coding: utf-8 -*-
+"""judgenorm.py —— 判定前把卡片文本洗干净（2026-11-28）。
+
+外部清单原话
+------------
+    「judge 判定前统一做 NFKC 归一 + 清除零宽字符与 PUA 私有区图标字符（不新增命中词）。」
+
+为什么只做这一步、不动去重键
+----------------------------
+去重键要改成「姓名 + 公司」，但**账本里根本没有公司字段**：`logs/greet_log.jsonl`
+实测字段只有 `batch / day / elapsed / name / post / result / ts`。也就是说「同名不同公司
+放行」这条规则今天无法跨批次执行 —— 需要先给账本加 `company` 再谈兼容读写，属于改数据
+结构的活，不在本补丁里偷偷做（见汇报里的「待你点头」）。
+
+本补丁只做**确定性、零副作用**的那半：
+在 `keyword.judge` / `keyword.score` 入口把文本做一次
+`NFKC 归一 → 去零宽(U+200B–200F/U+2060/U+FEFF) → 去私有区图标(U+E000–F8FF) →
+去变体选择符(U+FE00–FE0F)`。不改词表、不改权重、不新增命中词，只让「看起来一样的字」
+真的变成同一个字（BOSS 卡片里常见的全角括号、零宽空格、图标私用区字符会打断命中）。
+
+自测口径：洗干净前后命中集合必须一致，除非原来被零宽/PUA 打断。
+
+回滚：删 "judgenorm"，或 BOSS_JUDGENORM=0。
+"""
+import os
+import re
+import unicodedata
+
+_ZW = re.compile("[\u200b-\u200f\u2060\ufeff]")
+_PUA = re.compile("[\ue000-\uf8ff]")
+_VS = re.compile("[\ufe00-\ufe0f]")
+
+STATE = {"touched": 0, "changed": 0}
+
+
+def _on(name, default="1"):
+    return str(os.environ.get(name, default)).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def clean(s):
+    """返回洗干净后的文本；本来就是干净的会原样返回同一个对象（零成本路径）。"""
+    if not isinstance(s, str) or not s:
+        return s
+    out = unicodedata.normalize("NFKC", s)
+    out = _ZW.sub("", out)
+    out = _PUA.sub("", out)
+    out = _VS.sub("", out)
+    return out
+
+
+def _wrap_text_arg(orig, idx):
+    def wrapper(*a, **k):
+        STATE["touched"] += 1
+        try:
+            if len(a) > idx and isinstance(a[idx], str):
+                new = clean(a[idx])
+                if new != a[idx]:
+                    STATE["changed"] += 1
+                    a = a[:idx] + (new,) + a[idx + 1:]
+        except Exception:
+            pass
+        if "text" in k and isinstance(k.get("text"), str):
+            new = clean(k["text"])
+            if new != k["text"]:
+                STATE["changed"] += 1
+                k = dict(k)
+                k["text"] = new
+        return orig(*a, **k)
+
+    wrapper.__name__ = getattr(orig, "__name__", "wrapper")
+    wrapper.__doc__ = getattr(orig, "__doc__", None)
+    return wrapper
+
+
+def install(log=print):
+    try:
+        from . import keyword as kw
+    except Exception as exc:
+        log("[洗文本] 装不上（不影响跑批）：%s" % exc)
+        return False
+    if not _on("BOSS_JUDGENORM"):
+        log("[洗文本] BOSS_JUDGENORM=0，本次不洗文本")
+        return False
+    if getattr(kw, "_jn_installed", False):
+        return True
+
+    # judge(text, must, bonus, ...) / score(text, keywords, ...) 的 text 都是第 0 个位置参数
+    for name in ("judge", "score"):
+        orig = getattr(kw, name, None)
+        if not callable(orig):
+            continue
+        setattr(kw, name, _wrap_text_arg(orig, 0))
+
+    kw._jn_installed = True
+    log("[洗文本] 已装：判定前 NFKC + 去零宽/私有区/变体符（不新增命中词；"
+        "BOSS_JUDGENORM=0 可关）")
+    return True

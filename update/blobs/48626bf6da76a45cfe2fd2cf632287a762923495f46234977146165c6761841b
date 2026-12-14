@@ -1,0 +1,236 @@
+# -*- coding: utf-8 -*-
+"""cardgate.py —— 不是候选人列表页就不给卡片（缺陷④-B，2026-12-06）。
+
+现场（2026-12-06 实机只读，消息页，主窗 hwnd=4986136 / 活根 13112026）
+----------------------------------------------------------------------
+冻结的 `BossLocator` 两个读法**没有任何页面身份**：
+
+  · `card_items()`（boss_greet.pyc，反汇编核对）就是
+    `self._by_uia_all('uia', control_type='ListItem')` —— **整窗所有 ListItem**；
+  · `screen_cards()` 拿这些 ListItem 按几何分组当「候选人卡片」。
+
+于是在**消息页**上实测读到：
+
+    card_items()   = 58 条   0.155s   （左边导航 9 条 + 会话行 + 消息气泡）
+    screen_cards() = 2 张    0.175s
+        {'name': '拒绝',             'card': '拒绝 | 同意',            'avatar': False,
+         'item': <ListItem auto_id='mid-410813652906241' rect=(766,587,2484,818)>}
+        {'name': '点击预览附件简历', 'card': '11-24 09:24 | 点击预览附件简历', 'avatar': False,
+         'item': <ListItem auto_id='mid-411010178441473' rect=(766,848,2484,1130)>}
+
+两条都是**聊天消息气泡**（`auto_id` 是 `mid-*` = message id），不是候选人。拿着它们去
+「打招呼」就是点聊天面板里的按钮 —— 轻则白点，重则点到「拒绝/同意」。
+
+这个补丁做什么
+--------------
+  ① **页面闸门**（主修）：先判页面，**不是候选人列表页就一个卡片都不给**（返回空表）。
+     判据故意做得很窄，只在**确凿**是聊天页时才拦：
+       · 读到的文本 ≥ 40 条（页面加载完了才判，避免把半加载的列表页误判）；
+       · 命中 ≥ 2 个聊天页标记（新招呼 / 全部职位 / 沟通中 / 已约面 / 未选中联系人 /
+         列表只展示近30天）；
+       · **并且**页面上**没有「筛选」**（列表页一定有这个按钮，聊天页实测 0 命中）。
+     三条缺一条就放行 —— 宁可漏拦，不可误拦（误拦 = 整页候选人都读不到）。
+     ⚠ 实测「不合适」在聊天页**也命中 1**（聊天面板里的拒绝按钮），所以**不能**拿它当
+     列表页标记；「打招呼」也不能当（聊天消息正文里可能出现这三个字）。
+  ② **消息气泡过滤**（可选，**默认关**，`BOSS_CARDGATE_MID=1` 才开）：`screen_cards()`
+     的结果里丢掉 `item.auto_id` 以 `mid-` 开头的卡片。
+     为什么默认关：列表页的候选人卡片 `auto_id` 长什么样**还没在实机上量过**，万一列表页
+     也用 `mid-*`，这一条会把整页候选人全丢掉（= 0 招呼），代价远大于收益。量过之后再开。
+  ③ 判据带 **2 秒缓存**（按 hwnd）：一轮里 `card_items` / `screen_cards` /
+     `card_item_for` 连着问好几次，只付一次读文本的钱（实测 `scene._short_texts` 约
+     0.17 秒，而且 `limit` 调小**不省时间** —— 它是整树枚举完再截断）。
+  ④ **一律 fail-open**：读不到文本、拿不到 hwnd、`scene` 不在、任何异常 → 放行，
+     绝不因为闸门自己出问题把正常列表页搞成「没有候选人」。
+
+不做的事
+--------
+不点界面、不动窗口、不抢前台、不杀进程、不重开客户端、不碰登录态/验证码、
+不改词表/阈值/次数/节奏。这个补丁**只改「这一页给不给卡片」**。
+
+闸门与回滚
+----------
+  · `BOSS_CARDGATE=0` 整个不装；删 `bootstrap.PATCHES` 里的 "cardgate" 同效。
+  · `BOSS_CARDGATE_MID=1` 才额外开「丢 `mid-*` 消息气泡」（默认关，见 ②）。
+"""
+import time
+
+from . import patchutil as pu
+
+PAGE_TTL = 2.0          # 页面判据缓存秒数
+LOUD_GAP = 20.0         # 响亮报错最小间隔
+MIN_TEXTS = 40          # 文本少于这么多条 = 页面还没加载完，不判
+FILTER_MARK = "筛选"     # 列表页一定有的按钮；聊天页实测 0 命中
+MSG_PREFIX = "mid-"     # 聊天消息气泡的 auto_id 前缀
+
+# 聊天页标记。故意和 postguard._CHAT_MARKS 同一套（那边是冻结代码，这里自己留一份，
+# 免得哪天那边改了把这里的判据带歪）。
+CHAT_MARKS = ("新招呼", "全部职位", "沟通中", "已约面", "未选中联系人",
+              "列表只展示近30天")
+
+STATE = {
+    "calls": 0,              # 两个读法一共被调几次
+    "page_checks": 0,        # 真读文本判页面几次（缓存命中不算）
+    "gated_calls": 0,        # 因为「不是列表页」被拦成空表几次
+    "dropped_msg_cards": 0,  # 被 mid-* 过滤丢掉的卡片数
+    "errors": 0,             # 闸门自己抛错几次（抛错一律放行）
+    "loud": 0,
+    "last_page": "",
+    "last_why": "",
+}
+
+_LOG = [None]
+_LOUD_T = [0.0]
+_PAGE = {"hwnd": 0, "t": 0.0, "ok": True, "why": ""}
+
+
+def _on(name, default=True):
+    return pu.env_on(name, default)
+
+
+def _say(msg, *a):
+    pu.say(_LOG[0], msg, *a)
+
+
+def _loud(msg, *a):
+    now = time.time()
+    if STATE["loud"] and now - _LOUD_T[0] < LOUD_GAP:
+        return
+    _LOUD_T[0] = now
+    STATE["loud"] += 1
+    _say(msg, *a)
+
+
+def report():
+    return dict(STATE)
+
+
+def _texts(hwnd):
+    """这一页的文本名字列表；读不到返回 None（调用方按「不判」处理）。"""
+    try:
+        from . import scene
+        out = scene._short_texts(int(hwnd), limit=200)
+    except Exception:
+        return None
+    if out is None:
+        return None
+    try:
+        return [str(t) for t in out]
+    except Exception:
+        return None
+
+
+def _verdict(hwnd):
+    """(这一页是不是候选人列表页, 原因)。判不出来一律 True。"""
+    h = 0
+    try:
+        h = int(hwnd or 0)
+    except Exception:
+        h = 0
+    if not h:
+        return True, ""
+    now = time.time()
+    p = _PAGE
+    if p["hwnd"] == h and now - p["t"] < PAGE_TTL:
+        return p["ok"], p["why"]
+
+    STATE["page_checks"] += 1
+    ok, why = True, ""
+    texts = _texts(h)
+    if texts is not None and len(texts) >= MIN_TEXTS:
+        chat = [m for m in CHAT_MARKS if any(m in t for t in texts)]
+        has_filter = any(FILTER_MARK in t for t in texts)
+        if len(chat) >= 2 and not has_filter:
+            ok = False
+            why = ("这一页是聊天页（命中 %s），页面上没有「%s」按钮 —— 这里没有候选人卡片，"
+                   "读出来的都是会话行和消息气泡"
+                   % ("、".join(chat), FILTER_MARK))
+    p.update({"hwnd": h, "t": now, "ok": ok, "why": why})
+    STATE["last_page"] = "list" if ok else "chat"
+    STATE["last_why"] = why
+    return ok, why
+
+
+def _is_msg_card(card):
+    """这张「卡片」是不是聊天消息气泡（auto_id 以 mid- 开头）。判不出来返回 False。"""
+    try:
+        item = card.get("item") if isinstance(card, dict) else None
+        if item is None:
+            return False
+        aid = getattr(item, "auto_id", "") or ""
+        return str(aid).startswith(MSG_PREFIX)
+    except Exception:
+        return False
+
+
+def _wrap(cls, name, drop_msg):
+    orig = getattr(cls, name, None)
+    if not callable(orig) or getattr(orig, "_cardgate", False):
+        return False
+
+    def wrapped(self, *a, **k):
+        STATE["calls"] += 1
+        try:
+            ok, why = _verdict(getattr(self, "hwnd", 0))
+        except Exception:
+            STATE["errors"] += 1
+            ok, why = True, ""
+        if not ok:
+            STATE["gated_calls"] += 1
+            _loud("[卡片闸] %s 返回空：%s —— 程序不会在聊天页点人。要打招呼请先回到"
+                  "推荐/精选/最新列表页。", name, why)
+            return []
+        out = orig(self, *a, **k)
+        if not drop_msg or not out:
+            return out
+        try:
+            keep = []
+            for c in out:
+                if _is_msg_card(c):
+                    STATE["dropped_msg_cards"] += 1
+                    continue
+                keep.append(c)
+            return keep
+        except Exception:
+            STATE["errors"] += 1
+            return out
+
+    wrapped.__name__ = name
+    wrapped.__doc__ = getattr(orig, "__doc__", None)
+    wrapped._cardgate = True
+    setattr(cls, name, wrapped)
+    return True
+
+
+def install(log=None):
+    """装补丁。开关关掉 / 找不到 BossLocator / 已经装过 → 返回 False。"""
+    _LOG[0] = log
+    if not _on("BOSS_CARDGATE", True):
+        _say("[卡片闸] BOSS_CARDGATE=0，不装")
+        return False
+    try:
+        from . import boss_greet as bg
+        cls = getattr(bg, "BossLocator", None)
+    except Exception as exc:
+        _say("[卡片闸] boss_greet 导入失败，不装：%r", exc)
+        return False
+    if cls is None:
+        _say("[卡片闸] 找不到 BossLocator，不装")
+        return False
+
+    drop_msg = _on("BOSS_CARDGATE_MID", False)
+    done = []
+    for name in ("card_items", "screen_cards"):
+        try:
+            if _wrap(cls, name, drop_msg):
+                done.append("BossLocator.%s" % name)
+        except Exception as exc:
+            _say("[卡片闸] 挂 %s 失败：%r", name, exc)
+    if not done:
+        _say("[卡片闸] 什么都没挂上（card_items / screen_cards 都没找到或已装过）")
+        return False
+    _say("[卡片闸] 已装：%s —— 只在「确凿是聊天页（≥2 个聊天标记且没有「%s」）时"
+         "把卡片读成空表；文本 <%d 条、读不到、任何异常一律放行；判据缓存 %.1f 秒；"
+         "mid-* 消息气泡过滤：%s。BOSS_CARDGATE=0 可关。"
+         % ("、".join(done), FILTER_MARK, MIN_TEXTS, PAGE_TTL,
+            "开" if drop_msg else "关（默认；BOSS_CARDGATE_MID=1 才开）"))
+    return True

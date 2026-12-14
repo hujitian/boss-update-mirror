@@ -1,0 +1,51 @@
+# 修复记录 · 2026-11-03 · 08 「按岗位下载简历 → AI 评分」整链冒烟：代码全在，差的是第一次跑通
+
+> 前一份：`修复记录-20261103-07-升级卡片关掉再点确定.md`。
+> 这份不是修 bug，是给一条「代码写了但从没跑通过」的链做首次真机验证。
+
+## 一、病灶（用户原话）
+
+「按岗位下载简历然后评分这个到底实现了没有，如果没有想办法给我实现」
+
+## 二、查账结论（截至 2026-11-03 02:15）
+
+| 段 | 文件 | 状态 |
+| --- | --- | --- |
+| 下载 | `rpa_replica/resume_download.py`（v2.5.3 起，已提交） | 功能完整成熟：按岗位分类（`ResumeStore` organize=post）、got/feed 两种范围、白屏自愈、复用 GreetRunner 拉客户端。**但简历库 count=0 —— 用户 11-01 两次打开「下载简历」页签，从没跑成过一份** |
+| 评分（旧线） | `rpa_replica/resume_score.py` → 内网 `score.base_url` | **死路**：本机实测连不通（超时），只回分数不说理由 |
+| 评分（新线） | `rpa_replica/resume_ai_score.py` + GUI「AI 打分」按钮接线 | **并行会话的 v2.8.0 WIP**（未提交）：引擎完整（score_one/score_store/sort_records），GUI 接线 102 行也在。未发版、未验证 |
+| 名单 | `logs/learn.jsonl` | 897 人打过招呼（QE 200、激光 258）——有米可下 |
+| AI 桥 | `127.0.0.1:43129/v1` | 活着（/v1/models 正常回） |
+
+**结论：整条链此前可用性 = 0**（库是空的），不是没写，是没跑通。
+
+## 三、做了什么（不碰并行会话的文件）
+
+1. 新增 `tools/_run_resume_smoke.py`（冒烟驱动，两段都设上限）：
+   - 下载段：QE 岗、scope=got、limit=5，存桌面「简历库」（和 GUI 默认根一致）；
+   - 评分段：`aijudge.health` 体检 → `score_store(limit=3, only_unscored=True)`，
+     resolve 口径与 GUI `score_library()` 完全一致（岗位方案 → job/goal/must/bonus/excludes）；
+   - 收尾 `sort_records(order="score")` 出 Top 榜，证明「评分→按匹配度排序」这口气通。
+2. 评分引擎先单独冒烟（不占真库）：`score_one` 对一份合成 QE 简历真调桥 ——
+   **返回 93 分 + 理由**（「8年QE，任职成品检验工程师，岗位方向完全匹配；IATF16949、SPC
+   两项加分项全具备…仅英语只 CET-4 略弱」），`judge.calls=1`、`last_error` 无。
+3. 下载段真机驱动已挂后台：卡在「锁屏等待」（Modern Standby，02:15 起等解锁，
+   最多 86400 秒）——**操作者解锁一次屏幕它就自己接着跑**，不用重新来。
+
+## 四、验证
+
+- ✅ AI 桥健康：43129 LISTENING、/v1/models 回模型列表。
+- ✅ score_one 真打分：93 分、理由可读、解析 (score, why, fit) 正常。
+- ⏳ 下载半链：等解锁后自动继续（后台任务 exec_7f8bfb8e）。
+- ⏳ score_store 对真文件：等下载段落地后同轮验证。
+- 评分线复用的是并行会话未提交代码（只 import 不改）；他们收尾发版前，GUI 上的
+  「AI 打分」按钮不出现在已部署 exe 里 —— 命令行驱动可以先顶。
+
+## 五、没做的
+
+- 没动 `resume_ai_score.py` / `boss_greet_app.py` / `aijudge.py`（并行会话 WIP）；
+- 没发 v2.8.0（等他们收尾，或操作者明说让我接手发版）；
+- 没跑全量下载（冒烟上限 5 份，清仓要走 GUI 的正式入口）；
+- 旧内网评分线（`score.base_url`）没删 —— 死路但有人家的测试，拆线另立一轮。
+
+> 下一份：下载段解锁后跑完再补结果行。

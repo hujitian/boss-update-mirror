@@ -1,0 +1,449 @@
+# 方案 2026-11-29：安装包自动更新（一台更新，多台跟着更新）
+
+用户原话：「给新的安装包加入可以自动更新的功能，比如安装到 A 电脑，我电脑更新后，
+在 A 电脑也可以更新，这个先帮我写一个方案出来，之后我用到就马上可以用。」
+
+---
+
+## 一、目标与边界
+
+**要什么**
+
+* 这台机器（发布端）改完补丁、确认能跑 → 打一个**增量更新包**（几 MB，不是 54MB 全包）。
+* A 电脑上的程序启动时（或点一下「检查更新」）自己去拉，校验、备份、替换、生效。
+* A 电脑上的 `config.json`、日志、简历库、招呼账本**一个字节都不动**。
+* 任何一步失败 → 自动回滚到更新前，A 电脑照常能跑。
+
+**不要什么**
+
+* 不上传任何东西到公网（代码不出本机/不出局域网）。
+* 不做静默强制升级：跑批中绝不更新。
+* 不做账号/设备绑定那套，也不引入第三方更新框架（Squirrel/WinSparkle 全不用）。
+
+**为什么能做得这么轻**
+
+现在这套程序的「可改部分」已经全在补丁层：
+
+```
+<安装目录>\
+  runtime\python.exe            ← 打包时的 Python 3.10，更新不动
+  app\
+    boot.pyw                    ← 启动器（要更新它，必须走一次安装包）
+    boss_greet_app.pyc          ← 原版字节码，极少动
+    rpa_replica\*.py            ← 49 个补丁 + bootstrap + batchguard ← 99% 的改动都在这
+    tools\*.py                  ← 体检/发布检查/日报
+    config.json  logs\  简历库\  简历投喂\  ← 用户数据，更新绝不碰
+```
+
+所以「更新」= 换 `app\rpa_replica\` 和 `app\tools\` 里的文件 + 少量 pyc/pyw，
+再让 `bootstrap.install_all()` 重装一遍。补丁戳（窗口标题上那 8 位）天然就是
+「这次跑的是哪一版」的证据，更新成没成，看标题就能核对。
+
+---
+
+## 〇、实施状态（2026-11-29 23:3x）
+
+**代码已经写完并跑过验收，44 项全过。** 现在就能用，只差两步人手的活（见下）。
+
+| 文件 | 状态 | 作用 |
+|---|---|---|
+| `rpa_replica\updater.py` | ✅ 已写，未进 `PATCHES`（补丁仍是 47） | 客户端：check/stage/apply/rollback/boot_apply/busy |
+| `D:\7z\BOSS发布\发布更新.py` | ✅ 已写 | 发布端：扫白名单 → 算戳 → 出 manifest + blobs + 签名 |
+| `D:\7z\BOSS发布\同步payload.py` | ✅ 已写 | 工作目录 → 安装包 payload（白名单与发布端同一份） |
+| `D:\7z\BOSS发布\打包.py` | ✅ 已写 | 一条命令：同步 → 重打 zip → 重打 exe → 出厂闸门 |
+| `检查更新.pyw` | ✅ 已写 | 手动入口，双击出小窗；也支持 `--check/--apply/--rollback` |
+| `boot.pyw` | ✅ 已挂 `updater.boot_apply()`（备份 `boot.pyw.bak_20261129_2310_pre-updatehook`） | 启动时在装补丁之前处理更新 |
+| `rpa_replica\bootstrap.py` | ✅ 补丁戳改内容哈希（`patch_stamp()`） | 跨机器可比，A 电脑更新完标题栏能对上 |
+| `probe\_test_update.py` | ✅ 44 项 | 目录模拟 A 电脑 |
+| `probe\_test_install_update.py` | ✅ 15 项 | **真安装包装一份**，跑真命令 `检查更新.pyw --check/--apply` |
+| **安装包 v2.14.0** | ✅ **已重打**（52.2 MB，致命 0） | `D:\7z\BOSS发布\dist\BOSS招聘助手-安装程序.exe` |
+
+实测数据（本机临时目录模拟 A 电脑）：
+
+* 首发包 183 个文件 / 2.7 MB，183 个 blob；**改 1 个补丁只多 1 个 blob**；
+* 更新 2 个文件耗时 0.2 秒，更新后补丁戳与发布端**逐位一致**（真安装包上也一致）；
+* `config.json` / 招呼账本 sha256 不变；没变的文件 mtime 没被碰；
+* 坏包 / 夹带 config / 签名被改 / 跑批中 / 源不可达 / 双实例 / 回滚 —— 全部按预期拦住或退回。
+* 重打包补进了 11-27 那个包**漏掉的 17 个补丁**（`uiafast`/`kwfix`/`kwfix2`/`relax`/
+  `gainstop`/`stallwatch`/`readygate`/`deskguard`/`scrollgate`/`hudstage`/`winbind`/
+  `comfree`/`clickguard`/`judgenorm`/`watchfast`/`dupkey`/`cardsnap`）。
+
+**还差一步（要你点头）**：开共享。本机把 `D:\7z\BOSS发布\update` 共享成只读，
+A 电脑 `config.json` 里填 `"update": {"source": "\\\\<这台机器名>\\BOSS更新", "mode": "notify"}`。
+
+现役这台机器上钩子是**惰性的**（`config.json` 里没有 `update` 段 → 启动钩子 0.00 秒返回
+「没配更新源」），不影响现在跑批。
+
+### 顺手改的两处闸门
+
+* `tools\release_check.py` 的 `CORE_FILES` 加了 `检查更新.pyw` 和
+  `rpa_replica/updater.py` —— 以后重打包漏了这两个，出厂闸门直接报致命，
+  不会出现「A 电脑装上了但永远收不到更新」。顺手把写死的「30 个补丁」改成实际个数。
+* `installer.py` 的开始菜单多一项「检查更新」（文件不存在就跳过，老包不受影响）。
+
+---
+
+## 〇之二、快速上手（三分钟）
+
+```bat
+:: ① 在这台机器上发一版（每次改完补丁都跑这一条）
+D:\Python310\python.exe D:\7z\BOSS发布\发布更新.py --notes "改了什么"
+::    → 输出 D:\7z\BOSS发布\update\，几 MB
+
+:: ② 把这台机器的 D:\7z\BOSS发布\update 共享成只读
+::    右键 → 属性 → 共享 → 高级共享 → 共享此文件夹 → 权限只给「读取」
+::    共享名填 BOSS更新  →  \\<这台机器名>\BOSS更新
+
+:: ③ A 电脑：记事本打开 安装目录\app\config.json，加一段
+::    "update": {"source": "\\\\<这台机器名>\\BOSS更新", "mode": "notify"}
+::    然后双击开始菜单「检查更新」→ 检查有没有新版 → 下载并更新
+```
+
+`mode` 想全自动就填 `auto`（启动时下完直接应用）；想完全关掉填 `off`。
+**第一次更新之前**先确认 A 电脑上装的是带 `boot_apply` 钩子的新安装包
+（窗口标题有补丁戳、开始菜单有「检查更新」），否则只能手动跑 `检查更新.pyw`。
+
+---
+
+## 二、总体设计
+
+```
+发布端（这台机器）                      A 电脑
+─────────────────                      ──────
+改补丁 → 跑回归 → 发布更新.py
+        │
+        ├─ update\manifest.json  ────►  updater.check()   拉清单 + 验签
+        ├─ update\blobs\<sha256>  ────►  updater.apply()   只拷变了的文件
+        └─ update\versions\*.json ────►  updater.rollback() 需要时退回旧版
+             （放共享目录 / HTTP / U 盘）
+```
+
+**两阶段生效**（关键设计，别改成一步）：
+
+1. **下载 + 校验 + 暂存**：更新文件先落到 `app\.update\staging\<build>\`，
+   逐个核对 sha256，不碰正式文件。
+2. **下次启动时应用**：`boot.pyw` 在单实例检查之后、`bootstrap.install_all()` 之前
+   调 `updater.boot_apply()`。此时还没 import 任何补丁，替换文件 100% 安全，
+   替换完 `install_all()` 装的就是新代码。
+
+这样做的原因：程序跑到一半去替换 `boss_greet_app.pyc` / 正在被 import 的模块，
+轻则白屏重则半个模块新旧混着跑。两阶段之后，A 电脑永远是「要么整旧、要么整新」。
+
+---
+
+## 三、发布端：`D:\7z\BOSS发布\发布更新.py`
+
+```bat
+:: 平时发版就这一条
+D:\Python310\python.exe D:\7z\BOSS发布\发布更新.py --notes "quotafill 补打带上 already"
+```
+
+它做的事：
+
+1. 读 `rpa_replica\bootstrap.py` 的 `PATCHES`（47 个），按 bootstrap 同一算法算补丁戳；
+2. 扫白名单文件，逐个算 `sha256 / size / mtime`；
+3. 和上一版 `update\manifest.json` 比，**只把变了的文件**放进 `update\blobs\<sha256>`
+   （内容寻址，天然去重，49 个补丁里改 2 个就只多 2 个 blob）；
+4. 写 `update\manifest.json` + HMAC 签名，归档一份 `update\versions\<build>.json`（留最近 5 版）；
+5. 打印一张表：本次变了哪些文件、包多大、戳是多少 —— 贴到发布记录里。
+
+**白名单**（只有这些会被更新）：
+
+| 范围 | 文件 |
+|---|---|
+| 补丁层 | `rpa_replica\*.py`（含 `bootstrap.py` / `batchguard.py` / `updater.py`） |
+| 字节码 | `boss_greet_app.pyc`、`ui_modern.pyc`、`vtable.pyc`、`dual_slider.pyc`、`logging_setup.pyc` |
+| 入口 | `boot.pyw`、`app_launch.pyw`、`检查更新.pyw` |
+| 工具 | `tools\*.py` |
+| 附加窗口 | `招呼看板.pyw`、`招呼总览.pyw`、`符合度排名.pyw`、`城市筛选.pyw` 及配套 `.cmd/.bat` |
+| 文档 | `使用说明*.txt`、`修复记录-*.md`、`验收手册-*.md`（只增不删） |
+
+**黑名单**（永远不发、客户端永远拒收）：
+
+```
+config.json  config.*.json  machine_profile.json  firstrun.json
+autochat_slots.json  autochat_templates.json  filter_age_anchor.json
+logs\  简历库\  简历投喂\  temp\  data\  .update\  __pycache\
+*.bak*  *.bak_*  *.log
+```
+
+黑名单是**客户端也校验一遍**的，不只靠发布端自觉 —— 发布端写错了，
+A 电脑也拒收并报「清单里带了用户数据文件，已拒绝整包」。
+
+---
+
+## 四、清单格式（`update\manifest.json`）
+
+```json
+{
+  "schema": 1,
+  "channel": "stable",
+  "version": "2.14.0",
+  "build": 202611292310,
+  "patch_stamp": "ad8f6cd0",
+  "patches": 47,
+  "created_at": "2026-11-29 23:10:00",
+  "host": "DESKTOP-XXXX",
+  "notes": "quotafill 补打带上 already",
+  "files": [
+    {"path": "rpa_replica/quotafill.py", "sha256": "9f2c…", "size": 7812, "mtime": 1796000000}
+  ],
+  "delete": [],
+  "sig": "b31a…"
+}
+```
+
+* `sig` = HMAC-SHA256(共享密钥, 除 sig 外全部字段的规范 JSON)。密钥写死在
+  `updater.py` 里。它防的是「共享目录被拷错版本 / 文件传坏 / 有人误改」，
+  **不防有心人**（密钥随程序分发）—— 这个威胁模型够用，别指望它当授权。
+* `mtime` 不是装饰：客户端替换完会把 mtime 设回去，这样 A 电脑上「最新改动」的时间和
+  发布端一致（显示用）。
+* **补丁戳 2026-11-29 改成内容哈希**：原来是 `sha1(文件名:mtime:大小)`，同一份代码装到
+  两台机器上解压时间不同、戳就永远不同 —— 标题栏没法当证据。改成 `sha1(文件名:内容sha1)`
+  之后，内容一样戳就一样，只改 mtime 戳不变。这是唯一一处改了既有补丁层语义的地方
+  （`bootstrap.patch_stamp()`），`_test_stamp.py` 第 8/9 条跟着改。
+* `schema` 只增不改。将来格式变了就把 `schema` 提到 2，老客户端看到
+  不认识的 schema 会说「请跑新安装包」，不会乱装。
+
+---
+
+## 五、客户端：`rpa_replica\updater.py`
+
+不进 `PATCHES`（它不是补丁，是基础设施），随 `rpa_replica\` 一起发。
+
+| 函数 | 干什么 |
+|---|---|
+| `check(appdir)` | 读源端 manifest，验签，和本地 `版本.json` 比，返回「有新版本/已最新/源不可达」 |
+| `stage(appdir)` | 只下载变了的 blob 到 `app\.update\staging\<build>\`，逐个校验 sha256 |
+| `apply(appdir)` | 备份 → 逐个 `os.replace` → 设回 mtime → 写 `版本.json` → 失败整体回滚 |
+| `boot_apply(appdir, log)` | 启动钩子：`mode=auto` 才跑，总预算 60 秒，任何异常只记日志不影响启动 |
+| `rollback(appdir, ts=None)` | 按备份目录退回，默认退最近一次 |
+| `busy(appdir)` | 跑批中吗（`logs\batch.lock` 活着 或 `progress.json` 180 秒内动过）→ 是就不更新 |
+| `status(appdir)` | 给界面/HUD 用：当前版本、戳、上次更新时间、可用版本 |
+
+**配置**（写进 `config.json`，客户端只读不写）：
+
+```json
+"update": {
+  "source": "\\\\DESKTOP-XXXX\\BOSS更新",
+  "mode": "auto",
+  "channel": "stable",
+  "timeout": 8,
+  "keep_backup": 3
+}
+```
+
+`mode` 三档：`off` 完全不查 / `notify` 只提示（右下角一行「有新版本 v2.14.0，点这里更新」）/
+`auto` 启动时自动下载，下次启动生效。默认 `notify` —— 别默认 `auto`，
+A 电脑可能正在关键跑批期，让操作者自己决定什么时候换。
+
+**保护**（写在代码里，不靠操作者记）：
+
+* `busy()` 为真 → 一律不下载不替换，日志写「跑批中，更新推迟到下次启动」；
+* 只替换白名单内的路径，清单里出现黑名单 → 整包拒收；
+* `build` 必须大于本地，否则拒绝（要退版用 `rollback` 或 `--force`）；
+* 单个文件 sha256 不符 → 整包放弃，暂存目录清掉，正式文件一个没动；
+* 替换阶段任何异常 → 从 `backup\<ts>\` 逐个还原，日志写「更新失败已回滚」；
+* 全程写 `logs\update-<日期>.log`，一行一件事，失败原因写人话。
+
+**目录**（都在 `app\` 下，卸载时随目录一起走）：
+
+```
+app\版本.json                      当前版本/build/戳/上次更新时间/备份目录
+app\.update\staging\<build>\       下载暂存（校验通过才用）
+app\.update\backup\<ts>\           被替换文件的原件 + backup.json
+app\.update\update.lock            单更新实例锁（两个更新器同时跑会互相踩）
+logs\update-<日期>.log             更新日志
+```
+
+---
+
+## 六、三条通道（同一份清单格式，切通道只改一个配置项）
+
+| 通道 | 怎么配 | 适合 | 代价 |
+|---|---|---|---|
+| **A. 局域网共享目录**（推荐） | 本机把 `D:\7z\BOSS发布\update` 共享成只读 `\\<主机名>\BOSS更新`；A 配 `source` 指过去 | 同办公室几台机 | 要开一个只读共享；主机开机才拉得到 |
+| B. 局域网 HTTP | 本机 `python -m http.server 8765 --directory D:\7z\BOSS发布\update`；A 配 `http://<本机IP>:8765` | 跨网段、机器多 | 多一个常驻进程 |
+| C. U 盘 / 手动 | 把 `update\` 整个拷过去，双击 `检查更新.pyw` 选目录 | 只偶尔更新、不同网 | 要人跑一趟 |
+
+代码里三条通道走同一个接口（`_open(src, 相对路径)`），A/B/C 只是 `source` 前缀不同：
+`\\` 或盘符 → 文件；`http(s)://` → urllib。**先做 A**，B 顺手就有了，C 白送。
+
+---
+
+## 七、验收标准（每条都能当场测）
+
+| # | 场景 | 期望 |
+|---|---|---|
+| U1 | 发布端只改 1 个补丁 → 发布 | 包内 blob 只有 1 个新文件，manifest 的 `files` 全量、`patch_stamp` 变 |
+| U2 | A 电脑（模拟目录）启动 | 日志 `[更新] v2.13.0 → v2.14.0 · 戳 41a74470 → ad8f6cd0`，标题栏戳 = manifest 戳 |
+| U3 | 更新后核对用户数据 | `config.json` sha256 不变、`logs\` 行数只增、招呼账本行数不变 |
+| U4 | 清单里塞一个 `config.json` | 客户端整包拒收，日志写「清单含用户数据文件」，文件一个没动 |
+| U5 | 改坏一个 blob（翻 1 字节） | 校验失败、暂存清掉、旧版本照常启动 |
+| U6 | 跑批中触发更新 | `busy()` 拦下，日志「跑批中，更新推迟」，不下载 |
+| U7 | 替换到一半杀进程 | 下次启动检测到残留 staging → 清理，旧版本可跑 |
+| U8 | `rollback` | 文件回到更新前，戳回到旧值，`版本.json` 退回 |
+| U9 | 源端不可达（断网/主机没开） | 8 秒内返回「源不可达」，启动不受影响（预算 60 秒内） |
+| U10 | 签名不对（手改 manifest） | 拒收，日志写「签名不符」 |
+| U11 | 老客户端 + `schema:2` 清单 | 提示「请跑新安装包」，不乱装 |
+| U12 | 双实例同时更新 | 第二个拿不到 `update.lock`，直接退出 |
+
+U2/U3/U5/U7/U8 用「本机另建一个安装目录」就能测，不用第二台机器
+（`--silent --dir <临时目录>` 装一份，当成 A 电脑）。
+
+---
+
+## 八、实施顺序
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| 1 | `发布更新.py`（清单 + blob + 签名 + 归档） | ✅ 完成 |
+| 2 | `updater.py`（check/stage/apply/rollback/busy） | ✅ 完成 |
+| 3 | `检查更新.pyw` 手动入口 + `boot.pyw` 挂 `boot_apply` | ✅ 完成 |
+| 4 | U1~U13 离线自测（临时目录当 A 电脑） | ✅ 44 项全过 |
+| 5 | 并进重打包（`boot.pyw` 改动必须重打才到得了 A） | ✅ v2.14.0 已重打 |
+
+**注意**：`boot.pyw` 不在补丁层，改它必须重打安装包才生效。这一版已经重打完了，
+之后所有更新都走增量通道，不用再重打（除非动了 `runtime\` 或安装器本身）。
+
+---
+
+## 九、回滚预案
+
+| 出问题 | 怎么办 |
+|---|---|
+| 更新后 A 电脑不对 | `检查更新.pyw --rollback` → 退回上一次备份 |
+| 备份也没了 | 重跑安装包（`payload.zip` 里是完整一份），用户数据由安装器保留 |
+| 更新把 A 电脑搞到起不来 | `boot.pyw` 的 `boot_apply` 全程 try/except，最坏情况 = 更新没生效，旧代码照跑 |
+| 想彻底停掉 | `config.json` 里 `"update": {"mode": "off"}`，或不配 `source` |
+| 发布端发错了版本 | 在 `update\versions\` 里删掉那一版，把上一版 `manifest.json` 拷回根目录 |
+
+**每台 A 电脑都有 `app\.update\backup\<ts>\` 留底**，`keep_backup` 默认留 3 次，
+最坏情况不依赖发布端也能退。
+
+---
+
+## 十、以后每次发版的固定动作
+
+```bat
+:: 1. 出厂闸门（必须致命 0）
+D:\Python310\python.exe D:\7z\BOSS自动打招呼\tools\release_check.py
+
+:: 2. 回归（必须 0 红）
+D:\Python310\python.exe D:\ruanjian\.zcode\2026-10-11-02-00-28\probe\_run_all_tests.py
+
+:: 3. 发增量（几 MB，A 电脑自己来拉）
+D:\Python310\python.exe D:\7z\BOSS发布\发布更新.py --notes "这次改了什么"
+```
+
+只有下面三种情况才需要重打安装包（一条命令）：
+
+```bat
+D:\Python310\python.exe D:\7z\BOSS发布\打包.py
+```
+
+* 改了 `boot.pyw` / `app_launch.pyw` / `卸载.pyw`；
+* 换了 `runtime\` 里的 Python 或依赖；
+* 改了安装器本身（`installer.py`）。
+
+**日常改补丁永远不用重打包。**
+
+---
+
+## 十一、2026-11-30 外部审查 9 条修复（v2）
+
+外部 AI 逐行审了 `updater.py` / `发布更新.py` / `检查更新.pyw` / `同步payload.py` / `打包.py`
+五个新文件，提了 9 条。逐条修在同一个文件里，并在 `_test_update.py` 里加了 U14~U20 对应断言
+（验收项从 44 条增到 88 条）。
+
+| # | 审查意见 | 修法 | 验收 |
+|---|---|---|---|
+| 1 | `_allowed` 的文档白名单只看前缀，`方案-x.exe` 也能过 | 加 `DOC_SUFFIX`，只放 `.md/.txt/.pdf` | U14 |
+| 2 | `_pid_alive` 只比 STILL_ACTIVE，Windows pid 复用会误判「还在跑」 | 再查 `QueryFullProcessImageNameW` 里有没有 `python` | U14 |
+| 3 | 暂存包落盘后没再校验，盘上被改/截断照样装 | `apply()` 读暂存清单先 `validate()`，再逐个重算 sha256，不符整包丢弃 | U16 |
+| 4 | 回滚只还原「改过的文件」，本次新增的文件留在盘上 | `backup.json` 记 `added`，`_restore()` 逐个删掉并清 `__pycache__` | U17 |
+| 5 | 目标路径可能被 junction/8.3 短名带出安装目录 | 新增 `_inside()`（realpath + commonpath），越界当场 `RuntimeError` | U18 |
+| 6 | 下载花几秒期间可能有人开批，替换前没复检 | `stage()` 之后、替换之前再调一次 `busy()` | U19 |
+| 7 | 空锁文件（刚 `O_CREAT` 还没写 pid）会被当死锁删掉 | 空锁 < 5 秒一律报「正在建锁」，5 秒后才回收 | U15 |
+| 8 | `rollback()` 不受跑批保护/不加锁；退版后暂存区不清会被下次启动升回去 | 加 `busy()` + `_Lock`，退版后清空 `staging\*`；空壳备份目录（没 `backup.json`）跳过 | U20 |
+| 9 | `打包.py` 的 `EXCLUDE_SUFFIX` 定义了没用；备份无限堆；步骤 4 硬编码解释器路径 | 真正启用排除；`prune_baks()` 只留最近 3 份（只清自己打的 `.bak_时间戳`）；改用 `sys.executable` | U14 |
+
+顺带修的：
+
+* `检查更新.pyw` 全部动作放后台线程 + `queue` + `root.after` 回写（SMB/共享盘掉线不再冻界面），
+  更新/回滚完成刷新顶部版本号与补丁戳（原来只在开窗时读一次）。
+* 发布端写 `manifest.json` / blob 改成「先写 `.tmp` 再 `os.replace`」，A 电脑正好在读时不会读到半截。
+* `build` 原来精确到分钟，同一分钟连发两次会被 A 电脑判 `build <= local` 忽略 → 改成 `max(now, prev+1)`。
+* `--delete` 的路径也要过白名单，否则发布端能删到白名单外。
+* **白名单漏了 `ui_modern.py` / `vtable.py`**（原来只写了 `.pyc` 那两个不存在的名字）——
+  结果是 UI/虚表的改动永远发不出去。实测白名单文件数 184 → 186（再加上 `acctscope.py`）。
+
+这一轮改完重打了安装包（v2.14.0，`payload.zip` 40.8 MB / 3595 项，exe 52.2 MB），
+`release_check.py` 致命 0。
+
+---
+
+## 十二、多账号分账 + 日额度对账（acctscope，第 49 个补丁）
+
+场景：一台机器/虚拟机给几个 HR 同事轮流用（**绝不在一台机上多开、绝不自动切号**，
+登录始终由对应同事自己扫码）。
+
+**定版口径（2026-11-30 拍板）**：**跨账号完全放行、只统计不拦截**；每个 BOSS 账号记一份
+**固定日额度**，与当日账本实时对账，点开账号胶囊就能看到今日剩余可打数。
+
+原来全机混用的状态，现在按账号分舱 + 对账：
+
+| 状态 / 数据 | 原来 | 现在 |
+|---|---|---|
+| 招呼账本 | 只记 post/name/uid | 每行加 `account`（旧记录无该字段 → 日报显示「历史未标注」，默认只统计不拦） |
+| 去重 | 全机按姓名 | 只按本账号（dupkey 的 uid 指纹）；跨账号**完全放行**，累计计数供复盘；`BOSS_DEDUPE_TEAM=1` 才回到团队防撞车（特殊场景保留） |
+| 日额度 | 无 | `logs/accounts/quota_profiles.json`：`daily_limit / offset_today / offset_day / updated_at`；今日已打 = 当日该账号 ok 数 + offset_today；剩余 = max(0, 额度 − 已打) |
+| 官方上限 | `logs/今日上限-YYYYMMDD.txt` + 内存硬标 | `logs/accounts/<账号>/quota_YYYYMMDD.txt`，**只锁当前账号**；换人时内存「已到顶」按新账号重算；开跑前今天撞过墙 → 直接拦 |
+| 断点 | `logs/progress.json` 一份 | 写入时镜像到 `logs/accounts/<账号>/progress.json`；换人时把上一账号的断点归档，**新账号不会被误续跑** |
+| 临时放宽线索 | `logs/放宽状态.json` | `logs/accounts/<账号>/放宽状态.json`（`relax.MARK` 随账号切） |
+| 岗位名单 | config.json 里的全局名册 | `logs/accounts/<账号>/posts.json`：上次勾的岗位快照（只读展示，**不回写 config**） |
+| 界面 | 无 | 主窗口右上角账号胶囊「● 账号：胡俊韬 ｜ 今日 128/588（剩 460）」→ 点开「账号额度与交接卡」：改日额度、填今日已用偏移、全员账号当日剩余一览、换人交接（安全停批 → 撤临时放宽 → 清内存状态 → 提示下一位扫码后刷新） |
+| 日报 | 只按岗位 | 顶部「按登录人（今天）」表：放行/跳过/已判/去重人头/日额度/剩余/状态 + 「跨账号重叠触达 N 人」（只读） |
+
+**认人**：复用字节码阶段 3 的 `GreetRunner.login_name`（`human_gate=True` 时本来就会读），
+清洗成目录安全的名字（去空白、非法字符换 `_`、截 24 字）。**认不出来就拒绝开跑**，
+提示「先确认客户端已登录」——绝不静默写到别人的仓里。演练模式（`dry_run`）不拦。
+
+**撞官方上限**：`quota.trip_only` 外层挂钩 —— ①写本账号 `quota_YYYYMMDD.txt`；
+②没登记额度就把当日已打记成「建议额度」，胶囊出现「一键确认」
+（`BOSS_ACCT_AUTO_LIMIT=1` 则直接写成额度）。买加油包后可改额度/偏移再开跑。
+
+**红线没动**：不自动切号、不代扫码、不碰登录态；不改词表/阈值/次数/点击节奏；
+不改 `config.json`（岗位词表仍是全团队共享）；额度只是本地记账，永远以官方弹窗为准。
+
+**开关 / 回滚**：`BOSS_ACCT=0` 整体关；`BOSS_ACCT_GATE=0` 认不出人也不拦；
+`BOSS_ACCT_QUOTA_GATE=0` 额度闸门关；`BOSS_ACCT_UI=0` 不挂胶囊；
+`BOSS_ACCT_LEGACY_MINE=1` 旧账本按本账号拦；`BOSS_ACCT_AUTO_LIMIT=1` 自动记额度；
+`BOSS_DEDUPE_TEAM=1` / `BOSS_ACCT_TEAM_DAYS=N` 团队防撞车（默认关）。
+彻底回滚：从 `bootstrap.PATCHES` 删掉 `"acctscope"`。
+
+**验收**：`probe\_test_acctscope.py` 87 项（账号清洗、认不出人拒跑、换人归档断点、
+上限留痕按账号落盘、放宽分舱、账本打标签只改最后一行且核对 ts/name、跨账号放行/团队模式、
+names 过滤、日报汇总+重叠统计、装配幂等、日额度档案与 offset 对账、撞墙建议额度/自动记账、
+开跑前额度闸门、胶囊文案）。
+
+**补丁数从 47 变 49** —— acctscope + kwcap（2026-11-30 方案 B）；标题栏补丁戳跟着变。
+
+---
+
+## 十三、加分词上限 40→80（kwcap，2026-11-30 拍板方案 B）
+
+冻结字节码 `aijudge.mix_rules(user_words, rules, caps=40)` 的默认 `caps=40`，唯一调用点
+`GreetRunner._reqs` 只传两个参数 —— 每岗人写的加分词只取前 40 条。现役 4 个岗被截：
+工程主管 56、光学工艺 59、失效分析 58、SQA 50。
+
+补丁只包一层 `mix_rules`：默认 `caps=80`；`BOSS_KW_CAP` 可调，0/off=回退 40；显式传
+`caps` 的调用方仍被尊重。`must` / `need` / `min_score` / 排除词 / `BONUS_CAP=8` 全部不动，
+config 里的词一个没删。
+
+配套：`uikit` 红条与 `preflight` 体检按当前生效上限告警（超限才提示，绝不静默截断）。
+
+验收：`_test_kwcap.py` 51 项；`_replay40.py` 历史卡片回放 120 张，老口径放行 19、新口径 20
+（净增 1）；设计转换/中试/DFMEA/M2/NMPA/13485/镀膜 全部进池。
+
+回滚：删 `"kwcap"` 或 `BOSS_KW_CAP=0`，重启即回 40。

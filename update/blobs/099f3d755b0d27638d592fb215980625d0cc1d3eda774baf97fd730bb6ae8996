@@ -1,0 +1,108 @@
+# -*- coding: utf-8 -*-
+"""winbig.py —— 主窗口按屏幕撑大（2026-11-25）。
+
+用户原话：「先把筛选岗位的条件对话框搞大一点」（那个框 = 首页 ③ 设置岗位筛选
+要求 → 岗位设置页 →「② 筛选条件（勾选 + 年龄）」）。
+
+为什么它小
+----------
+字节码 `BossGreetApp._build` 开头把窗口尺寸写死成两句：
+
+    _w = min(int(1390 * self.scale), int(_sw * 0.94))
+    _h = min(int(860  * self.scale), int(_sh * 0.92))
+
+这台机器 DPI 缩放 1.50、屏 2560×1600，所以实际开出来是 2085×1290
+（logs 里「窗口尺寸 2085x1290」）—— 顶到的是 1390/860 那两"只"，不是屏幕。
+② 筛选条件那一页是 5 列勾选框 + 年龄滑轨，全塞在 1290 高里要滚很久。
+
+怎么修
+------
+只包 `ui_theme.apply`（`_build` 里它在 geometry/minsize 之后调用）：原函数跑完
+后按屏幕重算一次几何，把上限抬到 1520×960 ×缩放（仍受屏宽 96% / 屏高 94% 夹住）。
+不碰布局、不碰控件、不碰任何判定、不写 config。
+
+这台机器上：2085×1290 → 2280×1440（屏的 89%×90%）。
+100% 缩放的 1920×1080 上：1060×780 → 1520×960。
+
+要再大/再小就改下面两个数；要回滚就从 `bootstrap.PATCHES` 里去掉 "winbig"
+（文件留着）。
+"""
+import sys
+
+# 打底尺寸（逻辑像素，会再乘 DPI 缩放，最后被屏幕比例夹住）
+BASE_W = 1520
+BASE_H = 960
+
+# 屏幕占比上限：留边，别把任务栏/窗口边框顶出去
+FRAC_W = 0.96
+FRAC_H = 0.94
+
+STATE = {"applied": 0, "size": None}
+
+
+def want_size(sw, sh, scale, base_w=BASE_W, base_h=BASE_H):
+    """按屏幕和缩放算目标窗口尺寸。纯函数，方便单测。"""
+    try:
+        sw = int(sw)
+        sh = int(sh)
+    except Exception:
+        return (0, 0)
+    if sw <= 0 or sh <= 0:
+        return (0, 0)
+    try:
+        scale = float(scale)
+    except Exception:
+        scale = 1.0
+    if scale < 0.5 or scale > 4.0:
+        scale = 1.0
+    w = min(int(base_w * scale), int(sw * FRAC_W))
+    h = min(int(base_h * scale), int(sh * FRAC_H))
+    return (max(w, 1), max(h, 1))
+
+
+def install(log=print):
+    from rpa_replica import ui_theme
+
+    if getattr(ui_theme, "_winbig_wrapped", False):
+        return False
+    orig = ui_theme.apply
+
+    def apply2(root, scale=1.0, *a, **k):
+        out = orig(root, scale, *a, **k)
+        try:
+            if getattr(root, "_winbig_done", False):
+                return out
+            sw = int(root.winfo_screenwidth())
+            sh = int(root.winfo_screenheight())
+            w, h = want_size(sw, sh, scale)
+            if w <= 0 or h <= 0:
+                return out
+            cur = "%sx%s" % (root.winfo_width(), root.winfo_height())
+            root.geometry("%dx%d" % (w, h))
+            root._winbig_done = True
+            STATE["applied"] += 1
+            STATE["size"] = (w, h)
+            log("[窗口] %s → %dx%d（屏幕 %dx%d，DPI 缩放 %.2f）"
+                % (cur, w, h, sw, sh, float(scale or 1.0)))
+        except Exception as exc:
+            try:
+                log("[窗口] 放大没成（按原尺寸用，不影响跑批）：%s" % exc)
+            except Exception:
+                pass
+        return out
+
+    ui_theme.apply = apply2
+    ui_theme._winbig_wrapped = True
+    log("[窗口] 已装：主窗口上限 1390x860 → %dx%d（×DPI，仍受屏幕夹住）"
+        % (BASE_W, BASE_H))
+    return True
+
+
+if __name__ == "__main__":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    for case in ((2560, 1600, 1.5), (2560, 1440, 1.5), (1920, 1080, 1.0),
+                 (1366, 768, 1.0), (3840, 2160, 2.0)):
+        print("%-20s → %s" % (case, want_size(*case)))

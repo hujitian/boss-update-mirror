@@ -1,0 +1,777 @@
+# -*- coding: utf-8 -*-
+"""filtergate.py —— 筛选硬闸：0 条生效条件绝不放行 + 枯竭岗闭锁（2026-12-11）。
+
+2026-12-13 专业联动修正（配合 profpick / majorcommit）：
+  · 工具栏条数只是「总条件数」，里面混着关键词等非专业条件 —— 不能拿它
+    证明「专业设上了」。spec 里有专业时，单独查 profpick.LAST['ok']
+    （专业弹层确认态）；False 一律不判生效、不返回 go。
+  · 条数为 0 且 spec 只有专业时，若弹层已确认（LAST ok=True）则按已生效
+    放行 —— 某些 BOSS 版本不把专业算进「筛选·N」，不能再把「专业已选、
+    条数 0」误判成「没筛选」而跳过整岗。
+  · 徽标结构上不显示数字（chip_state = nonum/unreadable）时读作「未知」
+    （-1），不再当 0 判死；只对「真读到 0」开闸。
+  · `_max_sec` 少 import os 导致 BOSS_FILTERGATE_MAX_SEC 永远不生效，已修。
+  · 枯竭岗闭锁只在「本批 signature 明确相同」时生效，batch key 缺失不再
+    跨批残留（幽灵闭锁）。
+
+现场（2026-12-11 早批，第 29 步）
+================================
+09:23 年龄 26-40 设好；09:25:41 点「确定」没成功（界面上没找到「确定」，抽屉
+也已经不在了），当前生效条件 **0 条**，本岗筛选累计 212.3 秒（确定 107.7 秒）。
+之后程序从零设第二轮，09:26:32/34/36 连续三次「抽屉没开，就地再试」，一直
+没进展；最后整批在同一个岗上挂死 300+ 秒。
+
+字节码查实（boss_greet.pyc / filter_ui.pyc）：
+  · `apply_spec` 返回的 rep 里有 `count`（chip_count 读到的生效条数），但
+    `rep['ok']` 只看 `confirm_ex` 的返回值 —— 确定失败/抽屉被点没了时
+    `ok=False,count=0`，上层却还能走 `_filter_failed_go` 的人工确认；
+  · `_filter_failed_go` 只要钩子回 True 就 `go`，**带着 0 条条件继续打人**；
+  · `_greet_one_post` 只认 `_apply_filters` 返回 'stop'，没有「跳过本岗」的
+    返回值：返回 'skip' 会直接落到第 30 步继续打。
+
+本补丁四件事（全部只包函数/加判定，不改词表、阈值、点击节奏）
+============================================================
+① `apply_spec` 结果闸：spec 非空且 `ok=True` 但 `chip_count()==0` →
+   强制 `ok=False`（连续两次读 0 才算），让原版第 29 步的第二次 attempt
+   完整重开抽屉重设一遍；仍为 0 就交给 ②。
+② `_filter_failed_go` 硬闸：筛选失败（0 条生效条件）一律返回 False，
+   不再询问「就按当前列表打」—— 没筛过的人一个都不打。
+   `BOSS_FILTERGATE_ALLOW_GO=1` 可临时恢复旧行为。
+③ `_greet_one_post` 收口：原版因为筛选失败返回 'stop' 会把 `summary.aborted`
+   置 True（整批停）。本补丁把它改成**只跳过本岗**：清 aborted、写
+   `_post_stop_reason=筛选失败（条件没设全或没生效）`、summary.details 记一笔，
+   返回 0；`_run_all` 会按「提前停」把本岗记成 stopped 并继续下一岗。
+④ 枯竭岗闭锁：本批某岗零增益收工（返回 0）后，同一批内再进同名岗直接跳过
+   （写 `[枯竭岗闭锁]`，记 stopped），不再空转。
+   只按「本批 signature + 岗位名」记账，不落盘、不改配置、不跨批。
+
+时间上限：`confirm_ex` 在本岗筛选累计超过 180 秒后拒绝再点（返回 False +
+人话原因），`apply_spec` 超时也强制判失败；避免再出现 212 秒/300 秒的挂死。
+180 秒是硬上限，可用 `BOSS_FILTERGATE_MAX_SEC` 调大（默认不放宽）。
+
+开关 / 回滚
+-----------
+`BOSS_FILTERGATE=0` 整个不装；删 bootstrap.PATCHES 里的 "filtergate" 同效。
+本文件不改任何业务数据，只读窗口状态/生效条数。
+"""
+import os
+import time
+
+from . import patchutil as pu
+from . import stoplock
+
+MARK = "[筛选闸]"
+MAX_SEC_DEF = 180.0
+_UNSET = ("不限", "全部", "不限 ", "")
+
+STATE = {
+    "installed": False,
+    "forced_zero": 0,      # 强制判失败次数
+    "blocked_go": 0,       # 拦下「带着 0 条继续」次数
+    "major_blocked": 0,    # 专业弹层未确认被拦下次数
+    "skipped": 0,          # 因筛选失败跳过的岗位数
+    "locked": 0,           # 枯竭岗闭锁拦截次数
+    "retry_ok": 0,         # 第二轮重设成功次数
+    "fail_post": False,    # 当前岗位筛选硬失败
+    "post_t0": 0.0,        # 本岗筛选开始时间
+    "in_filter": False,    # 正在 _apply_filters 里（GUI 手动设筛选不算）
+    "batch": "",           # 当前批次 key
+    "zero_posts": {},      # 岗位名 -> 零增益时间（本批）
+    "count_cache": {},     # 本岗条数只读一次 {t0,count,known}
+}
+
+
+def _on():
+    return pu.env_on("BOSS_FILTERGATE", True)
+
+
+def _max_sec():
+    try:
+        v = float(os.environ.get("BOSS_FILTERGATE_MAX_SEC", MAX_SEC_DEF))
+    except Exception:
+        v = MAX_SEC_DEF
+    return max(30.0, v)
+
+
+def _say(log, level, msg, *a):
+    fn = getattr(log, level, None) if log is not None else None
+    if not callable(fn):
+        fn = getattr(log, "info", None) if log is not None else None
+    if callable(fn):
+        try:
+            fn(msg % a if a else msg)
+            return
+        except Exception:
+            pass
+    try:
+        print(msg % a if a else msg)
+    except Exception:
+        pass
+
+
+def _details(self, line):
+    try:
+        self.summary.details.append(line)
+    except Exception:
+        pass
+
+
+def _main(self):
+    try:
+        m = getattr(self, "hwnd", None)
+    except Exception:
+        m = None
+    if not m:
+        try:
+            m = self.loc.hwnd
+        except Exception:
+            m = None
+    if not m:
+        try:
+            from . import filter_ui as fu
+            m = fu.find_main()
+        except Exception:
+            m = None
+    return m
+
+
+def _chip(main):
+    """读工具栏生效条数；读不到返回 -1（不知道，不拿它判死）。
+
+    先问 chip_state。它是 docroot 对上一次 probe 的无树读取缓存；当前
+    客户端徽标若结构性不带数字，不能每岗先支付一次昂贵的 chip_count。
+    """
+    try:
+        from . import filter_ui as fu
+        info = fu.chip_state() if hasattr(fu, "chip_state") else None
+    except Exception:
+        info = None
+    if isinstance(info, dict) and info.get("state") in ("nonum", "unreadable", "none"):
+        return -1
+    try:
+        v = int(fu.chip_count(main) or 0)
+    except Exception:
+        return -1
+    if v > 0:
+        return v
+    try:
+        info = fu.chip_state() if hasattr(fu, "chip_state") else None
+    except Exception:
+        info = None
+    if isinstance(info, dict) and info.get("state") in ("nonum", "unreadable", "none"):
+        return -1
+    return v
+
+
+def _chip2(main):
+    """连续两次读，避免重绘瞬间的假 0。返回 (count, known)。"""
+    a = _chip(main)
+    if a > 0:
+        return a, True
+    # 结构性不可读时第二次只会重复全树读取，直接保持未知。
+    if a < 0:
+        return -1, False
+    time.sleep(0.25)
+    b = _chip(main)
+    if b > 0:
+        return b, True
+    # 第一次读到真 0、第二次变成不可读时，不能把未知固化成已知 0。
+    if b < 0:
+        return -1, False
+    return 0, True
+
+
+def _spec_n(spec):
+    """spec 里的有效条件个数；「不限/全部」不算已设置条件。
+
+    这里只需要判断 spec 是否为空，但仍必须先过滤占位值：否则
+    ``{"专业": ["不限"]}`` 会被当成已设专业，进而绕过空 spec 的旧
+    chip 清理核验；年龄等区间值按一个条件计，不按元组长度计数。
+    """
+    def valid(value):
+        if value is None:
+            return 0
+        if isinstance(value, str):
+            return 0 if value.strip() in _UNSET else (1 if value.strip() else 0)
+        if isinstance(value, dict):
+            return sum(valid(v) for v in value.values())
+        try:
+            values = list(value)
+        except Exception:
+            return 1
+        return sum(valid(v) for v in values)
+
+    try:
+        total = 0
+        for key, value in (spec or {}).items():
+            # 年龄区间 (lo, hi) 是一个筛选条件，不是两个值。
+            if str(key).strip() in ("年龄", "age", "年龄范围"):
+                if isinstance(value, (list, tuple)) and len(value) == 2:
+                    try:
+                        float(value[0])
+                        float(value[1])
+                        total += 1
+                        continue
+                    except Exception:
+                        pass
+            total += valid(value)
+        return total
+    except Exception:
+        return 0
+
+
+def _spec_majors(spec):
+    """spec['专业'] 里真正要设的专业名（去掉「不限」类）。"""
+    try:
+        v = (spec or {}).get("专业")
+    except Exception:
+        return []
+    if v is None:
+        return []
+    if isinstance(v, str):
+        v = [v]
+    out = []
+    try:
+        for x in v:
+            s = str(x).strip()
+            if s and s not in _UNSET:
+                out.append(s)
+    except Exception:
+        return []
+    return out
+
+
+def _spec_other_n(spec):
+    """除「专业」以外的条件个数（专业单独核，不混比较单位）。"""
+    try:
+        return _spec_n(dict((k, v) for k, v in (spec or {}).items()
+                            if k != "专业"))
+    except Exception:
+        return 0
+
+
+def _epoch():
+    try:
+        from . import profpick as pp
+        return pp.LAST.get("epoch")
+    except Exception:
+        return None
+
+
+def _major_status(spec, rep, epoch0):
+    """本次 apply 的专业确认态：picker-ok / inline-ok / bad-* / na。
+
+    只认「本次同一组专业」的证据：
+      · epoch 必须在本岗 apply 里前进（否则是上一个岗位的 LAST，串岗）；
+      · LAST['req'] 必须等于本岗 spec['专业']（不是同一组不算）；
+      · picker：ok=True 且 got 必须完整（missing/partial/lost 都不算），
+        rep['picked'] 的「专业=」必须与 live 同口径（rep=None 时跳过）；
+      · inline：老界面靠抽屉芯片，rep 缺席时返回 inline-unknown 由条数核。
+    任何一条不满足 -> bad（自动模式不放行）。
+    """
+    majors = _spec_majors(spec)
+    if not majors:
+        return "na"
+    try:
+        from . import filter_ui as fu
+        installed = bool(getattr(fu, "_profpick_installed", False))
+        from . import profpick as pp
+    except Exception:
+        return "bad-unavailable"
+    if not installed:
+        # 明确指定了专业却没装 profpick：无法核验，自动模式不放行
+        return "bad-unavailable"
+    if epoch0 is None or pp.LAST.get("epoch") == epoch0:
+        return "bad-stale"          # 本次 apply 没跑到专业钩子
+    try:
+        n = lambda x: pp._norm(str(x))
+        cap = int(getattr(pp, "MAX_MAJORS", 5) or 5)
+        want = {n(x) for x in majors[:cap]}
+        req = {n(x) for x in (pp.LAST.get("req") or [])}
+        if req != want:
+            return "bad-req"
+        mode = pp.LAST.get("mode")
+        if mode == "picker":
+            if pp.LAST.get("ok") is not True:
+                return "bad-ok"
+            if {n(x) for x in (pp.LAST.get("got") or [])} != want:
+                return "bad-partial"
+            if rep is not None:
+                live = {n(str(p).split("=", 1)[1])
+                        for p in ((rep or {}).get("picked") or [])
+                        if str(p).startswith("专业=")}
+                if live and live != want:
+                    return "bad-picked"
+            return "picker-ok"
+        if mode == "inline":
+            if rep is None:
+                return "inline-unknown"
+            live = {n(str(p).split("=", 1)[1])
+                    for p in ((rep or {}).get("picked") or [])
+                    if str(p).startswith("专业=")}
+            if live and live != want:
+                return "bad-picked"
+            return "inline-ok"
+        return "bad-mode"
+    except Exception:
+        return "bad-error"
+
+
+def _major_why():
+    try:
+        from . import profpick as pp
+        return str(pp.LAST.get("why") or "弹层未确认")
+    except Exception:
+        return "弹层未确认"
+
+
+def _count_once(main, t0, phase="default"):
+    """按岗位、apply attempt 和复核阶段隔离条数缓存。"""
+    c = STATE.get("count_cache") or {}
+    attempt = int(STATE.get("apply_attempt") or 0)
+    if (t0 and c.get("t0") == t0 and c.get("attempt") == attempt
+            and c.get("phase") == phase and "count" in c):
+        return c["count"], c["known"]
+    count, known = _chip2(main)
+    STATE["count_cache"] = {"t0": t0, "attempt": attempt,
+                             "phase": phase, "count": count, "known": known}
+    return count, known
+
+
+def _batch_key(self):
+    try:
+        k = str(getattr(self, "batch_id", "") or "")
+        if k:
+            return k
+    except Exception:
+        pass
+    try:
+        d = getattr(getattr(self, "progress", None), "data", None) or {}
+        k = d.get("signature") or d.get("batch") or ""
+        if k:
+            return str(k)
+    except Exception:
+        pass
+    return ""
+
+
+# ---------------------------------------------------------------- ① apply_spec
+def _wrap_apply_spec(fu, log0):
+    orig = getattr(fu, "apply_spec", None)
+    if not callable(orig) or getattr(orig, "_filtergate", False):
+        return False
+
+    def apply_spec(spec, main=None, log=None, dry=False):
+        # 原调用点用 apply_spec(spec, hwnd, log=..., dry=...) 关键字传 log，
+        # 参数名必须和冻结签名一致，否则 TypeError。
+        lg = log if log is not None else log0
+        if dry:
+            return orig(spec, main, lg, dry)
+        if not _spec_n(spec):
+            return orig(spec, main, lg, dry)
+        # 每次 attempt 进门先清「本岗硬失败」；第二轮成功会把它清掉
+        was_fail = STATE["fail_post"]
+        STATE["fail_post"] = False
+        t0 = time.time()
+        STATE["apply_attempt"] = int(STATE.get("apply_attempt") or 0) + 1
+        STATE["count_cache"] = {}
+        pt0 = STATE.get("post_t0") or t0
+        # 已经超本岗筛选上限：不再跑 UI，直接判失败（第二次 attempt 不再烧时间）
+        if STATE.get("in_filter") and time.time() - pt0 > _max_sec():
+            STATE["forced_zero"] += 1
+            STATE["fail_post"] = True
+            why = ("%s 本岗筛选已超过 %.0f 秒上限，停止重试"
+                   % (MARK, _max_sec()))
+            _say(lg, "error", "%s", why)
+            return {"ok": False, "picked": [], "missing": [],
+                    "count": 0, "why": why, "_filtergate_zero": True}
+        # 本岗 apply 之前的专业 epoch：只有它前进了，才说明 LAST 是本次结果
+        epoch0 = _epoch()
+        try:
+            rep = orig(spec, main, lg, dry)
+        except Exception as exc:
+            # 原版自己的异常原样上抛，不吞、不重试（重试会二次点界面）
+            _say(lg, "error", "%s apply_spec 出错：%r", MARK, exc)
+            raise
+        if not isinstance(rep, dict):
+            return rep
+        ok = bool(rep.get("ok"))
+        majors = _spec_majors(spec)
+        other_n = _spec_other_n(spec)
+        status = _major_status(spec, rep, epoch0)
+        if status.startswith("bad"):
+            # 专业证据不足/串岗/部分成功/与 picked 不一致：一律判失败
+            rep = dict(rep)
+            rep["ok"] = False
+            rep["_filtergate_major"] = True
+            rep["why"] = ((rep.get("why") or "") +
+                          "；%s 专业确认不足（%s，%s）"
+                          % (MARK, status, _major_why())).strip("；")
+            STATE["major_blocked"] += 1
+            STATE["fail_post"] = True
+            ok = False
+            _say(lg, "error", "%s 专业确认不足（%s）—— 判失败，不按已生效继续：%s",
+                 MARK, status, rep["why"])
+        m = main
+        if not m:
+            try:
+                m = fu.find_main()
+            except Exception:
+                m = None
+        t0 = STATE.get("post_t0") or 0.0
+        count, known = 0, False
+        # 只有「本次弹层确认完整且没有其他条件」才不必读条数；其余都要证据
+        need_count = not (ok and status == "picker-ok" and other_n == 0)
+        if need_count:
+            count, known = _count_once(m, t0, "apply")
+        if ok and status == "picker-ok" and other_n == 0:
+            _say(lg, "info",
+                 "%s 本次专业弹层已确认 %d 个（同一组）、无其他条件 —— "
+                 "按已生效放行", MARK, len(majors))
+        elif ok and status == "inline-ok":
+            # 老界面：专业就是抽屉芯片，条数含专业芯片，按条数核
+            if not known or not count or count <= 0:
+                rep = dict(rep)
+                rep["ok"] = False
+                rep["_filtergate_zero"] = True
+                rep["why"] = ((rep.get("why") or "") +
+                              "；%s 内联专业条数不可读/为 0" % MARK).strip("；")
+                STATE["forced_zero"] += 1
+                STATE["fail_post"] = True
+                ok = False
+                _say(lg, "error",
+                     "%s 内联专业条数读不到或为 0 —— 判失败（不带着不确定打人）",
+                     MARK)
+        elif ok:
+            if not known:
+                rep = dict(rep)
+                rep["ok"] = False
+                rep["_filtergate_unread"] = True
+                rep["why"] = ((rep.get("why") or "") +
+                              "；%s 生效条数不可读，自动模式证据不足" % MARK).strip("；")
+                STATE["forced_zero"] += 1
+                STATE["fail_post"] = True
+                ok = False
+                _say(lg, "error",
+                     "%s 生效条数不可读 —— 自动模式证据不足，不放行", MARK)
+            elif count == 0:
+                # 已知 0 条：不论专业/关键词，都判失败完整重设一次
+                rep = dict(rep)
+                rep["ok"] = False
+                rep["count"] = 0
+                rep["_filtergate_zero"] = True
+                rep["why"] = ((rep.get("why") or "") +
+                              "；%s 点确定后当前生效条件 0 条（已连续读两次）"
+                              % MARK).strip("；")
+                STATE["forced_zero"] += 1
+                STATE["fail_post"] = True
+                _say(lg, "error",
+                     "%s 点确定后工具栏 0 条生效条件 —— 本岗筛选判失败，"
+                     "让上层完整重设一遍；仍为 0 就跳过本岗", MARK)
+            else:
+                # 第二轮重设成功（避免第一轮的 fail_post 残留）
+                if was_fail:
+                    STATE["retry_ok"] += 1
+                STATE["fail_post"] = False
+        return rep
+
+    apply_spec.__name__ = "apply_spec"
+    apply_spec.__doc__ = getattr(orig, "__doc__", None)
+    apply_spec._filtergate = True
+    fu.apply_spec = apply_spec
+    return True
+
+
+# ---------------------------------------------------------------- ② 禁止 0 条继续
+def _wrap_failed_go(cls, log):
+    orig = getattr(cls, "_filter_failed_go", None)
+    if not callable(orig) or getattr(orig, "_filtergate", False):
+        return False
+
+    def _filter_failed_go(self, post, rep):
+        if pu.env_on("BOSS_FILTERGATE_ALLOW_GO", False):
+            return orig(self, post, rep)
+        why = ""
+        try:
+            why = str((rep or {}).get("why") or "")
+        except Exception:
+            pass
+        STATE["blocked_go"] += 1
+        STATE["fail_post"] = True
+        name = str(getattr(post, "post_name", "") or "")
+        _say(log, "error",
+             "%s 岗位「%s」筛选没生效（%s）—— 不再问"
+             "「就按当前列表打」，本岗跳过；没筛过的人一个都不打",
+             MARK, name, why or "原因不明")
+        _details(self, "%s：筛选失败（%s），本岗跳过" % (name, why or "原因不明"))
+        return False
+
+    _filter_failed_go.__name__ = "_filter_failed_go"
+    _filter_failed_go.__doc__ = getattr(orig, "__doc__", None)
+    _filter_failed_go._filtergate = True
+    cls._filter_failed_go = _filter_failed_go
+    return True
+
+
+# ---------------------------------------------------------------- ③ 外层再验一次
+def _wrap_apply_filters(cls, log):
+    orig = getattr(cls, "_apply_filters", None)
+    if not callable(orig) or getattr(orig, "_filtergate", False):
+        return False
+
+    def _apply_filters(self, post):
+        STATE["post_t0"] = time.time()
+        STATE["count_cache"] = {}
+        spec = None
+        try:
+            spec, _src = self._resolve_filter_spec(post)
+        except Exception:
+            spec = None
+        epoch0 = _epoch()
+        STATE["in_filter"] = True
+        try:
+            res = orig(self, post)
+        finally:
+            STATE["in_filter"] = False
+        try:
+            if res == "go" and not getattr(self, "dry_run", False):
+                name = str(getattr(post, "post_name", "") or "")
+                # 空 spec 也必须核对工具栏：上一岗残留芯片不能被当成
+                # 本岗“无筛选”放行。只有明确读到 0 才允许无条件岗位继续。
+                if not _spec_n(spec):
+                    m = _main(self)
+                    count, known = _count_once(m, STATE.get("post_t0") or 0.0,
+                                                "empty-final")
+                    if (not known) or count != 0:
+                        STATE["fail_post"] = True
+                        STATE["forced_zero"] += 1
+                        _say(log, "error",
+                             "%s 岗位「%s」无已记录筛选，但当前生效数%s —— "
+                             "拒绝沿用上一岗条件，改判 stop",
+                             MARK, name, "不可读" if not known else str(count))
+                        _details(self, "%s：空 spec 未确认清空（%s），已拦下"
+                                 % (name, "不可读" if not known else "%s 条" % count))
+                        return "stop"
+                    return res
+                other_n = _spec_other_n(spec)
+                status = _major_status(spec, None, epoch0)
+                if status.startswith("bad"):
+                    STATE["fail_post"] = True
+                    STATE["major_blocked"] += 1
+                    _say(log, "error",
+                         "%s 岗位「%s」要返回 go，但专业确认不足（%s）—— "
+                         "改判 stop（关键词条数不能替专业背书）",
+                         MARK, name, status)
+                    _details(self, "%s：专业确认不足（%s），已拦下"
+                             % (name, status))
+                    return "stop"
+                if status == "picker-ok" and other_n == 0:
+                    # 本次同一组专业已在弹层内存后确认，且无其他条件
+                    return res
+                m = _main(self)
+                count, known = _count_once(m, STATE.get("post_t0") or 0.0,
+                                            "final")
+                if (not known) or count <= 0:
+                    STATE["fail_post"] = True
+                    STATE["forced_zero"] += 1
+                    _say(log, "error",
+                         "%s 岗位「%s」已返回 go，但生效条数%s —— "
+                         "自动模式证据不足，改判 stop",
+                         MARK, name, "不可读" if not known else "为 0")
+                    _details(self, "%s：筛选证据不足（%s），已拦下"
+                             % (name, "不可读" if not known else "0 条"))
+                    return "stop"
+        except Exception as exc:
+            # 证据采集异常绝不当通过：自动模式 fail-closed，改判 stop
+            try:
+                STATE["fail_post"] = True
+                name = str(getattr(post, "post_name", "") or "")
+                _say(log, "error",
+                     "%s 岗位「%s」筛选证据采集异常（%r）—— 改判 stop",
+                     MARK, name, exc)
+                _details(self, "%s：筛选证据采集异常，已拦下" % name)
+            except Exception:
+                pass
+            return "stop"
+        return res
+
+    _apply_filters.__name__ = "_apply_filters"
+    _apply_filters.__doc__ = getattr(orig, "__doc__", None)
+    _apply_filters._filtergate = True
+    cls._apply_filters = _apply_filters
+    return True
+
+
+# ---------------------------------------------------------------- ④ 本岗跳过 + 闭锁
+def _wrap_greet_one(cls, log):
+    orig = getattr(cls, "_greet_one_post", None)
+    if not callable(orig) or getattr(orig, "_filtergate_one", False):
+        return False
+
+    def _greet_one_post(self, post, *a, **kw):
+        name = str(getattr(post, "post_name", "") or "")
+        bid = _batch_key(self)
+        # 2026-12-13：batch key 从有到无/从无到有也要重置；闭锁只在 bid
+        # 明确时生效，避免「拿不到批次签名」时跨批残留成幽灵闭锁。
+        if bid != STATE["batch"]:
+            STATE["batch"] = bid
+            STATE["zero_posts"] = {}
+        STATE["post_t0"] = time.time()
+        STATE["fail_post"] = False
+        STATE["in_filter"] = False
+        STATE["count_cache"] = {}
+        if bid and name and (STATE["zero_posts"].get(name)
+                             or stoplock.is_locked(self, name)):
+            STATE["locked"] += 1
+            _say(log, "warning",
+                 "%s 岗位「%s」本批已经零增益收工 —— 跳过，不再重复进入"
+                 "（枯竭岗闭锁）", MARK, name)
+            try:
+                self._post_stop_reason = "本批已零增益收工（枯竭岗闭锁）"
+            except Exception:
+                pass
+            _details(self, "%s：本批零增益收工，后续不再进入" % name)
+            return 0
+        n = orig(self, post, *a, **kw)
+        if STATE["fail_post"]:
+            STATE["fail_post"] = False
+            STATE["skipped"] += 1
+            try:
+                self.summary.aborted = False
+            except Exception:
+                pass
+            try:
+                self._post_stop_reason = "筛选失败（条件没设全或没生效）"
+            except Exception:
+                pass
+            if n:
+                # 兜底路径万一已经打了人：照实记账，不吞次数
+                _say(log, "error",
+                     "%s 岗位「%s」筛选没生效却已打 %s 次 —— 已拦停，"
+                     "照实记账，本岗不再继续", MARK, name, n)
+                _details(self, "%s：筛选失败，但已打 %s 次（照实记账）"
+                         % (name, n))
+                if bid and name:
+                    STATE["zero_posts"][name] = time.time()
+                    stoplock.lock_post(self, name,
+                                       "筛选失败但已有新增，停止重复进入",
+                                       {"new": int(n), "filter_failed": True})
+                return n
+            _say(log, "warning",
+                 "%s 岗位「%s」筛选没生效 —— 只跳过本岗，整批继续"
+                 "（不带着 0 条条件打人）", MARK, name)
+            _details(self, "%s：筛选失败，本岗跳过（整批继续）" % name)
+            if bid and name:
+                STATE["zero_posts"][name] = time.time()
+                stoplock.lock_post(self, name,
+                                   "筛选失败，岗位闭锁",
+                                   {"new": 0, "filter_failed": True})
+            return 0
+        if n == 0 and bid and name:
+            STATE["zero_posts"][name] = time.time()
+            stoplock.lock_post(self, name, "本批零增益收工",
+                               {"new": 0, "filter_failed": False})
+            _say(log, "info",
+                 "%s 岗位「%s」本批零增益收工 —— 后面不再进入", MARK, name)
+        return n
+
+    _greet_one_post.__name__ = "_greet_one_post"
+    _greet_one_post.__doc__ = getattr(orig, "__doc__", None)
+    _greet_one_post._filtergate_one = True
+    cls._greet_one_post = _greet_one_post
+    return True
+
+
+# ---------------------------------------------------------------- ⑤ 超时不再点
+def _wrap_confirm(fu, log0):
+    orig = getattr(fu, "confirm_ex", None)
+    if not callable(orig) or getattr(orig, "_filtergate", False):
+        return False
+
+    def confirm_ex(main=None, timeout=8.0, log=None):
+        lg = log if log is not None else log0
+        try:
+            t = float(timeout or 8.0)
+        except Exception:
+            t = 8.0
+        pt0 = STATE.get("post_t0") or 0.0
+        if pt0 and STATE.get("in_filter"):
+            left = _max_sec() - (time.time() - pt0)
+            if left <= 2.0:
+                STATE["fail_post"] = True
+                _say(lg, "error",
+                     "%s 本岗筛选已超 %.0f 秒上限 —— 不再点「确定」",
+                     MARK, _max_sec())
+                return (False, "筛选超时（本岗已超 %.0f 秒上限）" % _max_sec())
+            t = min(t, max(2.0, left))
+        try:
+            result = orig(main, t, lg)
+        except Exception as exc:
+            _say(lg, "error", "%s confirm_ex 出错：%r", MARK, exc)
+            raise
+        # 冻结 confirm_ex 在 doc 不可读或抽屉仍开着时可能误报成功；
+        # 外层确定必须有可读、已关闭的回读证据，不能只信返回值。
+        try:
+            ok, why = result
+        except Exception:
+            return result
+        if not ok:
+            return result
+        try:
+            if fu.doc(main) is None:
+                STATE["fail_post"] = True
+                return False, "确定后页面不可读，抽屉状态未知"
+            if fu.drawer_open(main):
+                STATE["fail_post"] = True
+                return False, "点了确定但抽屉仍未关闭"
+        except Exception as exc:
+            STATE["fail_post"] = True
+            return False, "确定后回读失败：%r" % (exc,)
+        return result
+
+    confirm_ex.__name__ = "confirm_ex"
+    confirm_ex.__doc__ = getattr(orig, "__doc__", None)
+    confirm_ex._filtergate = True
+    fu.confirm_ex = confirm_ex
+    return True
+
+
+def install(log=print):
+    if not _on():
+        _say(log, "info", "%s BOSS_FILTERGATE=0，不装", MARK)
+        return False
+    try:
+        from . import boss_greet as bg
+        from . import filter_ui as fu
+    except Exception as exc:
+        _say(log, "error", "%s 装不上（不影响跑批）：%r", MARK, exc)
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        _say(log, "error", "%s 找不到 GreetRunner（版本对不上？）", MARK)
+        return False
+    if getattr(cls, "_filtergate_installed", False):
+        return True
+    glog = getattr(bg, "log", None) or log
+    done = []
+    for fn, name in ((lambda: _wrap_apply_spec(fu, glog), "apply_spec"),
+                     (lambda: _wrap_confirm(fu, glog), "confirm_ex"),
+                     (lambda: _wrap_failed_go(cls, glog), "_filter_failed_go"),
+                     (lambda: _wrap_apply_filters(cls, glog), "_apply_filters"),
+                     (lambda: _wrap_greet_one(cls, glog), "_greet_one_post")):
+        try:
+            if fn():
+                done.append(name)
+        except Exception as exc:
+            _say(log, "warning", "%s 包 %s 失败（不影响跑批）：%r",
+                 MARK, name, exc)
+    cls._filtergate_installed = True
+    STATE["installed"] = True
+    _say(log, "info",
+         "%s 已装：%s。规则：确定后生效条件必须 >0（连续两次读 0 判失败并"
+         "完整重设一次）；两轮仍 0 条 → 禁止「按当前列表打」，只跳过本岗；"
+         "专业以弹层确认态为准（不拿关键词条数冒充）；本批零增益岗闭锁；"
+         "本岗筛选超 %.0f 秒不再点确定。"
+         "不改词表/阈值/判定；BOSS_FILTERGATE=0 可关。",
+         MARK, "、".join(done) or "（没有可包的函数）", _max_sec())
+    return bool(done)

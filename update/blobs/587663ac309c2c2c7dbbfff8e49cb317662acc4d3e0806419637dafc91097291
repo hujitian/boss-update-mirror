@@ -1,0 +1,287 @@
+# -*- coding: utf-8 -*-
+"""clickguard.py —— 真实鼠标按下之前先问一句「落点属于谁」（2026-11-28）。
+
+外部清单原话
+------------
+    「真实鼠标点击前加 Win32 WindowFromPoint 校验，确认坐标落点顶层窗口属于
+     boss-zhipin.exe（否则跳过并记账，防外部弹窗误点）」
+
+为什么要它
+----------
+写操作全靠标定坐标。11-27 的日志里有「运行期间前台被切走，已把 BOSS 拉回最前」——
+说明中途会被别的窗口抢前台；此时按坐标点下去，点到的是**别人**（微信、浏览器、
+系统弹窗），轻则白点一次、重则触发别的程序的操作。
+
+补丁挂在**最底层**的 `rpa_replica.win32._mouse_event` 上：`click()` / `double_click()` /
+`move_to()` 全都从这里出去，一处拦截全链路生效。判定：
+`WindowFromPoint(x, y)` → `GetAncestor(GA_ROOT)` → 进程 pid → 进程名；
+不在允许名单里（默认只有 `boss-zhipin.exe`）就不发按下事件，记一行并计数。
+
+细节：
+- 只拦**按下**（LEFTDOWN/RIGHTDOWN）。按下被拦了，配对的那次抬起也一起吞掉，
+  免得给别的窗口发一个悬空的 mouse up。
+- 坐标既可能是屏幕像素（`click(x, y)`），也可能是 0~65535 归一值（SendInput 绝对坐标）；
+  大于 65535 就按归一值换算回像素再判。
+- `BOSS_CLICKGUARD_ALLOW` 可以用逗号追加允许的进程名（例如临时手动跑别的客户端）。
+- 只记账不接管：拦下来就等于「这次没点着」，上层原本就有重试/跳过逻辑。
+
+不碰：坐标计算、点击节奏、判定、词表、阈值。回滚：删 "clickguard"，或 BOSS_CLICKGUARD=0。
+"""
+import ctypes
+import os
+import time
+from ctypes import wintypes
+
+LEFTDOWN, RIGHTDOWN = 2, 8
+LEFTUP, RIGHTUP = 4, 16
+
+STATE = {"blocked": 0, "allowed": 0, "checked": 0, "last": ""}
+
+_u = ctypes.windll.user32
+
+# ---------------------------------------------- 客户端几何自愈（2026-11-29）
+# 现场：批次 204416-77ca 第 19 步卡 90 秒 —— 客户端被还原成 1923×1215@(318,162)
+# （没最大化），而坐标点击是按「铺满整屏」的基准算的，于是点空/点错。
+# 之前的 winfix 只在开跑和复活时摆正一次，中途被用户/系统改小就没人管了。
+# 这里挂在每次「按下」之前（节流 4 秒查一次）：发现客户端没铺满就自动最大化，
+# 一批最多修 2 次；修不好就拦下这次点击并通过 runner._risk_abort 停批留证据 ——
+# 宁可停，也不能拿错坐标乱点。
+GEO = {"last": 0.0, "repairs": 0, "bad": 0, "abort": 0}
+GEO_GAP = 4.0
+GEO_MAX_REPAIR = 2
+
+
+def _geo_rect(hwnd):
+    try:
+        r = wintypes.RECT()
+        if not _u.GetWindowRect(int(hwnd), ctypes.byref(r)):
+            return None
+        return (r.left, r.top, r.right, r.bottom)
+    except Exception:
+        return None
+
+
+def _geo_full(rect):
+    """铺满整屏？看宽度是否达到屏幕宽（和 winfix._is_full_screen 同口径）。"""
+    try:
+        sw = int(_u.GetSystemMetrics(0) or 0)
+        return bool(rect) and sw > 0 and (rect[2] - rect[0]) >= sw - 8
+    except Exception:
+        return False
+
+
+def _geo_runner():
+    try:
+        from . import singlewin
+        ref = getattr(singlewin, "_STATE", {}).get("runner")
+        return ref() if ref else None
+    except Exception:
+        return None
+
+
+def _geo_abort(why, log):
+    GEO["abort"] += 1
+    try:
+        r = _geo_runner()
+        if r is not None:
+            r._risk_abort(why)
+            return True
+    except Exception as exc:
+        try:
+            log("[几何] 停批调用失败：%s" % exc)
+        except Exception:
+            pass
+    return False
+
+
+def _geo_ok(hwnd, log):
+    """返回 True = 几何正常（这次点击可以发）。节流 + 最多修 2 次。"""
+    if not _on("BOSS_CLICKGEO"):
+        return True
+    now = time.time()
+    if now - GEO["last"] < GEO_GAP:
+        return True
+    GEO["last"] = now
+    hwnd = int(hwnd or 0)
+    if not hwnd:
+        return True
+    try:
+        if _u.IsIconic(hwnd):
+            # 最小化：不在这里还原（winfix 的活），先别点
+            return False
+        if _u.IsZoomed(hwnd):
+            return True
+        rect = _geo_rect(hwnd)
+        if _geo_full(rect):
+            return True
+        # 漂了：自动摆正（winfix.maximize_client 会先看是不是已经铺满）
+        if GEO["repairs"] < GEO_MAX_REPAIR:
+            GEO["repairs"] += 1
+            try:
+                from . import winfix
+                winfix.maximize_client(hwnd, log=log)
+            except Exception as exc:
+                try:
+                    log("[几何] 自动最大化失败：%s" % exc)
+                except Exception:
+                    pass
+            time.sleep(1.0)
+            rect = _geo_rect(hwnd)
+            if _u.IsZoomed(hwnd) or _geo_full(rect):
+                try:
+                    log("[几何] 客户端没铺满（已自动最大化，第 %d/%d 次），坐标基准恢复"
+                        % (GEO["repairs"], GEO_MAX_REPAIR))
+                except Exception:
+                    pass
+                return True
+        GEO["bad"] += 1
+        msg = ("[几何] 客户端没铺满整屏（%s），自动摆正 %d 次仍不行 —— 按坐标点下去"
+               "会点错位置，这次点击拦下，并停批等人工处理"
+               % ("%dx%d@(%d,%d)" % (rect[2] - rect[0], rect[3] - rect[1],
+                                     rect[0], rect[1]) if rect else "读不到",
+                  GEO["repairs"]))
+        try:
+            log(msg)
+        except Exception:
+            pass
+        _geo_abort("客户端窗口几何漂移（不是铺满整屏），自动摆正 %d 次仍不行，"
+                   "坐标点击会点错 —— 请把 BOSS 窗口拉满整屏后重跑"
+                   % GEO["repairs"], log)
+        return False
+    except Exception:
+        return True
+
+
+def _on(name, default="1"):
+    return str(os.environ.get(name, default)).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _allowed():
+    base = ["boss-zhipin.exe"]
+    extra = str(os.environ.get("BOSS_CLICKGUARD_ALLOW", "") or "")
+    for x in extra.replace("；", ",").replace(";", ",").split(","):
+        x = x.strip().lower()
+        if x and x not in base:
+            base.append(x)
+    return base
+
+
+def _cursor():
+    p = wintypes.POINT()
+    try:
+        _u.GetCursorPos(ctypes.byref(p))
+        return int(p.x), int(p.y)
+    except Exception:
+        return 0, 0
+
+
+def _to_pixels(x, y):
+    """SendInput 的绝对坐标是 0~65535；大于它就当屏幕像素。"""
+    if x is None or y is None:
+        return _cursor()
+    x, y = int(x), int(y)
+    sw = _u.GetSystemMetrics(0)
+    sh = _u.GetSystemMetrics(1)
+    if x > 65535 or y > 65535:
+        return int(x * sw / 65535.0), int(y * sh / 65535.0)
+    return x, y
+
+
+def _exe_at(px, py):
+    """落点最上层窗口属于哪个进程。返回 (exe 小写名, hwnd)。"""
+    try:
+        pt = wintypes.POINT(int(px), int(py))
+        hwnd = int(_u.WindowFromPoint(pt) or 0)
+        if not hwnd:
+            return "", 0
+        root = int(_u.GetAncestor(hwnd, 2) or hwnd)   # GA_ROOT
+        pid = wintypes.DWORD(0)
+        _u.GetWindowThreadProcessId(root, ctypes.byref(pid))
+        if not pid.value:
+            return "", root
+        try:
+            import psutil
+            return str(psutil.Process(pid.value).name()).lower(), root
+        except Exception:
+            return "", root
+    except Exception:
+        return "", 0
+
+
+def install(log=print):
+    try:
+        from . import win32
+    except Exception as exc:
+        log("[点击防护] 装不上（不影响跑批）：%s" % exc)
+        return False
+    if not _on("BOSS_CLICKGUARD"):
+        log("[点击防护] BOSS_CLICKGUARD=0，本次不校验落点")
+        return False
+    if getattr(win32, "_cg_installed", False):
+        return True
+
+    orig = win32._mouse_event
+    allow = _allowed()
+
+    def guard(flags, x=None, y=None, data=0):
+        try:
+            press = bool(int(flags) & (LEFTDOWN | RIGHTDOWN))
+            release = bool(int(flags) & (LEFTUP | RIGHTUP))
+        except Exception:
+            press = release = False
+        if not (press or release):
+            return orig(flags, x, y, data)
+        if release and STATE.get("swallow_up"):
+            STATE["swallow_up"] = False
+            return None
+        if not press:
+            return orig(flags, x, y, data)
+
+        px, py = _to_pixels(x, y)
+        exe, hwnd = _exe_at(px, py)
+        STATE["checked"] += 1
+        if exe in allow:
+            # 落点对，但窗口几何可能已经被改小/还原 —— 先摆正再点
+            try:
+                if not _geo_ok(hwnd, log):
+                    STATE["blocked"] += 1
+                    STATE["swallow_up"] = True
+                    STATE["last"] = "geometry@(%d,%d)" % (px, py)
+                    return None
+            except Exception:
+                pass
+            STATE["allowed"] += 1
+            STATE["swallow_up"] = False
+            return orig(flags, x, y, data)
+
+        STATE["blocked"] += 1
+        STATE["swallow_up"] = True
+        STATE["last"] = "%s@(%d,%d)" % (exe or "?", px, py)
+        n = STATE["blocked"]
+        if n <= 10 or n % 20 == 0:
+            msg = ("[点击防护] 落点 (%d,%d) 属于 %s（hwnd=%s），不是 BOSS —— "
+                   "这次不点，等它回到前台再说（累计拦 %d 次）"
+                   % (px, py, exe or "未知窗口", hwnd or "?", n))
+            for fn in (getattr(log, "warning", None),
+                       getattr(getattr(win32, "log", None), "warning", None)):
+                try:
+                    if callable(fn):
+                        fn(msg)
+                        break
+                except Exception:
+                    continue
+            else:
+                print(msg)
+        return None
+
+    guard.__name__ = "_mouse_event"
+    guard.__doc__ = getattr(orig, "__doc__", None)
+    win32._mouse_event = guard
+    win32._cg_installed = True
+    log("[点击防护] 已装：按下前先看落点属于谁，只认 %s"
+        "（累计拦几次看日志 [点击防护]；BOSS_CLICKGUARD=0 可关）"
+        "；同时每次按下前查客户端几何，没铺满整屏自动最大化（一批最多 %d 次），"
+        "摆不正就拦下这次点击并停批（BOSS_CLICKGEO=0 可关）"
+        % ("/".join(allow), GEO_MAX_REPAIR))
+    return True

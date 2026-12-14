@@ -1,0 +1,517 @@
+# -*- coding: utf-8 -*-
+"""招呼总览.pyw —— 每天的招呼数、每个岗位打了多少、最近改了什么。
+
+三个页签：
+  ① 每日打招呼：最近 14/30 天（或全部）每天的读取 / 确认 / 跳过 / 确认率
+  ② 每岗进度：每个岗位的今日、近 7 天、累计读取与确认，以及今日目标进度
+  ③ 改动事项：从 修复记录-*.md 里自动抽出来的变更条目，双击打开原文
+
+只读 logs\\greet_log.jsonl 和 config.json，不连网、不碰客户端。
+"""
+
+import collections
+import ctypes
+import glob
+import io
+import json
+import os
+import re
+import sys
+import time
+import tkinter as tk
+from datetime import date, timedelta
+from tkinter import ttk
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import ui_modern as ui
+
+LOGDIR = os.path.join(HERE, "logs")
+LEDGER = os.path.join(LOGDIR, "greet_log.jsonl")
+CONFIG = os.path.join(HERE, "config.json")
+
+BG = ui.BG
+CARD = ui.CARD
+INK = ui.INK
+MUTED = ui.MUTED
+FAINT = ui.FAINT
+ACCENT = ui.ACCENT
+GOOD = ui.GREEN
+
+WEEK = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+FIX_SKIP = ("验证清单", "回滚", "怎么回退", "实测记录", "账目", "仍然写死",
+            "未覆盖", "预期效果", "触发", "测试", "没做", "复核过", "改了 1 处")
+
+
+def load_rows(path=None):
+    rows = []
+    try:
+        fh = io.open(path or LEDGER, encoding="utf-8", errors="replace")
+    except Exception:
+        return rows
+    with fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(r, dict) and r.get("day"):
+                rows.append(r)
+    return rows
+
+
+def load_goals():
+    goals = {}
+    try:
+        cfg = json.load(io.open(CONFIG, encoding="utf-8"))
+        pp = (cfg.get("greet") or {}).get("post_profiles") or {}
+        default = int((cfg.get("greet") or {}).get("greet_count") or 0)
+        for name, v in pp.items():
+            goals[name] = int(v.get("greet_count") or default or 0)
+    except Exception:
+        pass
+    return goals
+
+
+def pct(ok, total):
+    if not total:
+        return "—"
+    return "%.1f%%" % (100.0 * ok / total)
+
+
+def summarize(rows, today=None):
+    today = today or date.today()
+    today_s = today.isoformat()
+    w_start = (today - timedelta(days=6)).isoformat()
+    by_day = collections.defaultdict(lambda: [0, 0])  # 读取, 确认
+    by_post = {}
+
+    for r in rows:
+        d = str(r.get("day") or "")
+        if len(d) < 10:
+            continue
+        ok = 1 if str(r.get("result") or "") == "ok" else 0
+        by_day[d][0] += 1
+        by_day[d][1] += ok
+        p = str(r.get("post") or "（没记岗位）")
+        st = by_post.setdefault(p, [0, 0, 0, 0, 0, 0])
+        st[4] += 1
+        st[5] += ok
+        if d >= w_start:
+            st[2] += 1
+            st[3] += ok
+        if d == today_s:
+            st[0] += 1
+            st[1] += ok
+    return by_day, by_post
+
+
+def daily_list(by_day, days, today=None):
+    """days<=0 = 从有记录的第一天到今天。"""
+    today = today or date.today()
+    if days > 0:
+        start = today - timedelta(days=days - 1)
+    else:
+        if by_day:
+            first = min(by_day)
+            try:
+                start = date(int(first[0:4]), int(first[5:7]), int(first[8:10]))
+            except Exception:
+                start = today
+        else:
+            start = today
+    out = []
+    d = start
+    while d <= today:
+        s = d.isoformat()
+        read, ok = by_day.get(s, [0, 0])
+        out.append({"date": s, "week": WEEK[d.weekday()], "read": read,
+                    "ok": ok, "skip": read - ok})
+        d += timedelta(days=1)
+    out.reverse()
+    return out
+
+
+def post_list(by_post, goals):
+    names = set(by_post) | set(goals)
+    out = []
+    for p in names:
+        t_read, t_ok, w_read, w_ok, a_read, a_ok = by_post.get(
+            p, [0, 0, 0, 0, 0, 0])
+        out.append({"post": p, "goal": goals.get(p, 0),
+                    "t_read": t_read, "t_ok": t_ok,
+                    "w_read": w_read, "w_ok": w_ok,
+                    "a_read": a_read, "a_ok": a_ok})
+    out.sort(key=lambda x: (-x["w_ok"], -x["a_ok"], x["post"]))
+    return out
+
+
+def _clean_md(s):
+    s = re.sub(r"`([^`]*)`", r"\1", s)
+    s = s.replace("**", "").replace("__", "")
+    s = re.sub(r"^\s*[-*>]\s*", "", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def load_fixes():
+    out = []
+    pat = re.compile(r"^修复记录-(\d{4})(\d{2})(\d{2})-(\d+)-(.+)\.md$")
+    for path in glob.glob(os.path.join(HERE, "修复记录-*.md")):
+        base = os.path.basename(path)
+        m = pat.match(base)
+        if not m:
+            continue
+        y, mo, dd, no, _slug = m.groups()
+        date_s = "%s-%s-%s" % (y, mo, dd)
+        try:
+            lines = io.open(path, encoding="utf-8", errors="replace").read().splitlines()
+        except Exception:
+            continue
+        cur = None
+        body = []
+        seq = 0
+
+        def flush():
+            nonlocal cur, body, seq
+            if cur is None:
+                return
+            text = " ".join(_clean_md(x) for x in body
+                            if x.strip() and not x.lstrip().startswith(("|", "```")))
+            text = re.sub(r"\s+", " ", text).strip()
+            if len(text) > 70:
+                text = text[:70] + "…"
+            seq += 1
+            out.append({"date": date_s, "no": no, "seq": seq,
+                        "event": _clean_md(cur), "summary": text,
+                        "file": base, "path": path})
+            cur, body = None, []
+
+        for line in lines:
+            if line.startswith("## "):
+                flush()
+                title = line[3:].strip()
+                if any(k in title for k in FIX_SKIP):
+                    cur = None
+                else:
+                    cur = title
+                    body = []
+            elif cur is not None:
+                body.append(line)
+        flush()
+    out.sort(key=lambda x: (x["date"], int(x["no"]), -x["seq"]), reverse=True)
+    return out
+
+
+# ---------------------------------------------------------------- 界面
+class App(object):
+    def __init__(self, root):
+        self.root = root
+        self.mtime = 0.0
+        self.rows = []
+        self.daily = []
+        self.posts = []
+        self.fixes = []
+        self.sort_state = {}
+        self._tree_cols = {}
+
+        root.title("BOSS自动打招呼 · 招呼总览")
+        self.scale = ui.prep(root, 1180, 780, 980, 560)
+        ui.apply(root, "Big.Treeview", row_h=int(32 * self.scale))
+        self._build()
+        self.refresh(force=True)
+        self.root.after(60000, self._tick)
+
+    def _build(self):
+        head = tk.Frame(self.root, bg=BG)
+        head.pack(fill="x", padx=18, pady=(16, 8))
+        tk.Label(head, text="招呼总览", bg=BG, fg=INK,
+                 font=(ui.FONT, 16, "bold")).pack(side="left")
+        tk.Label(head, text="每天打了多少 · 每岗进度 · 改了什么", bg=BG, fg=MUTED,
+                 font=(ui.FONT, 9)).pack(side="left", padx=(10, 0), pady=(5, 0))
+        self.lbl_src = tk.Label(head, text="", bg=BG, fg=MUTED,
+                                font=(ui.FONT, 9))
+        self.lbl_src.pack(side="right")
+
+        cards = tk.Frame(self.root, bg=BG)
+        cards.pack(fill="x", padx=18, pady=(0, 12))
+        specs = (("today_read", "今日读取", INK), ("today_ok", "今日确认", GOOD),
+                 ("today_skip", "今日跳过", INK), ("today_rate", "今日确认率", INK),
+                 ("all_ok", "累计确认", INK))
+        self.cards = {}
+        for i, (key, cap, color) in enumerate(specs):
+            box, val = ui.stat_card(cards, cap, color,
+                                    accent=GOOD if color == GOOD else ACCENT)
+            box.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 10, 0))
+            self.cards[key] = val
+        for i in range(len(specs)):
+            cards.grid_columnconfigure(i, weight=1)
+
+        self.nb = ui.Tabs(self.root)
+        self.nb.pack(fill="both", expand=True, padx=18, pady=(0, 8))
+
+        self.var_day_range = tk.IntVar(value=30)
+        self.var_fix_days = tk.IntVar(value=7)
+
+        self.tab_day, self.tree_day = self._make_tab(
+            "每日打招呼",
+            (("date", "日期", 140, "w"), ("week", "星期", 70, "center"),
+             ("read", "读取", 110, "center"), ("ok", "确认", 110, "center"),
+             ("skip", "跳过", 110, "center"), ("rate", "确认率", 110, "center")),
+            self._day_toolbar, stretch="rate")
+        self.tab_post, self.tree_post = self._make_tab(
+            "每岗进度",
+            (("post", "岗位", 460, "w"), ("goal", "目标", 46, "center"),
+             ("t_ok", "今确认", 70, "center"), ("t_read", "今读取", 70, "center"),
+             ("w_ok", "7天确认", 76, "center"), ("w_read", "7天读取", 76, "center"),
+             ("w_rate", "7天率", 64, "center"),
+             ("a_ok", "总确认", 76, "center"), ("a_read", "总读取", 76, "center")),
+            self._post_toolbar, stretch="post")
+        self.tab_fix, self.tree_fix = self._make_tab(
+            "改动事项",
+            (("date", "日期", 110, "w"), ("no", "编号", 50, "center"),
+             ("event", "改动事项", 420, "w"),
+             ("summary", "摘要", 440, "w")),
+            self._fix_toolbar, stretch="summary")
+
+        self.tree_fix.bind("<Double-1>", self.open_fix)
+        # 「今天」那行淡蓝底，一眼找到
+        self.tree_day.tag_configure("today", background="#eef2ff")
+
+        foot = tk.Frame(self.root, bg=BG)
+        foot.pack(fill="x", padx=18, pady=(0, 14))
+        self.lbl_status = tk.Label(foot, text="", bg=BG, fg=MUTED,
+                                   font=(ui.FONT, 9))
+        self.lbl_status.pack(side="left")
+        ui.Flat(foot, "关闭", self.root.destroy, "soft").pack(side="right")
+        ui.Flat(foot, "刷新", lambda: self.refresh(force=True), "primary",
+                bold=True).pack(side="right", padx=8)
+        ui.Flat(foot, "打开周报", lambda: self.open_report("周报"),
+                "ghost").pack(side="right")
+        ui.Flat(foot, "打开日报", lambda: self.open_report("日报"),
+                "ghost").pack(side="right", padx=8)
+
+    def _day_toolbar(self, bar):
+        self.seg_day = ui.Segmented(
+            bar, (("近 14 天", 14), ("近 30 天", 30), ("全部", 0)),
+            int(self.var_day_range.get()),
+            change=lambda v: (self.var_day_range.set(v), self.render_daily()),
+            leading="范围")
+        self.seg_day.pack(side="left")
+        self.lbl_day_n = tk.Label(bar, text="", bg=CARD, fg=MUTED,
+                                  font=(ui.FONT, 9))
+        self.lbl_day_n.pack(side="right")
+
+    def _post_toolbar(self, bar):
+        tk.Label(bar, text="今日确认 / 7 天 / 累计；点表头排序", bg=CARD, fg=FAINT,
+                 font=(ui.FONT, 9)).pack(side="left")
+        self.lbl_post_n = tk.Label(bar, text="", bg=CARD, fg=MUTED,
+                                   font=(ui.FONT, 9))
+        self.lbl_post_n.pack(side="right")
+
+    def _fix_toolbar(self, bar):
+        self.seg_fix = ui.Segmented(
+            bar, (("今天", 1), ("近 7 天", 7), ("全部", 0)),
+            int(self.var_fix_days.get()),
+            change=lambda v: (self.var_fix_days.set(v), self.render_fixes()),
+            leading="范围")
+        self.seg_fix.pack(side="left")
+        self.lbl_fix_n = tk.Label(bar, text="", bg=CARD, fg=MUTED,
+                                  font=(ui.FONT, 9))
+        self.lbl_fix_n.pack(side="right")
+        tk.Label(bar, text="双击一行打开原文", bg=CARD, fg=FAINT,
+                 font=(ui.FONT, 9)).pack(side="right", padx=12)
+
+    def _make_tab(self, title, cols, toolbar=None, stretch=None):
+        tab = self.nb.add(title)
+        if toolbar is not None:
+            bar = tk.Frame(tab, bg=CARD)
+            bar.pack(fill="x", padx=14, pady=(12, 2))
+            toolbar(bar)
+        wrap = tk.Frame(tab, bg=CARD)
+        wrap.pack(fill="both", expand=True, padx=8, pady=(2, 8))
+        tree = ui.make_tree(wrap, cols, "Big.Treeview", self.scale,
+                            stretch_col=stretch)
+        self._tree_cols[title] = cols
+        for key, _h, _w, _a in cols:
+            tree.heading(key, command=lambda k=key: self.sort_by(k))
+        vs = ui.scrollbar(wrap, tree, self.scale)
+        tree.pack(side="left", fill="both", expand=True)
+        vs.pack(side="right", fill="y")
+        return tab, tree
+
+    # ---------------- 数据刷新 ----------------
+    def refresh(self, force=False):
+        try:
+            mt = os.path.getmtime(LEDGER)
+        except Exception:
+            mt = 0.0
+        if not force and mt == self.mtime:
+            return
+        self.mtime = mt
+        self.rows = load_rows()
+        goals = load_goals()
+        by_day, by_post = summarize(self.rows)
+        self.by_day, self.by_post, self.goals = by_day, by_post, goals
+        self.posts = post_list(by_post, goals)
+        self.fixes = load_fixes()
+
+        today = date.today().isoformat()
+        tr, to = by_day.get(today, [0, 0])
+        all_ok = sum(v[1] for v in by_day.values())
+        self.cards["today_read"].config(text=str(tr))
+        self.cards["today_ok"].config(text=str(to), fg=GOOD)
+        self.cards["today_skip"].config(text=str(tr - to))
+        self.cards["today_rate"].config(text=pct(to, tr))
+        self.cards["all_ok"].config(text=str(all_ok))
+        self.lbl_src.config(text="账本 %d 条 · %s" % (
+            len(self.rows), time.strftime("%H:%M:%S", time.localtime(mt or time.time()))))
+
+        self.render_daily()
+        self.render_posts()
+        self.render_fixes()
+        self.set_status("已刷新：%d 天有记录，%d 个岗位，改动记录共 %d 条" % (
+            len([1 for v in by_day.values() if v[0]]), len(by_post), len(self.fixes)))
+
+    def _fill(self, tree, rows, cols, keymap, tagfn=None):
+        sel = tree.selection()
+        keep = sel[0] if sel else None
+        for iid in tree.get_children():
+            tree.delete(iid)
+        for i, item in enumerate(rows):
+            vals = keymap(item)
+            iid = str(i)
+            # 特殊行（如「今天」）放前面：Tk 里第一个 tag 定背景
+            tags = tuple(tagfn(item)) if tagfn else ()
+            if i % 2:
+                tags = tags + ("odd",)
+            tree.insert("", "end", iid=iid, values=vals, tags=tags)
+            if iid == keep:
+                tree.selection_set(iid)
+
+    def render_daily(self):
+        days = int(self.var_day_range.get())
+        rows = daily_list(self.by_day, days)
+        if hasattr(self, "lbl_day_n"):
+            self.lbl_day_n.config(text="共 %d 天" % len(rows))
+        key = "daily"
+        if self.sort_state.get(key):
+            col, rev = self.sort_state[key]
+            if col == "rate":
+                rows = sorted(rows, key=lambda x: (
+                    x["ok"] / x["read"] if x["read"] else -1), reverse=rev)
+            else:
+                rows = sorted(rows, key=lambda x: x.get(col, ""), reverse=rev)
+        today_s = date.today().isoformat()
+        self._fill(self.tree_day, rows, None, lambda x: (
+            " " + x["date"], " " + x["week"], x["read"], x["ok"], x["skip"],
+            pct(x["ok"], x["read"])),
+            tagfn=lambda x: ("today",) if x["date"] == today_s else ())
+
+    def render_posts(self):
+        rows = self.posts
+        key = "posts"
+        if self.sort_state.get(key):
+            col, rev = self.sort_state[key]
+            if col == "w_rate":
+                rows = sorted(rows, key=lambda x: (
+                    x["w_ok"] / x["w_read"] if x["w_read"] else -1), reverse=rev)
+            else:
+                rows = sorted(rows, key=lambda x: x.get(col, 0), reverse=rev)
+        self._fill(self.tree_post, rows, None, lambda x: (
+            " " + x["post"], x["goal"] or "—", x["t_ok"], x["t_read"],
+            x["w_ok"], x["w_read"], pct(x["w_ok"], x["w_read"]),
+            x["a_ok"], x["a_read"]))
+
+    def render_fixes(self):
+        days = int(self.var_fix_days.get())
+        rows = self.fixes
+        if days > 0:
+            lo = (date.today() - timedelta(days=days - 1)).isoformat()
+            rows = [x for x in rows if x["date"] >= lo]
+        if hasattr(self, "lbl_fix_n"):
+            self.lbl_fix_n.config(text="共 %d 条" % len(rows))
+        key = "fixes"
+        if self.sort_state.get(key):
+            col, rev = self.sort_state[key]
+            rows = sorted(rows, key=lambda x: x.get(col, ""), reverse=rev)
+        self._fix_rows = rows
+        self._fill(self.tree_fix, rows, None, lambda x: (
+            " " + x["date"], " " + x["no"], " " + x["event"],
+            " ｜ " + x["summary"]))
+
+    def sort_by(self, col):
+        tab = self.nb.index()
+        key = ("daily", "posts", "fixes")[tab]
+        cur = self.sort_state.get(key)
+        if cur and cur[0] == col:
+            rev = not cur[1]
+        else:
+            # 数字列第一次点按倒序（大的在前），文字列按正序
+            rev = col not in ("date", "week", "post", "event", "summary", "no")
+        self.sort_state[key] = (col, rev)
+        self._mark_sort(col, rev)
+        if key == "daily":
+            self.render_daily()
+        elif key == "posts":
+            self.render_posts()
+        else:
+            self.render_fixes()
+
+    def _mark_sort(self, col, rev):
+        title = self.nb.current
+        tree = {"每日打招呼": self.tree_day, "每岗进度": self.tree_post,
+                "改动事项": self.tree_fix}.get(title)
+        if tree is None:
+            return
+        for k, head, _w, _a in self._tree_cols.get(title, []):
+            arrow = (" ↓" if rev else " ↑") if k == col else ""
+            tree.heading(k, text=head + arrow)
+
+    def open_fix(self, _evt=None):
+        sel = self.tree_fix.selection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        rows = getattr(self, "_fix_rows", self.fixes)
+        if 0 <= idx < len(rows):
+            try:
+                os.startfile(rows[idx]["path"])
+            except Exception as exc:
+                self.set_status("打不开：%s" % exc, "#b00020")
+
+    def open_report(self, which):
+        pat = os.path.join(LOGDIR, "招呼%s-*.md" % which)
+        fs = sorted(glob.glob(pat))
+        if not fs:
+            self.set_status("没找到%s（还没生成？）" % which, "#8a6d00")
+            return
+        try:
+            os.startfile(fs[-1])
+            self.set_status("已打开 " + os.path.basename(fs[-1]))
+        except Exception as exc:
+            self.set_status("打不开：%s" % exc, "#b00020")
+
+    def set_status(self, text, color=MUTED):
+        self.lbl_status.config(text=text, fg=color)
+
+    def _tick(self):
+        try:
+            self.refresh()
+        finally:
+            self.root.after(60000, self._tick)
+
+
+def main():
+    ui.enable_dpi()
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

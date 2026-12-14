@@ -1,0 +1,150 @@
+# -*- coding: utf-8 -*-
+"""renderfix.py —— 合成渲染（D3D）客户端上的渲染子窗发现（2026-12-13）。
+
+现场
+----
+2026-12-13 实机（Chromium 新窗口架构，2K/150%）：
+
+  · 可见主窗 hwnd=1051898 `Chrome_WidgetWin_0`，客户区 2560x1540；
+    底下**只剩** `Intermediate D3D Window`，没有 `Chrome_RenderWidgetHostHWND`；
+  · 活树在渲染子窗 hwnd=1967912（755 节点，含「推荐牛人」Document 和整个筛选
+    抽屉）上，父窗口是 hwnd=6817320（0x0 隐藏顶层窗）—— Chromium 合成渲染；
+  · 冻结的 `filter_ui.renderer()`（反汇编核对）只在主窗下 EnumChildWindows
+    找 `Chrome_RenderWidgetHostHWND*`，找不到就
+    `raise RuntimeError('没找到 Chromium 渲染子窗口')`；
+  · 于是 `filter_ui.click()` 默认拿 renderer() 当目标 → 每一击都抛
+    「没找到 Chromium 渲染子窗口」，年龄/专业/确定全部点不动；
+  · 但 UIA 坐标与渲染子窗客户区 1:1（实测 2561x1541 vs 2561x1541），
+    PostMessage 点击坐标**不需要任何缩放**。
+
+这个补丁做什么
+--------------
+  · 只给 `filter_ui.renderer` 加一条兜底：原函数抛异常时，按
+    `rootfind.resolve()` 认出的活根（合成渲染子窗）返回 hwnd；
+  · 原函数能返回时**一个字节都不改**（老客户端、正常挂在主窗下的客户端不受影响）；
+  · 返回前校验：窗口还在、类名还是 `Chrome_RenderWidgetHostHWND`；
+  · 不动冻结 pyc、不改 uia.find_window、不点击、不动窗口、不抢前台、不重开客户端。
+
+闸门与回滚
+----------
+  · `BOSS_RENDERFIX=0` 整个不装；删 `bootstrap.PATCHES` 里的 "renderfix" 同效。
+"""
+import ctypes
+from ctypes import wintypes
+
+from . import patchutil as pu
+
+RENDER_PREFIX = "Chrome_RenderWidgetHostHWND"
+
+STATE = {
+    "calls": 0,
+    "orig_ok": 0,
+    "fallback": 0,
+    "miss": 0,
+    "hwnd": 0,
+    "said": 0,
+}
+
+_LOG = [None]
+
+
+def _say(msg, *a):
+    pu.say(_LOG[0], msg, *a)
+
+
+def _on(name, default=True):
+    return pu.env_on(name, default)
+
+
+def _u32():
+    return ctypes.WinDLL("user32", use_last_error=True)
+
+
+def _cls(h):
+    try:
+        b = ctypes.create_unicode_buffer(256)
+        _u32().GetClassNameW(wintypes.HWND(int(h)), b, 256)
+        return b.value
+    except Exception:
+        return ""
+
+
+def _alive(h):
+    try:
+        return bool(_u32().IsWindow(wintypes.HWND(int(h))))
+    except Exception:
+        return False
+
+
+def _kid(main):
+    """活根 hwnd：先问 rootfind（合成渲染已被它判成 child），再自己扫。"""
+    try:
+        from . import rootfind as rf
+        info = rf.resolve(main)
+        if info.get("how") in ("main", "child"):
+            k = int(info.get("hwnd") or 0)
+            if k and k != int(main or 0) and _alive(k):
+                return k
+    except Exception:
+        pass
+    return 0
+
+
+def _wrap_renderer(fu, log):
+    orig = getattr(fu, "renderer", None)
+    if not callable(orig) or getattr(orig, "_renderfix", False):
+        return False
+
+    def renderer(*a, **kw):
+        STATE["calls"] += 1
+        try:
+            h = orig(*a, **kw)
+            STATE["orig_ok"] += 1
+            return h
+        except Exception as exc:
+            main = a[0] if a else kw.get("main")
+            if not main:
+                try:
+                    main = fu.find_main()
+                except Exception:
+                    main = 0
+            k = _kid(main)
+            if not k or not _alive(k) or not _cls(k).startswith(RENDER_PREFIX):
+                STATE["miss"] += 1
+                raise
+            STATE["fallback"] += 1
+            STATE["hwnd"] = int(k)
+            if STATE["said"] < 3:
+                STATE["said"] += 1
+                _say("[渲染窗] 主窗下没有 Chrome_RenderWidgetHostHWND（合成渲染），"
+                     "renderer() 改用同进程渲染子窗 hwnd=%s（客户区与主窗一致，"
+                     "UIA 坐标 1:1，点击坐标不缩放）；原异常：%r"
+                     % (k, exc))
+            return int(k)
+
+    renderer.__name__ = getattr(orig, "__name__", "renderer")
+    renderer.__doc__ = getattr(orig, "__doc__", None)
+    renderer._renderfix = True
+    fu.renderer = renderer
+    return True
+
+
+def install(log=None):
+    _LOG[0] = log
+    if not _on("BOSS_RENDERFIX", True):
+        _say("[渲染窗] BOSS_RENDERFIX=0，不装")
+        return False
+    try:
+        from . import filter_ui as fu
+    except Exception as exc:
+        _say("[渲染窗] filter_ui 导入失败，不装：%r" % (exc,))
+        return False
+    if getattr(fu, "_renderfix", False):
+        return False
+    if not _wrap_renderer(fu, log):
+        return False
+    fu._renderfix = True
+    _say("[渲染窗] 已装：filter_ui.renderer —— 原函数找不到渲染子窗时改用 "
+         "rootfind 认出的合成渲染子窗（只读；不点界面、不动窗口、不抢前台、"
+         "不重开客户端）。BOSS_RENDERFIX=0 可关。")
+    return True

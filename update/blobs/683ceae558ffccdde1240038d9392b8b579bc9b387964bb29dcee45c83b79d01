@@ -1,0 +1,1523 @@
+# -*- coding: utf-8 -*-
+"""treeguard.py —— 补丁：读界面之前先确认「树是活的」；树死了先救，救不回来就响亮停下。
+
+现场（2026-12-06 本机实测，不是猜的）
+------------------------------------
+BOSS 客户端（手动启动，主进程命令行就是 `"…\\boss-zhipin.exe"`，**没有**
+`--force-renderer-accessibility`）的 UIA 树会**整棵塌掉**：
+
+    后代节点 7 个（5 层空 Pane，停在 Intermediate D3D Window）
+    Document 0 个 / Text 0 个 / Hyperlink 0 个 / Button 0 个
+    login_state() = 'unknown'   greet_buttons() = 0   find_all(任何类型) = []
+
+塌掉之后连着四个探测进程（跨好几分钟）都读不到。
+
+**已经实测过的「抬窗口」救法全部无效**（真死树上逐条试，每条都复测）：
+
+| 试过的 | 结果 |
+| --- | --- |
+| `SW_RESTORE`（最小化→还原） | 5.18 秒后仍是 7 节点 |
+| `SetWindowPos(HWND_TOP)` / `HWND_TOPMOST` / `HWND_NOTOPMOST` | 仍是 7 节点 |
+| `SetForegroundWindow` | 仍是 7 节点 |
+| `boss_greet.wake_a11y` | 仍是 7 节点 |
+| 改尺寸 1280x900 / 1920x1080 | 仍是 6~7 节点 |
+| 取消最大化 → 再最大化 | 仍是 7 节点 |
+
+（早期笔记里写的「拿到前台 0.2 秒恢复 724 节点」是**另一台机器/另一种状态**，
+在本机这次真死树上不成立，2026-12-06 实测后已作废。）
+
+**真正的根因和真正的修法（本机实测出来了）**
+------------------------------------------------
+树没死 —— 是**主窗口 `Chrome_WidgetWin_0` 的 UIA 树丢了通往渲染子窗口的那条边**。
+主窗口下面挂着一个 `Chrome_RenderWidgetHostHWND` 子窗口（hwnd 实测 13112026，
+`IsWindowVisible=False`，rect 与主窗口一致），**它自己的 UIA 树完全是活的**：
+
+    子根：716 个后代节点、有 Document、name='BOSS直聘'
+    greet_buttons → 4   screen_cards → 5   card_items → 27
+    login_state → logged_in   current_post_name → 'QE成品工程师 _ 深圳 14-18K'
+    左导航 8 个 Hyperlink，y 中心 300/369/…/783（与主根**完全一致**）
+
+而且两个根上元素的 rect 一模一样（导航 `(10,268,173,332)` 两边相同），
+所以**换根不影响任何坐标计算**。
+
+所以这个补丁的第一救法是：**主根塌了就换到渲染子窗口当根继续读**，
+代价约 0.2~0.4 秒，不动窗口、不抢前台、不点界面、不重开客户端。
+抬窗口那套阶梯保留，但只是换根也失败之后的兜底（实测对真死树无用）。
+
+**触发源本机无法复现**，下面这些都实测过、**都不塌**：
+
+| 试过的 | 做法 | 结果 |
+| --- | --- | --- |
+| 改窗口尺寸 | 1920/1400/1280 反复 ShowWindow+SetWindowPos | 724/723/623/623 全活 |
+| 重查询 | 连续 10 轮整树 find_all + 逐个读 rect | 全活 |
+| 失焦 | 任务栏抢前台 3 轮 × 12 秒 | 全活 |
+| 被遮挡 | ZCode `HWND_TOPMOST` 盖满，`WindowFromPoint` 确认真遮挡 | 30.6 秒全活 |
+| 客户端断开 | 所有 UIA 客户端退出 20 秒 → 真遮挡 → 新进程重连 | 全活 |
+
+所以触发源是客户端自身的事件（渲染进程 / 页面态），本机造不出来。
+**但故障形态是确定的，而且这才是要修的东西**：
+
+    树一死 → 程序读到的是「空世界」→ 冻结流程把它当成
+    「列表没人 / 找不到页面 / 没登录」
+    → 一路滚 30 次、报「连续滚动 30 次仍无新人」、或者进重启阶梯
+    → 日志里零解释。操作者看到的就是「卡在主页」「重启之后找不到打招呼页面」
+      「数量对不上」。
+
+现有 `treealive.ensure()` 的救法是：`wake_a11y`（实测无效）→ 带参数重开整个
+客户端（最坏 90 秒、可能要重新登录、每批最多 2 次）。它**跳过了最便宜的两步**：
+换根（实测 0.2~0.4 秒、零风险）和抬窗口。
+
+**第二个缺陷：树会「冻结」成快照（2026-12-06 实测，比死树更危险）**
+----------------------------------------------------------------------
+死树会报错，冻结树**不会** —— 它读出来的每个 rect 都是「看着合理的错数据」，
+点出去就点错人。这正是「打招呼数量对不上」「卡在某个奇怪的地方」的来源。
+
+实测现象（`_live_roots` / `_live_freeze` / `_live_rebuild` / `_live_refresh2`）：
+
+    树是**整份旧快照**：几何停在旧布局，**永不跟窗口尺寸**。
+    2560→1200 二十档宽度下 Document 恒 (0,45,2559,1539)、Text 恒 630、
+    左导航恒 8 颗 —— 树比窗口还大，物理上不可能，只能是旧快照。
+    重建之后也一样：1600 新鲜 → 改 1280 立刻又硬冻结。
+
+**主修法：把窗口摆回「树生成时的客户区尺寸」**（`_live_snapback` 实机 14/0）
+
+    树的几何**只在窗口尺寸变化时失配**；窗口一旦回到树生成时的尺寸，树的每个 rect
+    立刻重新对上。实测 **0.61 秒**恢复，节点/Text 与基准完全一致（718/630）、
+    左导航 8 颗名字齐全、`pick_left_nav(('消息',))` 命中。
+    硬冻结（窗口比树小）和软冻结（窗口比树大）都成立。
+    **不用拆渲染子窗口、不会把子窗口弄丢、没有 2~6 秒代价。**
+    树原生尺寸怎么来：Document#0（`BOSS直聘`）永远铺满视口，它客户区相对的右/底
+    就是树生成时的视口尺寸（实测 2582 窗口里 (2581,1561)、1280 窗口里 (1279,898)）。
+
+**兜底：最小化 → 还原 + 1 像素抖动**（实测**时灵时不灵**，`_live_fresh` 失败过一次）
+
+**八种便宜动作全部无效**（每条都复测）：
+
+| 试过的 | 结果 |
+| --- | --- |
+| 什么都不做（等 20 秒） | 树不动 |
+| `RedrawWindow`（主窗 / 渲染子窗，全量） | 树不动 |
+| `InvalidateRect` + `UpdateWindow` | 树不动 |
+| `SWP_FRAMECHANGED` | 树不动 |
+| 置顶 → 取消置顶 | 树不动 |
+| 主窗口 / 渲染子窗 1 像素抖动（最大化态） | 树不动 |
+| 再次 `SW_MAXIMIZE` / 最大化下 `SetWindowPos` | 树不动 |
+| 隐藏 → 显示 | 树不动 |
+| **最小化 → 还原** | 能让树按新尺寸重建，但踩三个坑且不稳定 |
+
+**最小化→还原的三个坑**（都实测踩过）：
+
+1. 拆掉之后 **`SW_MAXIMIZE` 唤不回渲染子窗口**（15 秒两次都「渲染子窗不存在」），
+   必须有一次**真正的** `SetWindowPos` 尺寸变化（1 像素抖动就够）它才回来；
+2. **同 rect 的 `SetWindowPos` 是空操作**（不产生 WM_SIZE），实测 30.1 秒
+   渲染子窗都没回来。抖动必须真的改尺寸；
+3. 树是**拆的那一刻**的窗口尺寸生成的。所以必须 **先摆到目标尺寸 → 再最小化 →
+   再还原 → 再抖动**。反过来（先拆再改尺寸）实测 3 次全部失败。
+   而且即使顺序对，`_live_fresh` 实测也失败过一次（28.86 秒后树仍冻结）——
+   所以它只当兜底，主修法是「摆回原生尺寸」。
+
+**判据**（`fresh_el`）：**必须存在一个 Document，它的客户区相对右/底边对上
+`GetClientRect` 的宽/高（±8 像素）**。
+· 活树 Document#0（name='BOSS直聘'）永远铺满视口：2560 时右 2560/底 1540；
+  1280 时右 1279/底 898。
+· 页面在窄窗口会**横向溢出**（1280 客户区里 `推荐牛人` 那个 Document 右边缘
+  实测 1561），所以**不能**要求「所有 Document 都在窗内」，只能要求「有一个铺满」。
+· 读不到一律 `unknown`（fail-open，绝不把活树判成冻结）。
+· 代价：先 `find("Document")`（实测 0.005 秒）—— 它就是铺满视口的那个，对上直接
+  判 fresh；只有它对不上才升级到 `find_all("Document")`（实测 0.181 秒）。
+  早期版本无条件 `find_all`，把探针拖到 210 毫秒/次，已改。
+
+**冻结时读法一律返回空**（`_EMPTY`），同时 `STATE["dead"]` 置位，让
+`guard_runner` 在下一个挂点升级/停批 —— 绝不拿旧坐标去点人。
+
+**跑批过程中任何尺寸变化都会让树再次冻结**（程序自己不再改尺寸）。
+
+这个补丁做什么（只读 + 只动窗口层级；不点界面、不杀进程）
+----------------------------------------------------------
+1. **探针**：`win.find("Document")`（实测 0.003~0.006 秒）判活；没有 Document 时再用
+   `uia.count_descendants` 确认（`< 60` 判死，与 treealive 同一阈值）。结果按
+   `DOC_TTL` 缓存，连环读不会重复扫。
+2. **换根（第一救法）**：主根判死后枚举主窗口的 `Chrome_RenderWidgetHostHWND`
+   子窗口，挑「有 Document 且节点最多」的那个当根。`probe()` 认它为活，
+   `BossLocator.window()` 在主根死的时候**改返子根**（主根活着时**一律不换**，
+   正常情况下行为零变化）。结果按 `CHILD_TTL` 缓存。
+3. **树死时的便宜阶梯**（换根也失败才走；每一步都复测；全程不动鼠标键盘、
+   不点任何按钮）：
+   a) 窗口最小化 → `ShowWindow(SW_RESTORE)`
+   b) `SetWindowPos(HWND_TOP)`（**不抢焦点**）→ 复测
+   c) 上面不够就 `HWND_TOPMOST` → 复测；活了先试着取消置顶，取消后还活就保持取消，
+      又死了才保留置顶并**大声说明**（因为那说明有别的窗口一直压着 BOSS）
+   d) 客户端**没带** `--force-renderer-accessibility` 时才 `SetForegroundWindow`
+      —— 带标志的客户端按 `quiet.py` 的约定不抢前台，只记日志
+   e) `boss_greet.wake_a11y` → 复测（实测无效，但便宜，留着）
+4. **救不回来**：绝不把空结果当「没人」。记 error、把真因写进日志、置
+   `STATE["dead"]`；升级（带参数重开客户端）交给 `treealive.ensure()`，
+   由 runner 挂点在安全边界上做，仍然死就 `_risk_abort(真因)`，一批只停一次。
+   **完整阶梯实测一次要 6.8 秒**（真窗口、真 Win32 调用），所以读前守卫带指数退避
+   （3 → 6 → 12 … 上限 60 秒，**从阶梯结束算起**）且一批最多跑 `MAX_LADDER=3` 次，
+   之后只告警、不再抬窗口，等 runner 边界升级 —— 否则「树死」会表现成「程序卡住」。
+5. **挂点**
+   · `BossLocator.window` —— 主根死时改返渲染子根（唯一会改返回值的一层）。
+   · `BossLocator.greet_buttons / screen_cards / login_state / card_items / post_items`
+     —— 读之前先探；树死就先救，**救回来再读**（读到的才是真结果）。
+   · `GreetRunner._run_all`（开批先探一次）/ `_wait_list_ready` / `_unstick_empty_list`
+     / `_greet_one_post` / `prepare` —— 发现 `STATE["dead"]` 就升级 + 停批。
+6. **新鲜度 + 刷新**（见上面「树会冻结成快照」一节）：读前判几何对不对得上客户区；
+   对不上就 `rescue_fresh()`（摆目标尺寸 → 最小化 → 还原 → 1 像素抖动 → 等不再冻结）。
+   冷却 `REFRESH_GAP` 内**阻塞等待**而不是返回空 —— 返回空会被 runner 当成
+   「列表没人」这种假结论。连续失败 `MAX_REFRESH` 次才收手交给升级。
+
+闸门
+----
+· 锁屏 / 暂停 / dry_run / 已中止：一律不动手，只记日志。
+  读前守卫挂在 BossLocator 上、自己没有 runner，靠 `CURRENT_RUNNER`（`GreetRunner.__init__`
+  捕获 + 每个 runner 挂点刷新）拿闸门状态；**锁屏这一条即使没有 runner 也照守**。
+  **换根是纯读，不受闸门限制** —— 锁屏/暂停时也照样换（否则暂停期间的读全是空的）。
+  **刷新要动窗口，受闸门限制** —— 演练/暂停/锁屏时只报「读到冻结的树」不动窗口。
+· 不点界面、不点筛选、不点打招呼、不碰词表/阈值/次数/节奏。
+· 不杀进程、不自己重开客户端（重开只由 treealive 走字节码自己的 `launch_client`）。
+· **拿不到 hwnd / 拿不到窗口元素 / 数不出节点：一律当「活着」，绝不误判成死。**
+  **新鲜度同理：读不到几何一律 `unknown`（不判冻结），绝不误判。**
+
+回滚
+----
+`bootstrap.PATCHES` 删 "treeguard"；或
+`BOSS_TREEGUARD=0`（整个不装）；`BOSS_TREEGUARD_CHILD=0`（不换根，回到老行为）；
+`BOSS_TREEGUARD_RAISE=0`（只告警、不抬窗口）；
+`BOSS_TREEGUARD_FG=0`（不抢前台）；`BOSS_TREEGUARD_ABORT=0`（救不回来只告警不停批）；
+`BOSS_TREEGUARD_ESCALATE=0`（不交给 treealive 升级）；
+`BOSS_TREEGUARD_FRESH=0`（不判新鲜度，回到「只判活不活」的老行为）；
+`BOSS_TREEGUARD_REFRESH=0`（判出冻结但**不动窗口**，只把读置空并停批）。
+"""
+import ctypes
+import time
+
+from . import patchutil as pu
+
+MIN_NODES = 60        # 与 treealive 同一阈值：正常页面 174~6318，裸/塌掉只有 6~7
+A11Y_FLAG = "--force-renderer-accessibility"
+RENDER_CLASSES = ("Chrome_RenderWidgetHostHWND",)   # 渲染子窗口的类名
+CHILD_TTL = 2.0       # 换根结果的缓存秒数
+DOC_TTL = 0.4         # 探针结果缓存秒数（连环读不重复扫）
+FRESH_TOL = 8         # 新鲜度判据容差（像素）
+FRESH_TTL = 0.5       # 新鲜度结论缓存秒数
+MAX_REFRESH = 2       # **连续**刷新失败上限（成功一次就清零，否则长批只能救两次）
+REFRESH_GAP = 8.0     # 两次刷新之间的冷却（刷新要动窗口，不能刷屏）
+REFRESH_WAIT = 25.0   # 刷新后等树不再冻结的上限（实测 1.9 秒）
+POLL = 0.15           # 复测间隔
+RAISE_WAIT = 1.5      # 抬窗口后等树重建的上限（实测 0.2 秒就够，留 7 倍余量）
+UNTOP_WAIT = 0.8      # 取消置顶后复测的上限
+FG_WAIT = 2.0         # 抢前台后等树重建的上限
+WAKE_WAIT = 1.0       # wake_a11y 后等一下
+TRY_GAP = 3.0         # 两次完整阶梯之间的冷却（别把阶梯变成刷屏）
+TRY_GAP_MAX = 60.0    # 指数退避的上限
+MAX_LADDER = 3        # 一批里最多跑几次完整阶梯（实测一次 6.8 秒，不能无限刷）
+MAX_ABORT = 1         # 一批只停一次
+
+HWND_TOP = 0
+HWND_TOPMOST = -1
+HWND_NOTOPMOST = -2
+SW_RESTORE = 9
+SWP_NOMOVE = 0x0002
+SWP_NOSIZE = 0x0001
+SWP_SHOWWINDOW = 0x0040
+SWP_NOACTIVATE = 0x0010
+
+STATE = {
+    "probes": 0, "alive": 0, "dead": 0, "doc_miss": 0,
+    "rescues": 0, "raised": 0, "topmost": 0, "foreground": 0, "woke": 0,
+    "recovered": 0, "unrecovered": 0, "escalated": 0, "aborted": 0,
+    "skipped": 0, "probe_ms": 0.0, "probe_n": 0,
+    "last_probe": 0.0, "last_alive": True, "last_nodes": -1, "last_why": "",
+    "last_try": 0.0, "last_end": 0.0, "dead": False, "dead_since": 0.0,
+    "said": 0,
+    "gated_said": 0, "captured": 0, "ladder": 0, "capped": 0,
+    "topmost_kept": False,
+    # 换根（主根塌了 → 改读渲染子窗口）
+    "main_dead": False, "child_scans": 0, "child_hits": 0, "child_roots": 0,
+    "child_hwnd": 0, "child_nodes": -1, "root_chk": 0.0,
+    # 树冻结（内容+几何都停在旧布局，读出来是「看着合理的错数据」）
+    "frozen": False, "fresh_chk": 0, "fresh_ok": 0, "stale": 0,
+    "stale_hard": 0, "stale_soft": 0, "fresh_unknown": 0,
+    "last_fresh": 0.0, "last_fresh_state": "unknown", "last_fresh_why": "",
+    "refresh": 0, "refresh_ok": 0, "refresh_fail": 0, "last_refresh": 0.0,
+    "refresh_capped": 0, "refresh_said": 0, "refresh_fail_streak": 0,
+    "refresh_waited": 0.0,
+    "snap_ok": 0, "snap_fail": 0, "rebuild_ok": 0, "rebuild_fail": 0,
+}
+
+# 换根结果缓存：{"hwnd": 主窗口, "kid": 子窗口句柄, "el": 元素, "t": 时间, "nodes": n}
+_CHILD = {"hwnd": 0, "kid": 0, "el": None, "t": 0.0, "nodes": -1}
+
+
+def _on(name, default="1"):
+    return pu.env_on(name, default != "0")
+
+
+def _say(log, msg, *a):
+    pu.say(log, msg, *a)
+
+
+def _u32():
+    from . import w32u
+    u = w32u.u32()
+    try:
+        u.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        u.SetForegroundWindow.restype = ctypes.c_void_p
+    except Exception:
+        pass
+    try:
+        u.ClientToScreen.argtypes = [ctypes.c_void_p,
+                                     ctypes.POINTER(w32u.POINT)]
+        u.ClientToScreen.restype = ctypes.c_bool
+    except Exception:
+        pass
+    return u
+
+
+# --------------------------------------------------------------- 新鲜度
+def _client_geo(hwnd):
+    """(客户区宽, 客户区高, 客户区原点的屏幕坐标)。读不到返回 None。"""
+    try:
+        from . import w32u
+        h = int(hwnd or 0)
+        if not h:
+            return None
+        u = _u32()
+        r = w32u.RECT()
+        if not u.GetClientRect(ctypes.c_void_p(h), ctypes.byref(r)):
+            return None
+        p = w32u.POINT(0, 0)
+        if not u.ClientToScreen(ctypes.c_void_p(h), ctypes.byref(p)):
+            return None
+        return (int(r.right - r.left), int(r.bottom - r.top),
+                int(p.x), int(p.y))
+    except Exception:
+        return None
+
+
+def _doc_rects(el):
+    """这棵树上所有 Document 的 (名字, 屏幕 rect)。
+
+    **有一个 rect 读不出来就返回 None**（判据必须 fail-open，绝不能因为读不到
+    就把活树判成冻结）。
+    """
+    try:
+        docs = el.find_all("Document")
+    except Exception:
+        return None
+    if not docs:
+        return []
+    out = []
+    for d in docs:
+        try:
+            r = d.rect
+            r = tuple(int(v) for v in r) if r else None
+        except Exception:
+            return None
+        if not r or len(r) != 4:
+            return None
+        try:
+            nm = str(d.name or "")
+        except Exception:
+            nm = ""
+        out.append((nm, r))
+    return out
+
+
+def _doc_rel(d, ox, oy):
+    """一个 Document 的 (名字, 客户区相对右, 客户区相对底)。读不到返回 None。"""
+    try:
+        r = d.rect
+        r = tuple(int(v) for v in r) if r else None
+    except Exception:
+        return None
+    if not r or len(r) != 4:
+        return None
+    try:
+        nm = str(d.name or "")
+    except Exception:
+        nm = ""
+    return (nm, r[2] - ox, r[3] - oy)
+
+
+def fresh_el(el, hwnd, tol=FRESH_TOL):
+    """这棵树的**几何**跟当前窗口对不对得上。返回 (state, why)。
+
+    state ∈ 'fresh' / 'stale' / 'unknown'。判据（2026-12-06 实测）：
+
+      **必须存在一个 Document，它的客户区相对右/底边对上客户区宽/高（±tol）**
+
+    · 活树的 Document#0（name='BOSS直聘'）永远铺满视口，实测右 2560/宽 2560、
+      底 1540/高 1540；1280 时右 1279/宽 1280、底 898/高 900。
+    · 冻结树是**整份旧快照**（内容+几何都停），实测 2560→1200 二十档宽度下
+      Document 恒 (0,45,2559,1539)、Text 恒 630 —— 树比窗口还大，物理不可能。
+    · 页面在窄窗口会**横向溢出**（1280 客户区里 `推荐牛人` 那个 Document 右边缘
+      实测 1561），所以**不能**要求「所有 Document 都在窗内」，只能要求
+      「有一个铺满客户区」。
+
+    **代价**：先 `find("Document")`（实测 0.005 秒）—— 它就是铺满视口的那个，
+    对上了直接判 fresh；只有它对不上时才升级到 `find_all("Document")`
+    （实测 0.181 秒）去看有没有别的 Document 铺满。正常情况下每读一次只花 5 毫秒。
+    （早期版本无条件 `find_all`，实测把探针拖到 210 毫秒/次，已改。）
+
+    读不到任何东西一律 'unknown'（fail-open）。
+    """
+    if el is None:
+        return "unknown", "没有窗口元素 —— 不判"
+    geo = _client_geo(hwnd)
+    if not geo:
+        return "unknown", "读不到客户区几何 —— 不判"
+    cw, chh, ox, oy = geo
+    if cw <= 0 or chh <= 0:
+        return "unknown", "客户区 %dx%d 不合理 —— 不判" % (cw, chh)
+
+    # ---- 快路径：第一个 Document 就是铺满视口的那个（实测 5 毫秒）----
+    first = None
+    try:
+        first = el.find("Document")
+    except Exception:
+        first = None
+    if first is not None:
+        rel = _doc_rel(first, ox, oy)
+        if rel is None:
+            return "unknown", "Document 的 rect 读不出来 —— 不判"
+        nm, rr, rb = rel
+        if abs(rr - cw) <= tol and abs(rb - chh) <= tol:
+            return "fresh", ("Document %r 铺满客户区 %dx%d（右 %d 底 %d）"
+                             % (nm, cw, chh, rr, rb))
+        # 它不铺满 → 可能有别的 Document 铺满（页面横向溢出时就这样），全量再找
+
+    # ---- 慢路径：全量找（实测 181 毫秒，只在快路径不成立时走）----
+    rects = _doc_rects(el)
+    if rects is None:
+        return "unknown", "Document 的 rect 读不全 —— 不判"
+    if not rects:
+        return "unknown", "0 个 Document —— 交给「活不活」那条判据"
+    fits, over = [], []
+    for nm, r in rects:
+        rr, rb = r[2] - ox, r[3] - oy
+        if abs(rr - cw) <= tol and abs(rb - chh) <= tol:
+            fits.append((nm, rr, rb))
+        elif rr > cw + tol or rb > chh + tol:
+            over.append((nm, rr, rb))
+    if fits:
+        return "fresh", ("Document %r 铺满客户区 %dx%d（右 %d 底 %d）"
+                         % (fits[0][0], cw, chh, fits[0][1], fits[0][2]))
+    if over:
+        return "stale", ("树比窗口还大：Document %r 相对右 %d/宽 %d 底 %d/高 %d "
+                         "—— 物理不可能，是旧快照" % (over[0][0], over[0][1], cw,
+                                              over[0][2], chh))
+    return "stale", ("没有任何 Document 铺满客户区 %dx%d（最右只到 %d）"
+                     " —— 树停在旧布局"
+                     % (cw, chh, max(r[2] - ox for _n, r in rects)))
+
+
+def fresh(loc, force=False, el=None):
+    """带缓存的新鲜度判定。返回 (state, why)。
+
+    `el` 给定时直接用它（探针手里已经有元素了，省一次 `window()`）。
+    """
+    if not _on("BOSS_TREEGUARD_FRESH"):
+        return "unknown", "BOSS_TREEGUARD_FRESH=0，不判新鲜度"
+    now = time.time()
+    if (not force and el is None and STATE["last_fresh"]
+            and now - STATE["last_fresh"] < FRESH_TTL):
+        return STATE["last_fresh_state"], STATE["last_fresh_why"]
+    h = _hwnd_of(loc)
+    if not h:
+        return "unknown", "没有 hwnd —— 不判"
+    if el is None:
+        try:
+            el = loc.window()
+        except Exception as exc:
+            return "unknown", "拿不到窗口元素（%s）—— 不判" % (exc,)
+    st, why = fresh_el(el, h)
+    STATE["fresh_chk"] += 1
+    STATE["last_fresh"] = now
+    STATE["last_fresh_state"] = st
+    STATE["last_fresh_why"] = why
+    if st == "fresh":
+        STATE["fresh_ok"] += 1
+        STATE["refresh_fail_streak"] = 0
+    elif st == "stale":
+        STATE["stale"] += 1
+        if "物理不可能" in why:
+            STATE["stale_hard"] += 1
+        else:
+            STATE["stale_soft"] += 1
+    else:
+        STATE["fresh_unknown"] += 1
+    return st, why
+
+
+# --------------------------------------------------------------- 单棵树活不活
+def _alive_el(el):
+    """只看**这一个元素**自己的树。返回 (alive, nodes, why)。读不到一律判「活」。"""
+    if el is None:
+        return True, -1, "窗口元素是 None —— 不判死"
+    doc = None
+    try:
+        doc = el.find("Document")
+    except Exception:
+        doc = None
+    if doc is not None:
+        return True, -1, "有 Document"
+    try:
+        from . import uia
+        n = int(uia.count_descendants(el))
+    except Exception as exc:
+        return True, -1, "数不出节点（%s）—— 不判死" % (exc,)
+    if n < 0:
+        return True, -1, "节点数 %s 读不出来 —— 不判死" % (n,)
+    if n >= MIN_NODES:
+        return True, n, "没有 Document 但节点 %d ≥ %d —— 不判死" % (n, MIN_NODES)
+    return False, n, "树只有 %d 个节点（阈值 %d）、0 个 Document" % (n, MIN_NODES)
+
+
+def _raw_window(loc):
+    """拿**主窗口**元素，绕开 `window()` 的换根包装。
+
+    探针必须看主根：只有主根塌了才该换根，而 `window()` 一旦被包过就会直接把子根
+    递出来，探针再问「主根活不活」就永远得到「活」，换根判据就废了。
+    """
+    try:
+        f = getattr(type(loc), "_treeguard_orig_window", None)
+        if callable(f):
+            return f(loc)
+    except Exception:
+        pass
+    return loc.window()
+
+
+# --------------------------------------------------------------- 换根
+def _child_hwnds(hwnd):
+    """主窗口下面的渲染子窗口句柄（按类名筛）。读不到一律返回空表。"""
+    try:
+        h = int(hwnd or 0)
+    except Exception:
+        return []
+    if not h:
+        return []
+    got = []
+    try:
+        from . import w32u
+        u = _u32()
+        cb_type = w32u.WNDENUMPROC
+
+        def _cb(k, _p):
+            try:
+                buf = ctypes.create_unicode_buffer(256)
+                u.GetClassNameW(ctypes.c_void_p(int(k)), buf, 256)
+                if buf.value in RENDER_CLASSES:
+                    got.append(int(k))
+            except Exception:
+                pass
+            return True
+        u.EnumChildWindows(ctypes.c_void_p(h), cb_type(_cb), 0)
+    except Exception:
+        return []
+    return got
+
+
+def _score(el):
+    """(有 Document?, 节点数) —— 挑子根用。"""
+    doc = None
+    try:
+        doc = el.find("Document")
+    except Exception:
+        doc = None
+    n = -1
+    try:
+        from . import uia
+        n = int(uia.count_descendants(el))
+    except Exception:
+        n = -1
+    return (1 if doc is not None else 0, n)
+
+
+def child_root(hwnd, log=None):
+    """主根塌了时找渲染子窗口当根。返回 element 或 None。
+
+    2026-12-06 实测：主窗口 `Chrome_WidgetWin_0` 的树塌成 7 个节点时，它下面的
+    `Chrome_RenderWidgetHostHWND` 子窗口自己的树是**完全活的**（716 节点、有
+    Document、greet_buttons=4、login_state=logged_in），而且两个根上元素的 rect
+    一模一样 —— 换根不影响任何坐标计算。
+    """
+    if not _on("BOSS_TREEGUARD_CHILD"):
+        return None
+    try:
+        h = int(hwnd or 0)
+    except Exception:
+        return None
+    if not h:
+        return None
+    now = time.time()
+    c = _CHILD
+    if c["hwnd"] == h and c["el"] is not None and now - c["t"] < CHILD_TTL:
+        return c["el"]
+    STATE["child_scans"] += 1
+    best = None
+    for k in _child_hwnds(h):
+        try:
+            from . import uia
+            el = uia.find_window(int(k))
+        except Exception:
+            el = None
+        if el is None:
+            continue
+        sc = _score(el)
+        if sc[0] == 0 and sc[1] < MIN_NODES:
+            continue
+        if best is None or sc > best[0]:
+            best = (sc, el, int(k))
+    if best is None:
+        c["hwnd"] = 0
+        c["kid"] = 0
+        c["el"] = None
+        c["nodes"] = -1
+        c["t"] = now
+        STATE["child_hwnd"] = 0
+        STATE["child_nodes"] = -1
+        return None
+    sc, el, kid = best
+    c["hwnd"] = h
+    c["kid"] = kid
+    c["el"] = el
+    c["nodes"] = sc[1]
+    c["t"] = now
+    STATE["child_hwnd"] = kid
+    STATE["child_nodes"] = sc[1]
+    return el
+
+
+# --------------------------------------------------------------- 探针
+def probe(loc):
+    """实测主窗口这棵树活不活；主根塌了就看渲染子窗口。
+
+    返回 (alive, nodes, why)。任何读不到都判「活」，绝不误判成死。
+
+    **活树也可能是冻结的**（2026-12-06 实测）：几何停在旧布局，读出来的每个 rect
+    都是「看着合理的错数据」，点出去全错 —— 比死树更危险，因为它不会报错。
+    所以这里把「冻结」也算作**不可用**，交给 `rescue_fresh()` 去刷新。
+    """
+    t0 = time.time()
+    STATE["probes"] += 1
+    try:
+        win = _raw_window(loc)
+    except Exception as exc:
+        return True, -1, "拿不到窗口元素（%s）—— 不判死" % (exc,)
+    a, n, why = _alive_el(win)
+    # 探针的结论要立刻给 window() 用：它自己也有 DOC_TTL 的复查，两边必须一致，
+    # 否则会出现「探针说换根、window() 还按 0.4 秒前的旧结论把主根递出去」。
+    STATE["root_chk"] = t0
+    if a:
+        STATE["main_dead"] = False
+        st, fwhy = fresh(loc, el=win)
+        if st == "stale":
+            STATE["frozen"] = True
+            STATE["alive"] += 1
+            _cost(t0)
+            return False, n, "【树冻结】%s" % (fwhy,)
+        STATE["frozen"] = False
+        STATE["alive"] += 1
+        _cost(t0)
+        return a, n, why
+    STATE["doc_miss"] += 1
+    STATE["main_dead"] = True
+    kid = child_root(_hwnd_of(loc))
+    if kid is not None:
+        STATE["child_hits"] += 1
+        # 换根之后读的是**子根**，新鲜度必须按子根判。本机主根已经永久塌了，
+        # 不判这一下就等于「树冻结」这条判据整批失效。
+        st, fwhy = fresh(loc, el=kid)
+        if st == "stale":
+            STATE["frozen"] = True
+            STATE["alive"] += 1
+            _cost(t0)
+            return False, -1, ("【树冻结】渲染子窗口 hwnd=%s 的树：%s"
+                               % (STATE["child_hwnd"], fwhy))
+        STATE["frozen"] = False
+        STATE["alive"] += 1
+        _cost(t0)
+        return True, -1, ("主窗口的树是空的（%s），但渲染子窗口 hwnd=%s 的树活着"
+                          "（%s 个节点）—— 已换根继续读"
+                          % (why, STATE["child_hwnd"], STATE["child_nodes"]))
+    STATE["frozen"] = False
+    STATE["dead"] += 1
+    _cost(t0)
+    return False, n, why
+
+
+def _cost(t0):
+    STATE["probe_n"] += 1
+    STATE["probe_ms"] += (time.time() - t0) * 1000.0
+
+
+def alive(loc, force=False):
+    """带缓存的探针。返回 (alive, nodes, why)。"""
+    now = time.time()
+    if (not force and STATE["last_probe"]
+            and now - STATE["last_probe"] < DOC_TTL):
+        return STATE["last_alive"], STATE["last_nodes"], STATE["last_why"]
+    a, n, why = probe(loc)
+    STATE["last_probe"] = now
+    STATE["last_alive"] = a
+    STATE["last_nodes"] = n
+    STATE["last_why"] = why
+    return a, n, why
+
+
+# --------------------------------------------------------------- 窗口动作
+def _hwnd_of(obj):
+    for get in (lambda o: getattr(o, "hwnd", 0),
+                lambda o: getattr(getattr(o, "loc", None), "hwnd", 0)):
+        try:
+            h = int(get(obj) or 0)
+        except Exception:
+            h = 0
+        if h:
+            return h
+    try:
+        from . import treealive
+        h = int(treealive.find_main_window()[0] or 0)
+        if h:
+            return h
+    except Exception:
+        pass
+    try:
+        from . import winfix
+        return int(winfix._best_window() or 0)
+    except Exception:
+        return 0
+
+
+def _setpos(h, after):
+    try:
+        _u32().SetWindowPos(ctypes.c_void_p(int(h)),
+                            ctypes.c_void_p(after) if after else None,
+                            0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
+                            | SWP_NOACTIVATE)
+        return True
+    except Exception:
+        return False
+
+
+def _set_fg(h):
+    try:
+        _u32().SetForegroundWindow(ctypes.c_void_p(int(h)))
+        return True
+    except Exception:
+        return False
+
+
+def _restore_if_iconic(h):
+    try:
+        if _u32().IsIconic(ctypes.c_void_p(int(h))):
+            _u32().ShowWindow(ctypes.c_void_p(int(h)), SW_RESTORE)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def a11y_flags(hwnd):
+    """(带无障碍标志?, 原因)。读不到一律按「没带」—— 宁可抢前台也别硬撑。"""
+    try:
+        from . import quiet
+        return quiet.client_a11y_state(int(hwnd))
+    except Exception:
+        pass
+    try:
+        from . import treealive
+        fs = treealive.flag_state()
+        if fs.get("has_a11y"):
+            return True, "主进程带着 %s" % A11Y_FLAG
+        return False, "主进程没带 %s" % A11Y_FLAG
+    except Exception:
+        return False, "读不到客户端命令行 —— 按没带处理"
+
+
+def _wait_alive(loc, budget):
+    t0 = time.time()
+    while True:
+        a, n, _why = probe(loc)
+        if a:
+            return True
+        if time.time() - t0 >= budget:
+            return False
+        time.sleep(POLL)
+
+
+def _wait_fresh(loc, budget, gap=0.3):
+    """等到树**不再冻结**为止。读不到（unknown）算过关 —— 判据必须 fail-open。"""
+    t0 = time.time()
+    while True:
+        st, _why = fresh(loc, force=True)
+        if st != "stale":
+            return True, st
+        if time.time() - t0 >= budget:
+            return False, st
+        time.sleep(gap)
+
+
+def _win_rect(h):
+    try:
+        from . import w32u
+        u = _u32()
+        r = w32u.RECT()
+        if not u.GetWindowRect(ctypes.c_void_p(int(h)), ctypes.byref(r)):
+            return None
+        return (int(r.left), int(r.top), int(r.right), int(r.bottom))
+    except Exception:
+        return None
+
+
+def _move(h, rect):
+    try:
+        _u32().SetWindowPos(ctypes.c_void_p(int(h)), None,
+                            int(rect[0]), int(rect[1]),
+                            int(rect[2] - rect[0]), int(rect[3] - rect[1]),
+                            SWP_SHOWWINDOW | SWP_NOACTIVATE)
+        return True
+    except Exception:
+        return False
+
+
+def _show(h, cmd):
+    try:
+        _u32().ShowWindow(ctypes.c_void_p(int(h)), int(cmd))
+        return True
+    except Exception:
+        return False
+
+
+def _forget_roots():
+    """刷新之后渲染子窗口句柄可能换、缓存的根必须作废。"""
+    _CHILD.update({"hwnd": 0, "kid": 0, "el": None, "t": 0.0, "nodes": -1})
+    STATE["child_hwnd"] = 0
+    STATE["child_nodes"] = -1
+    STATE["last_probe"] = 0.0
+    STATE["last_fresh"] = 0.0
+    STATE["root_chk"] = 0.0
+
+
+SW_MINIMIZE = 6
+NATIVE_MIN = (800, 500)     # 树原生尺寸的合理下限（再小就不是视口了）
+NATIVE_MAX = (8000, 8000)   # 上限
+SNAP_MIN_DIFF = 40          # 差不到这么多像素就不折腾窗口
+SNAP_WAIT = 8.0             # 摆回之后等树对上的上限（实测 0.2~0.6 秒）
+
+
+def _tree_native(el, hwnd):
+    """树是按多大的客户区生成的。返回 (宽, 高) 或 None。
+
+    判据：Document#0（`BOSS直聘`）永远铺满视口，它客户区相对的右/底就是树生成时
+    的视口尺寸。实测：2582 窗口里是 (2581,1561)；1280 窗口里是 (1279,898)。
+    """
+    if el is None:
+        return None
+    geo = _client_geo(hwnd)
+    if not geo:
+        return None
+    _cw, _ch, ox, oy = geo
+    try:
+        d = el.find("Document")
+    except Exception:
+        return None
+    if d is None:
+        return None
+    rel = _doc_rel(d, ox, oy)
+    if rel is None:
+        return None
+    _nm, rr, rb = rel
+    if rr <= 0 or rb <= 0:
+        return None
+    return (int(rr), int(rb))
+
+
+def _snap_client(hwnd, want_w, want_h, tries=4):
+    """把窗口摆成「客户区 = want_w x want_h」。返回是否摆到位。
+
+    外框和客户区之间有差值（实测最大化时外框比客户区每边多 11 像素，还原态下
+    BOSS 这种无边框窗口差值是 0），所以按**当前**差值换算，摆完再复测，最多 4 轮。
+    """
+    h = int(hwnd or 0)
+    if not h:
+        return False
+    want_w, want_h = int(want_w), int(want_h)
+    if want_w < NATIVE_MIN[0] or want_h < NATIVE_MIN[1]:
+        return False
+    if want_w > NATIVE_MAX[0] or want_h > NATIVE_MAX[1]:
+        return False
+    try:
+        if _u32().IsZoomed(ctypes.c_void_p(h)):
+            _show(h, SW_RESTORE)     # 最大化状态下 SetWindowPos 缩不回去
+            time.sleep(0.4)
+    except Exception:
+        pass
+    for _ in range(tries):
+        geo = _client_geo(h)
+        if not geo:
+            return False
+        cw, chh, _ox, _oy = geo
+        if abs(cw - want_w) <= 2 and abs(chh - want_h) <= 2:
+            return True
+        outer = _win_rect(h)
+        if not outer:
+            return False
+        dw = (outer[2] - outer[0]) - cw
+        dh = (outer[3] - outer[1]) - chh
+        _move(h, (outer[0], outer[1],
+                  outer[0] + want_w + dw, outer[1] + want_h + dh))
+        time.sleep(0.5)
+    geo = _client_geo(h)
+    return bool(geo and abs(geo[0] - want_w) <= 2 and abs(geo[1] - want_h) <= 2)
+
+
+def rescue_fresh(hwnd, loc, log=print, why=""):
+    """树**冻结**时的刷新阶梯。返回 (是否不再冻结, 说明)。
+
+    2026-12-06 本机实测（`_live_roots` / `_live_rebuild` / `_live_refresh2` /
+    `_live_fresh` / `_live_snapback`）：
+
+    **① 主修法：把窗口摆回「树生成时的客户区尺寸」**（`_live_snapback` 实测 14/0）
+
+        树的几何**只在窗口尺寸变化时失配**；窗口一旦回到树生成时的尺寸，树的每个
+        rect 立刻重新对上 —— 实测 **0.61 秒**恢复，节点/Text 与基准完全一致
+        （718/630）、左导航 8 颗名字齐全、`pick_left_nav(('消息',))` 命中。
+        硬冻结（窗口比树小）和软冻结（窗口比树大）都成立。
+        **不用拆渲染子窗口、不会把子窗口弄丢、没有 2~6 秒代价。**
+
+    **② 兜底：最小化 → 还原 + 1 像素抖动**（实测**时灵时不灵**）
+
+        唯一能让树「按新尺寸重建」的动作，但踩过三个坑（见模块 docstring），
+        而且 `_live_fresh` 实测**失败过一次**（28.86 秒后树仍冻结）。所以它只当兜底。
+
+    全程不动鼠标键盘、不点任何按钮、不杀进程、不重开客户端。
+    """
+    steps = []
+    STATE["refresh"] += 1
+    h = int(hwnd or 0)
+    if not h:
+        return False, "没有窗口句柄"
+    if _restore_if_iconic(h):
+        steps.append("窗口最小化→还原")
+        time.sleep(0.4)
+
+    # ---- ① 主修法：摆回树原生客户区尺寸 ----
+    try:
+        el = loc.window()
+    except Exception:
+        el = None
+    native = _tree_native(el, h)
+    geo = _client_geo(h)
+    if native and geo:
+        cw, chh = int(geo[0]), int(geo[1])
+        if (abs(native[0] - cw) > SNAP_MIN_DIFF
+                or abs(native[1] - chh) > SNAP_MIN_DIFF):
+            steps.append("树原生客户区 %dx%d（现在 %dx%d）"
+                         % (native[0], native[1], cw, chh))
+            if _snap_client(h, native[0], native[1]):
+                steps.append("已摆回原生尺寸")
+                _forget_roots()
+                ok, st = _wait_fresh(loc, SNAP_WAIT)
+                if ok:
+                    STATE["refresh_ok"] += 1
+                    STATE["snap_ok"] += 1
+                    STATE["frozen"] = False
+                    STATE["refresh_fail_streak"] = 0
+                    try:
+                        zoomed = bool(_u32().IsZoomed(ctypes.c_void_p(h)))
+                    except Exception:
+                        zoomed = False
+                    if STATE["refresh_said"] < 3:
+                        STATE["refresh_said"] += 1
+                        _say(log, "[树守卫] %s树冻结已恢复：把窗口摆回树生成时的"
+                                  "尺寸 %dx%d（%s）。实测这样树的每个坐标就重新"
+                                  "对上了；跑批过程中请不要再拖动/缩放 BOSS 窗口。",
+                             why, native[0], native[1], "；".join(steps))
+                    return True, ("摆回树原生尺寸 %dx%d（%s，zoomed=%s）"
+                                  % (native[0], native[1], "；".join(steps),
+                                     zoomed))
+                STATE["snap_fail"] += 1
+                steps.append("摆回后树仍 %s" % st)
+            else:
+                STATE["snap_fail"] += 1
+                steps.append("摆回原生尺寸失败")
+        else:
+            steps.append("树原生 %dx%d 与客户区 %dx%d 差不到 %d 像素，不折腾窗口"
+                         % (native[0], native[1], cw, chh, SNAP_MIN_DIFF))
+    else:
+        steps.append("读不到树原生尺寸")
+
+    # ---- ② 兜底：最小化→还原 重建（实测时灵时不灵）----
+    target = _win_rect(h)
+    if not target:
+        STATE["refresh_fail"] += 1
+        STATE["refresh_fail_streak"] += 1
+        return False, "读不到窗口矩形（%s）" % ("；".join(steps),)
+    steps.append("目标外框 %s" % (target,))
+    _show(h, SW_RESTORE)
+    time.sleep(0.4)
+    if not _move(h, target):
+        steps.append("摆目标尺寸失败")
+    time.sleep(0.4)
+    _show(h, SW_MINIMIZE)
+    time.sleep(1.2)
+    _show(h, SW_RESTORE)
+    time.sleep(0.4)
+    steps.append("最小化→还原（拆掉渲染子窗口）")
+    small = (target[0], target[1], target[2] - 1, target[3] - 1)
+    _move(h, small)
+    time.sleep(0.6)
+    _move(h, target)
+    steps.append("1 像素抖动（唤回渲染子窗口）")
+    _forget_roots()
+    ok, st = _wait_fresh(loc, REFRESH_WAIT)
+    if ok:
+        STATE["refresh_ok"] += 1
+        STATE["rebuild_ok"] += 1
+        STATE["frozen"] = False
+        STATE["refresh_fail_streak"] = 0
+        try:
+            zoomed = bool(_u32().IsZoomed(ctypes.c_void_p(h)))
+        except Exception:
+            zoomed = False
+        if STATE["refresh_said"] < 3:
+            STATE["refresh_said"] += 1
+            _say(log, "[树守卫] %s树冻结已重建（%s）。窗口现在停在**还原态**"
+                      "（最大化状态下改尺寸会再次冻结），尺寸 %s。"
+                      "读到的坐标才是真的。", why, "；".join(steps),
+                 "%dx%d" % (target[2] - target[0], target[3] - target[1]))
+        return True, "最小化→还原+1像素抖动（%s，zoomed=%s）" % (
+            "；".join(steps), zoomed)
+    STATE["refresh_fail"] += 1
+    STATE["rebuild_fail"] += 1
+    STATE["refresh_fail_streak"] += 1
+    return False, "刷新后树仍冻结（%s；末态 %s）" % ("；".join(steps), st)
+
+
+# --------------------------------------------------------------- 便宜阶梯
+def rescue(hwnd, loc, log=print, why=""):
+    """换根也失败之后的便宜阶梯。返回 (alive, 怎么救的 / 试了什么)。
+
+    2026-12-06 实测：这一整套对**真死树**（主根丢边、子根也读不到）全部无效，
+    树始终停在 7 个节点。所以它现在只是兜底 —— 主根塌了但子根活着的情况已经在
+    `probe()` 里换根解决了，根本走不到这里。
+    """
+    steps = []
+    STATE["rescues"] += 1
+    if _restore_if_iconic(hwnd):
+        steps.append("窗口最小化→还原")
+        if _wait_alive(loc, RAISE_WAIT):
+            return True, "还原窗口"
+
+    if _on("BOSS_TREEGUARD_RAISE"):
+        STATE["raised"] += 1
+        _setpos(hwnd, HWND_TOP)
+        steps.append("抬到 HWND_TOP（不抢焦点）")
+        if _wait_alive(loc, RAISE_WAIT):
+            return True, "抬到最上（不抢焦点）"
+        STATE["topmost"] += 1
+        _setpos(hwnd, HWND_TOPMOST)
+        steps.append("置顶 HWND_TOPMOST")
+        if _wait_alive(loc, RAISE_WAIT):
+            # 活了：先试着取消置顶，取消后还活就保持取消
+            _setpos(hwnd, HWND_NOTOPMOST)
+            if _wait_alive(loc, UNTOP_WAIT):
+                STATE["topmost_kept"] = False
+                return True, "置顶后恢复（已取消置顶）"
+            _setpos(hwnd, HWND_TOPMOST)
+            STATE["topmost_kept"] = True
+            _say(log, "[树守卫] %s树活过来了，但一取消置顶就又死 —— 说明有别的窗口"
+                      "一直压在 BOSS 上面。程序只能把 BOSS 保持置顶才能读到界面；"
+                      "请把 BOSS 放到最前，或让程序自己带参数拉起客户端。", why)
+            return True, "置顶后恢复（必须保持置顶）"
+        _setpos(hwnd, HWND_NOTOPMOST)
+    else:
+        steps.append("BOSS_TREEGUARD_RAISE=0，只告警不抬窗口")
+
+    if _on("BOSS_TREEGUARD_FG"):
+        has, flag_why = a11y_flags(hwnd)
+        if has:
+            steps.append("客户端带无障碍标志 → 按约定不抢前台（%s）" % flag_why)
+        else:
+            STATE["foreground"] += 1
+            _set_fg(hwnd)
+            steps.append("SetForegroundWindow（%s）" % flag_why)
+            if _wait_alive(loc, FG_WAIT):
+                return True, "抢前台"
+    else:
+        steps.append("BOSS_TREEGUARD_FG=0，不抢前台")
+
+    try:
+        from . import boss_greet as bg
+        STATE["woke"] += 1
+        bg.wake_a11y(int(hwnd))
+        steps.append("wake_a11y")
+        if _wait_alive(loc, WAKE_WAIT):
+            return True, "wake_a11y"
+    except Exception as exc:
+        steps.append("wake_a11y 抛 %s" % (exc,))
+
+    return False, " → ".join(steps) if steps else "没做任何动作"
+
+
+# --------------------------------------------------------------- 闸门
+def _gate(runner):
+    """dry_run / 停止 / 锁屏 / 暂停：一律不动手（与 treealive._gate 同一套）。
+
+    没有 runner 时（读前守卫挂 BossLocator，理论上可能早于 runner 构造）也必须守住
+    最要紧的一条：**锁屏时绝不动窗口**。其余几条没有 runner 就没有依据，按放行处理；
+    install() 会在 `GreetRunner.__init__` 上把 runner 记下来，正常批跑里
+    `CURRENT_RUNNER` 一定在，所以演练/暂停/中止这三条实际上不会漏。
+    """
+    if runner is not None:
+        try:
+            if getattr(runner, "dry_run", False):
+                return False
+        except Exception:
+            pass
+        try:
+            if getattr(getattr(runner, "summary", None), "aborted", False):
+                return False
+        except Exception:
+            pass
+        try:
+            from . import pausereal
+            if pausereal._paused(runner):
+                return False
+        except Exception:
+            pass
+    try:
+        from . import boss_greet as bg
+        if bg.desktop_locked():
+            return False
+    except Exception:
+        pass
+    return True
+
+
+# 读前守卫是从 BossLocator 上挂的，定位器自己不知道 runner。runner 挂点（以及
+# `GreetRunner.__init__` 的捕获挂点）每次进来都把自己记在这儿（与 quiet.py 的
+# CURRENT_LOC 同一套路），读前守卫就能拿到闸门状态。
+CURRENT_RUNNER = None
+
+
+def _remember(runner):
+    global CURRENT_RUNNER
+    try:
+        CURRENT_RUNNER = runner
+        STATE["captured"] += 1
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------- 读前守卫
+def guard_read(loc, log=print, where="", runner=None):
+    """读之前调。树死/树冻结就先救；救不回来返回 False（调用方照常读，但 STATE 记着）。"""
+    if runner is None:
+        runner = CURRENT_RUNNER
+    h = _hwnd_of(loc)
+    if not h:
+        STATE["skipped"] += 1
+        return True
+    a, n, why = alive(loc)
+    if a:
+        STATE["ladder"] = 0
+        if STATE["dead"]:
+            STATE["dead"] = False
+            _say(log, "[树守卫] %s树已恢复（%s）", where, why)
+        return True
+    if not _gate(runner):
+        STATE["skipped"] += 1
+        if STATE["gated_said"] < 2:
+            STATE["gated_said"] += 1
+            _say(log, "[树守卫] %s读到不可用的树（%s），但当前是演练/已中止/已暂停/锁屏 "
+                      "—— 不动窗口。这一批要是报「列表没人」就是树不可用，不是真的没人。",
+                 where, why)
+        return False
+    now = time.time()
+
+    # ---- 树冻结：几何是旧快照，刷新要走「最小化→还原+1 像素抖动」那条路 ----
+    if STATE["frozen"]:
+        if not _on("BOSS_TREEGUARD_REFRESH"):
+            STATE["dead"] = True
+            if not STATE["dead_since"]:
+                STATE["dead_since"] = now
+            if STATE["refresh_said"] < 2:
+                STATE["refresh_said"] += 1
+                _say(log, "[树守卫] %s读到的树是**冻结的**（%s），但 "
+                          "BOSS_TREEGUARD_REFRESH=0 不让动窗口 —— 坐标全是旧布局，"
+                          "程序不会拿它去点人。", where, why)
+            return False
+        if STATE["refresh_fail_streak"] >= MAX_REFRESH:
+            STATE["refresh_capped"] += 1
+            if STATE["refresh_capped"] <= 2:
+                _say(log, "[树守卫] %s树还是冻结的（%s）。已经**连续** %d 次刷新都没刷掉，"
+                          "不再动窗口 —— 交给开批/换岗边界去升级处理。",
+                     where, why, STATE["refresh_fail_streak"])
+            STATE["dead"] = True
+            if not STATE["dead_since"]:
+                STATE["dead_since"] = now
+            return False
+        # 冷却：**必须等**，不能直接返回 False —— 返回 False 会让读法吐出空结果，
+        # runner 就会得出「列表没人」这种假结论（2026-12-06 复盘：宁可停 8 秒，
+        # 也不能把冻结树当成空列表滚 30 次）。
+        if STATE["last_refresh"]:
+            left = REFRESH_GAP - (now - STATE["last_refresh"])
+            if left > 0:
+                if STATE["refresh_said"] < 3:
+                    STATE["refresh_said"] += 1
+                    _say(log, "[树守卫] %s树冻结，距上次刷新不到 %d 秒 —— 先等 %.1f 秒"
+                              "再刷（刷新要动窗口，不能连着刷）。",
+                         where, int(REFRESH_GAP), left)
+                time.sleep(min(left, REFRESH_GAP))
+                STATE["refresh_waited"] += min(left, REFRESH_GAP)
+        if STATE["said"] < 3:
+            STATE["said"] += 1
+            _say(log, "[树守卫] %s读到的树是**冻结的**：%s。坐标全是旧布局，"
+                      "点出去会点错地方 —— 先刷新（最小化→还原，不点任何按钮）。",
+                 where, why)
+        STATE["last_refresh"] = time.time()
+        ok, how = rescue_fresh(h, loc, log=log, why=where)
+        STATE["last_end"] = time.time()
+        if ok:
+            STATE["recovered"] += 1
+            STATE["dead"] = False
+            STATE["last_probe"] = 0.0
+            return True
+        STATE["unrecovered"] += 1
+        STATE["dead"] = True
+        if not STATE["dead_since"]:
+            STATE["dead_since"] = now
+        _say(log, "[树守卫] %s树冻结刷不掉（%s）。读到的坐标全是错的，"
+                  "程序不会拿它去点人。", where, how)
+        return False
+
+    if STATE["ladder"] >= MAX_LADDER:
+        # 实测完整阶梯一次要 6.8 秒；无限重跑就等于「程序卡住」。这里收手，
+        # 交给 runner 边界上的 guard_runner 去升级（treealive 带参数重开）/停批。
+        STATE["capped"] += 1
+        if STATE["capped"] <= 2:
+            _say(log, "[树守卫] %s树还是空的（%s）。这一批已经跑过 %d 次完整救树阶梯"
+                      "（每次约 7 秒），不再重复抬窗口 —— 等开批/换岗边界去升级处理。",
+                 where, why, STATE["ladder"])
+        return False
+    gap = min(TRY_GAP * (2 ** STATE["ladder"]), TRY_GAP_MAX)
+    # 冷却必须从阶梯**结束**算起：阶梯自己就要 6.8 秒，从开始算的话任何 ≤6.8 秒的
+    # 间隔都等于没有间隔（2026-12-06 实机实测踩过：第二次读又跑了完整一轮）。
+    anchor = STATE["last_end"] or STATE["last_try"]
+    if anchor and gap and now - anchor < gap:
+        return False
+    STATE["last_try"] = now
+    STATE["ladder"] += 1
+    if STATE["said"] < 3:
+        STATE["said"] += 1
+        _say(log, "[树守卫] %s读到空树：%s —— 这一批要是报「列表没人」就是它，"
+                  "不是真的没人。先试着把窗口拿到可见最前。", where, why)
+    ok, how = rescue(h, loc, log=log, why=where)
+    STATE["last_end"] = time.time()
+    if ok:
+        STATE["recovered"] += 1
+        STATE["dead"] = False
+        STATE["last_probe"] = 0.0
+        _say(log, "[树守卫] %s树救回来了（%s）—— 重新读一遍。", where, how)
+        return True
+    STATE["unrecovered"] += 1
+    STATE["dead"] = True
+    if not STATE["dead_since"]:
+        STATE["dead_since"] = now
+    _say(log, "[树守卫] %s树救不回来（试过：%s）。界面一个字都读不到，"
+              "程序不会把它当成「没人」继续跑。", where, how)
+    return False
+
+
+def guard_runner(runner, log=print, where="", boot=False):
+    """runner 挂点：发现树死就升级（treealive 带参数重开），仍然死就停批。"""
+    _remember(runner)
+    loc = getattr(runner, "loc", None)
+    if loc is None:
+        return True
+    h = _hwnd_of(runner) or _hwnd_of(loc)
+    if not h:
+        return True
+    if boot:
+        a, _n, why = alive(loc, force=True)
+        if a:
+            STATE["ladder"] = 0
+            return True
+        if not _gate(runner):
+            return True
+        if STATE["frozen"]:
+            if not _on("BOSS_TREEGUARD_REFRESH"):
+                _say(log, "[树守卫] 开批前树是冻结的（%s），但 BOSS_TREEGUARD_REFRESH=0 "
+                          "不让动窗口。", why)
+                STATE["dead"] = True
+                if not STATE["dead_since"]:
+                    STATE["dead_since"] = time.time()
+            elif STATE["refresh_fail_streak"] >= MAX_REFRESH:
+                _say(log, "[树守卫] 开批前树是冻结的（%s），已经连续 %d 次刷新没刷掉，"
+                          "不再动窗口。", why, STATE["refresh_fail_streak"])
+                STATE["dead"] = True
+                if not STATE["dead_since"]:
+                    STATE["dead_since"] = time.time()
+            else:
+                STATE["last_refresh"] = time.time()
+                ok, how = rescue_fresh(h, loc, log=log, why="开批")
+                STATE["last_end"] = time.time()
+                if ok:
+                    STATE["recovered"] += 1
+                    STATE["dead"] = False
+                    _say(log, "[树守卫] 开批前树冻结已刷新（%s）", how)
+                    return True
+                STATE["unrecovered"] += 1
+                STATE["dead"] = True
+                if not STATE["dead_since"]:
+                    STATE["dead_since"] = time.time()
+                _say(log, "[树守卫] 开批前树冻结刷不掉（%s）", how)
+        else:
+            STATE["ladder"] += 1
+            ok, how = rescue(h, loc, log=log, why="开批")
+            STATE["last_end"] = time.time()
+            if ok:
+                STATE["recovered"] += 1
+                STATE["dead"] = False
+                _say(log, "[树守卫] 开批前树救回来了（%s）", how)
+                return True
+            STATE["unrecovered"] += 1
+            STATE["dead"] = True
+            if not STATE["dead_since"]:
+                STATE["dead_since"] = time.time()
+            _say(log, "[树守卫] 开批前树就是空的（%s），试过：%s", why, how)
+    elif not STATE["dead"]:
+        return True
+
+    if not _gate(runner):
+        return True
+    if STATE["frozen"]:
+        why_txt = ("BOSS 客户端的辅助功能树是**冻结的**（%s）：读到的坐标全是旧布局，"
+                   "点出去会点错人。程序已经试过「最小化→还原」刷新，没刷掉。"
+                   "请不要在跑批过程中拖动/最大化/还原 BOSS 窗口（任何尺寸变化都会"
+                   "让树再次冻结），然后重跑这一批。"
+                   % (STATE["last_fresh_why"] or "Document 对不上客户区"))
+    else:
+        why_txt = ("BOSS 客户端的辅助功能树是空的（%s）：界面一个字都读不到。"
+                   "程序已经试过把窗口拿到最前/抢前台/wake_a11y 都没救回来。"
+                   "这不是「列表没人」，也不是「没登录」。请把 BOSS 窗口放到最前"
+                   "（别被别的窗口盖住），或关掉这只让程序自己带参数拉起；"
+                   "再不行就是客户端渲染进程出问题了，重开客户端。"
+                   % (STATE["last_why"] or "节点数低于阈值"))
+    if _on("BOSS_TREEGUARD_ESCALATE"):
+        STATE["escalated"] += 1
+        try:
+            from . import treealive
+            fixed = treealive.ensure("[树守卫] %s" % where, log=log,
+                                     runner=runner)
+            _say(log, "[树守卫] 交给 treealive 升级：%s", "修好了" if fixed
+                  else "没修好")
+            if fixed:
+                STATE["dead"] = False
+                STATE["last_probe"] = 0.0
+                STATE["dead_since"] = 0.0
+                return True
+        except Exception as exc:
+            _say(log, "[树守卫] treealive 升级出错：%s", exc)
+    if not _on("BOSS_TREEGUARD_ABORT"):
+        _say(log, "[树守卫] %s（BOSS_TREEGUARD_ABORT=0，只告警不停批）", why_txt)
+        return True
+    if STATE["aborted"] >= MAX_ABORT:
+        return False
+    STATE["aborted"] += 1
+    try:
+        runner._risk_abort(why_txt)
+    except Exception as exc:
+        _say(log, "[树守卫] 停批调用失败：%s", exc)
+    return False
+
+
+# --------------------------------------------------------------- 装
+_READ_HOOKS = ("greet_buttons", "screen_cards", "login_state",
+               "card_items", "post_items")
+# 树**冻结**时这些读法一律返回空：冻结树的 rect 全是旧布局，交给调用方就等于
+# 拿着错坐标去点人（这正是「打招呼数量对不上」「卡在某个奇怪的地方」的来源）。
+# 空结果会让 runner 走「列表没人」分支，但 STATE["dead"] 同时置位，
+# guard_runner 会在下一个挂点升级/停批，不会把「没人」当结论。
+_EMPTY = {"greet_buttons": [], "screen_cards": [], "card_items": [],
+          "post_items": [], "login_state": "unknown"}
+# boot=True 的那个开批先强制探一次；其余的只在 STATE["dead"] 时升级/停批。
+# prepare 也挂上：它在任何读之前跑（acctscope / dpiadapt / jobback / screenfit
+# 已经各包过一层 prepare，再加一层是既有做法），树在开批前就空的话能最早发现。
+_RUNNER_HOOKS = (("prepare", False), ("_run_all", True),
+                 ("_wait_list_ready", False), ("_unstick_empty_list", False),
+                 ("_greet_one_post", False))
+
+
+def _wrap_read(cls, name, log):
+    orig = getattr(cls, name, None)
+    if not callable(orig) or getattr(orig, "_treeguard", False):
+        return False
+
+    def wrapped(self, *a, **k):
+        # 读前守卫返回 False 时，树已经被判为不可用或正在冷却救援。
+        # 继续调用冻结层会把“读不到”伪装成空列表/unknown，随后上层可能
+        # 当成“岗位没人”继续滚动甚至发动作。读法必须在这里短路，交给
+        # runner 的 guard_runner/升级边界处理；不把异常 UI 读结果当业务事实。
+        allowed = True
+        try:
+            allowed = bool(guard_read(self, log=log, where="%s" % name))
+        except Exception:
+            allowed = False
+        if not allowed and name in _EMPTY:
+            return _EMPTY[name]
+        if STATE["frozen"] and name in _EMPTY:
+            return _EMPTY[name]
+        return orig(self, *a, **k)
+
+    wrapped.__name__ = name
+    wrapped.__doc__ = getattr(orig, "__doc__", None)
+    wrapped._treeguard = True
+    setattr(cls, name, wrapped)
+    return True
+
+
+def _wrap_runner(cls, name, boot, log):
+    orig = getattr(cls, name, None)
+    if not callable(orig) or getattr(orig, "_treeguard", False):
+        return False
+
+    def wrapped(self, *a, **k):
+        try:
+            guard_runner(self, log=log, where="%s" % name, boot=boot)
+        except Exception:
+            pass
+        return orig(self, *a, **k)
+
+    wrapped.__name__ = name
+    wrapped.__doc__ = getattr(orig, "__doc__", None)
+    wrapped._treeguard = True
+    setattr(cls, name, wrapped)
+    return True
+
+
+def _wrap_capture(cls, log):
+    """构造 runner 时就把它记下来 —— 读前守卫在 prepare/开批之前也可能被调到。"""
+    orig = getattr(cls, "__init__", None)
+    if not callable(orig) or getattr(orig, "_treeguard", False):
+        return False
+
+    def wrapped(self, *a, **k):
+        r = orig(self, *a, **k)
+        try:
+            _remember(self)
+        except Exception:
+            pass
+        return r
+
+    wrapped.__name__ = "__init__"
+    wrapped.__doc__ = getattr(orig, "__doc__", None)
+    wrapped._treeguard = True
+    setattr(cls, "__init__", wrapped)
+    return True
+
+
+def _wrap_window(cls, log):
+    """主根塌了时让 `window()` 改返渲染子根；主根活着时**一律不换**。
+
+    这是本补丁唯一会改返回值的一层，所以判据必须窄到不可能误伤：
+    · 只有 `_alive_el(主根)` 明确判死（0 个 Document 且节点 < 60）才换；
+    · 主根活着 → 原样返回 `orig()` 的结果，正常情况下行为零变化；
+    · 子根也找不到 → 原样返回主根（读出来是空的，由 guard_read 走阶梯/升级）。
+    换根是纯读，不受闸门限制 —— 锁屏/暂停/演练时也照样换，否则暂停期间读到的全是空。
+    """
+    orig = getattr(cls, "window", None)
+    if not callable(orig) or getattr(orig, "_treeguard", False):
+        return False
+
+    def wrapped(self, *a, **k):
+        el = orig(self, *a, **k)
+        if el is None:
+            return el
+        if not _on("BOSS_TREEGUARD_CHILD"):
+            return el
+        now = time.time()
+        if now - STATE["root_chk"] >= DOC_TTL:
+            STATE["root_chk"] = now
+            a2, _n, _w = _alive_el(el)
+            STATE["main_dead"] = not a2
+        if not STATE["main_dead"]:
+            return el
+        kid = child_root(_hwnd_of(self))
+        if kid is None:
+            return el
+        STATE["child_roots"] += 1
+        if STATE["child_roots"] <= 2:
+            _say(log, "[树守卫] 主窗口的辅助功能树是空的，已改读渲染子窗口 hwnd=%s"
+                      "（%s 个节点）—— 不动窗口、不抢前台、不重开客户端。",
+                 STATE["child_hwnd"], STATE["child_nodes"])
+        return kid
+
+    wrapped.__name__ = "window"
+    wrapped.__doc__ = getattr(orig, "__doc__", None)
+    wrapped._treeguard = True
+    try:
+        setattr(cls, "_treeguard_orig_window", orig)
+    except Exception:
+        pass
+    setattr(cls, "window", wrapped)
+    return True
+
+
+def install(log=print):
+    if not _on("BOSS_TREEGUARD"):
+        _say(log, "[树守卫] BOSS_TREEGUARD=0，不装")
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        _say(log, "[树守卫] 拿不到 boss_greet，不装：%s", exc)
+        return False
+    done = 0
+    loc_cls = getattr(bg, "BossLocator", None)
+    if loc_cls is not None:
+        for nm in _READ_HOOKS:
+            try:
+                if _wrap_read(loc_cls, nm, log):
+                    done += 1
+            except Exception as exc:
+                _say(log, "[树守卫] 包 BossLocator.%s 失败：%s", nm, exc)
+        try:
+            if _wrap_window(loc_cls, log):
+                done += 1
+        except Exception as exc:
+            _say(log, "[树守卫] 包 BossLocator.window 失败：%s", exc)
+    run_cls = getattr(bg, "GreetRunner", None)
+    if run_cls is not None:
+        for nm, boot in _RUNNER_HOOKS:
+            try:
+                if _wrap_runner(run_cls, nm, boot, log):
+                    done += 1
+            except Exception as exc:
+                _say(log, "[树守卫] 包 GreetRunner.%s 失败：%s", nm, exc)
+        try:
+            if _wrap_capture(run_cls, log):
+                done += 1
+        except Exception as exc:
+            _say(log, "[树守卫] 包 GreetRunner.__init__ 失败：%s", exc)
+    _say(log, "[树守卫] 已装：读前先探树（find(Document) 约 5 毫秒）；"
+              "主根塌了就换到渲染子窗口继续读（实测 0.2~0.4 秒、不动窗口）；"
+              "**树冻结**（几何停在旧布局）就把窗口摆回树生成时的尺寸"
+              "（实测 0.6 秒恢复，不拆渲染子窗口），兜底才最小化→还原；"
+              "都不行才抬窗口/抢前台/wake_a11y，救不回来就响亮停下")
+    return done > 0
+
+
+def report():
+    d = dict(STATE)
+    if d["probe_n"]:
+        d["probe_ms_avg"] = round(d["probe_ms"] / d["probe_n"], 2)
+    else:
+        d["probe_ms_avg"] = 0.0
+    return d

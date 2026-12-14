@@ -1,0 +1,257 @@
+# -*- coding: utf-8 -*-
+"""citygate.py —— 城市白名单「不被主程序覆盖」+ 一个真正的开关（2026-11-30）。
+
+现场（用户原话）
+----------------
+「城市筛选有个问题，就是没有城市筛选的开关，同事保存的应该是对所有岗位生效的，
+保存了第二天就又没了。」
+
+两件事，分开说。
+
+① 为什么第二天就没了（已复现，不是猜）
+--------------------------------------
+`rpa_replica/config.pyc` 里 `AppConfig.save(path)` 是**整份重写**：
+
+    _backup(path) → json.dump(self.to_dict(), open(path, "w"))
+
+`self` 是软件**启动时**读到内存里的那份配置。于是这个顺序就丢东西：
+
+    19:40  软件开着（内存里 local_cities = 旧值）
+    19:45  城市筛选窗口改盘上的 greet.local_cities（工具只改这一个键，写前备份）
+    20:10  软件「保存设置」/开跑前落盘 → AppConfig.save 拿内存旧值整份写回
+           → 盘上刚加的城市被抹掉
+
+复现脚本 `_repro_city_lost.py`（临时目录，不碰真实文件）：
+
+    ① 软件启动读到： ['深圳', '东莞']
+    ② 工具保存后盘上： ['深圳', '东莞', '惠州', '广州']
+    ③ 软件保存设置后盘上： ['深圳', '东莞']      ← 丢了
+
+这跟「第二天」无关，跟「谁后保存」有关：工具先保存、软件后保存，就丢。
+
+② 为什么没有开关
+----------------
+原来只有「留空 = 关」。想临时关掉闸门就得把名单清空 —— 清空之后名单也没了，
+下次要开还得重新挑城市。用户要的是一个开关：关掉闸门、名单留着。
+
+怎么改（只包两个入口，不动闸门判定本身）
+----------------------------------------
+  1. `AppConfig.save` 包一层：保存前先读盘上的 `greet.local_cities` /
+     `local_cities_on`，**以盘上为准**写回去（城市筛选窗口是唯一改这两个键的地方，
+     主程序界面里没有城市设置，所以「盘上为准」不会跟界面打架）。
+     实现方式：临时把实例的 `to_dict` 换成一个注入了盘上值的版本，再调原版 save ——
+     备份、缩进、原子写全部沿用原实现，不复制它那段代码。
+  2. `GreetConfig.from_dict` 包一层：读到 `greet.local_cities_on = false` 时
+     把内存里的 `local_cities` 置空 —— 闸门逻辑照旧认「空 = 关」，
+     但 config.json 里的名单原样保留，下次打开开关就回来了。
+     2026-12-02 起：**缺这个键 = 关**（操作者要求城市闸门默认不启用；
+     老配置里的名单还在，只是不生效，打开开关/工具里勾上就恢复）。
+
+不改：闸门判定、城市名匹配、日志里的「期望城市是「X」」格式、`城市筛选.pyw` 的白名单编辑逻辑。
+
+开关：`BOSS_CITYGATE=0` 整个补丁不装（回到「谁后保存谁说了算」）。
+回滚：从 `bootstrap.PATCHES` 里去掉 "citygate"（文件留着）。
+"""
+import io
+import json
+import os
+
+STATE = {"save_checked": 0, "save_kept": 0, "load_on": 0, "load_off": 0,
+         "errors": 0}
+
+OFF_WORDS = ("0", "off", "false", "no", "关", "关闭", "停用")
+
+
+def _on():
+    return str(os.environ.get("BOSS_CITYGATE", "1")).strip().lower() not in (
+        "0", "off", "false", "no")
+
+
+def _say(log, level, msg, *args):
+    """优先写跑批日志（app-*.log），没有就退回安装时那个 log。"""
+    target = None
+    try:
+        from . import boss_greet
+        lg = getattr(boss_greet, "log", None)
+        if lg is not None and hasattr(lg, level):
+            target = lg
+    except Exception:
+        target = None
+    if target is not None:
+        try:
+            getattr(target, level)(msg, *args)
+            return
+        except Exception:
+            pass
+    try:
+        log((msg % args) if args else msg)
+    except Exception:
+        pass
+
+
+def _as_on(v, default=False):
+    """开关值 → bool。2026-12-02 起缺键 = 关（默认不启用）；
+    显式 true/1/on 才是开；字符串认 0/off/false/no/关。"""
+    if v is None:
+        return bool(default)
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return bool(v)
+    return str(v).strip().lower() not in OFF_WORDS + ("",)
+
+
+def _as_cities(v):
+    if v is None:
+        return []
+    if isinstance(v, str):
+        v = [v]
+    try:
+        return [str(x).strip() for x in v if str(x).strip()]
+    except TypeError:
+        return []
+
+
+def _disk_greet(path):
+    """读盘上 config.json 的 greet 段；读不到返回 None（不猜）。"""
+    try:
+        with io.open(path, encoding="utf-8-sig") as fh:
+            raw = json.load(fh)
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    g = raw.get("greet")
+    return g if isinstance(g, dict) else None
+
+
+def read_disk(path):
+    """给工具/测试用：(城市列表, 开关) —— 读不到返回 (None, None)。"""
+    g = _disk_greet(path)
+    if g is None:
+        return None, None
+    return _as_cities(g.get("local_cities")), _as_on(g.get("local_cities_on"))
+
+
+# --------------------------------------------------------------- ① save 保护
+def _make_save(orig, log):
+    def save(self, path):
+        try:
+            g = _disk_greet(path)
+            if g is not None and ("local_cities" in g or "local_cities_on" in g):
+                disk = _as_cities(g.get("local_cities"))
+                on = _as_on(g.get("local_cities_on"))
+                mem = _as_cities(getattr(getattr(self, "greet", None),
+                                         "local_cities", None))
+                STATE["save_checked"] += 1
+                if disk != mem:
+                    STATE["save_kept"] += 1
+                    _say(log, "warning",
+                         "[城市闸门] 主程序要整份重写 config.json：盘上白名单 %d 个"
+                         "（%s），内存里 %d 个 —— 以盘上为准，保住这次修改",
+                         len(disk), "、".join(disk) or "空", len(mem))
+                # 内存里也跟上，别让后面读 self.greet 的地方还拿着旧名单
+                try:
+                    if getattr(self, "greet", None) is not None:
+                        self.greet.local_cities = list(disk)
+                except Exception:
+                    pass
+                orig_to_dict = self.to_dict
+
+                def to_dict_kept():
+                    d = orig_to_dict()
+                    if isinstance(d, dict):
+                        gg = d.get("greet")
+                        if not isinstance(gg, dict):
+                            gg = d["greet"] = {}
+                        gg["local_cities"] = list(disk)
+                        gg["local_cities_on"] = bool(on)
+                    return d
+
+                self.to_dict = to_dict_kept
+                try:
+                    return orig(self, path)
+                finally:
+                    try:
+                        del self.to_dict
+                    except Exception:
+                        pass
+        except Exception as exc:
+            STATE["errors"] += 1
+            _say(log, "warning", "[城市闸门] 保存前核对白名单出错（按原版保存）：%s", exc)
+        return orig(self, path)
+
+    save.__name__ = "save"
+    save.__doc__ = getattr(orig, "__doc__", None)
+    save._citygate = True
+    return save
+
+
+# ------------------------------------------------- ② 开关注入（from_dict）
+def _make_from_dict(orig_func, log):
+    def from_dict(cls, d=None):
+        obj = orig_func(cls, d)
+        try:
+            raw = d if isinstance(d, dict) else {}
+            on = _as_on(raw.get("local_cities_on"))
+            if on:
+                STATE["load_on"] += 1
+            else:
+                STATE["load_off"] += 1
+                kept = _as_cities(getattr(obj, "local_cities", None))
+                if kept:
+                    _say(log, "info",
+                         "[城市闸门] 开关是关的：%d 个白名单城市留在 config.json 里，"
+                         "本次不启用（要开就在「城市筛选」窗口打开开关）", len(kept))
+                obj.local_cities = []
+        except Exception as exc:
+            STATE["errors"] += 1
+            _say(log, "warning", "[城市闸门] 开关注入出错（按原版继续）：%s", exc)
+        return obj
+
+    from_dict.__name__ = "from_dict"
+    from_dict.__doc__ = getattr(orig_func, "__doc__", None)
+    from_dict._citygate = True
+    return from_dict
+
+
+def install(log=print):
+    if not _on():
+        log("[城市闸门] BOSS_CITYGATE=0，不装（回到「谁后保存谁说了算」）")
+        return False
+    done = []
+
+    # ① AppConfig.save
+    try:
+        from . import config as cfgmod
+        cls = getattr(cfgmod, "AppConfig", None)
+        if cls is None:
+            raise RuntimeError("config 里没有 AppConfig")
+        if not getattr(cls.save, "_citygate", False):
+            cls.save = _make_save(cls.save, log)
+            done.append("AppConfig.save")
+    except Exception as exc:
+        log("[城市闸门] AppConfig.save 包不上（白名单仍可能被覆盖）：%s" % exc)
+
+    # ② GreetConfig.from_dict（classmethod，得从 __dict__ 里取原函数）
+    try:
+        from . import boss_greet
+        cls = getattr(boss_greet, "GreetConfig", None)
+        if cls is None:
+            raise RuntimeError("boss_greet 里没有 GreetConfig")
+        cm = cls.__dict__.get("from_dict")
+        if cm is None:
+            raise RuntimeError("GreetConfig 没有 from_dict")
+        func = getattr(cm, "__func__", cm)
+        if not getattr(func, "_citygate", False):
+            setattr(cls, "from_dict", classmethod(_make_from_dict(func, log)))
+            done.append("GreetConfig.from_dict")
+    except Exception as exc:
+        log("[城市闸门] 开关包不上（开关会失效）：%s" % exc)
+
+    if not done:
+        return False
+    log("[城市闸门] 已装（%s）：保存设置时以盘上 local_cities 为准（不再覆盖城市筛选窗口的修改）；"
+        "local_cities_on 缺省或 false 时名单保留、闸门停用（默认不启用；BOSS_CITYGATE=0 可关补丁）"
+        % "/".join(done))
+    return True

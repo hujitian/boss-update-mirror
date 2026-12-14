@@ -1,0 +1,172 @@
+# -*- coding: utf-8 -*-
+"""filtertrace.py —— 筛选链路逐函数计时（2026-12-11）。
+
+目的
+----
+真机日志只有四个粗桶：抽屉 / 勾选 / 年龄 / 确定。到底是 doc() 慢、parse() 慢、
+还是点击等待慢，分不出来，之前只能靠猜。这个补丁只做**统计**：
+每岗 apply_spec 结束打一行 INFO，把这一岗每个筛选函数的调用次数/总耗时列出来。
+
+它不改任何筛选行为、不读业务数据、不碰词表/阈值/点击节奏：
+  · 只在函数外面计时，原函数原样调用、原样返回；
+  · 异常原样抛出（先计时再抛，不吞）；
+  · `BOSS_FILTERTRACE=0` 整个不装；删 `bootstrap.PATCHES` 里的 "filtertrace" 回滚。
+
+日志样例
+--------
+[筛选计时] 合计 157.0s | doc 42次 31.2s（命中 38/未中 4）| parse 18次 44.1s |
+pick 15次 44.5s | drawer_open 14次 20.1s | confirm_ex 2次 33.0s |
+set_age_range 1次 64.8s | open_drawer 1次 14.5s | chip_count 3次 0.5s
+"""
+import time
+
+from . import patchutil as pu
+
+BUCKETS = ("doc", "parse", "pick", "drawer_open", "chip_count",
+           "open_drawer", "close_drawer", "clear_all", "dismiss_toast",
+           "confirm_ex", "set_age_range", "apply_spec")
+STATE = {}
+for _b in BUCKETS:
+    STATE[_b] = {"n": 0, "t": 0.0, "err": 0,
+                 "hit": 0, "miss": 0}
+
+
+def _on():
+    return pu.env_on("BOSS_FILTERTRACE", True)
+
+
+def reset():
+    for b in BUCKETS:
+        STATE[b].update({"n": 0, "t": 0.0, "err": 0, "hit": 0, "miss": 0})
+
+
+def _add(b, dt, ok):
+    st = STATE[b]
+    st["n"] += 1
+    st["t"] += dt
+    if not ok:
+        st["err"] += 1
+
+
+def _wrap(fu, name, bucket, log):
+    orig = getattr(fu, name, None)
+    if not callable(orig) or getattr(orig, "_filtertrace", False):
+        return False
+
+    if bucket == "doc":
+        def doc(*a, **kw):
+            main = a[0] if a else kw.get("main")
+            key = 0
+            try:
+                key = int(main or 0)
+            except Exception:
+                key = 0
+            pre = fu._doc_cache.get(key) if key else None
+            t0 = time.perf_counter()
+            ok = False
+            try:
+                v = orig(*a, **kw)
+                ok = True
+                return v
+            finally:
+                dt = time.perf_counter() - t0
+                _add("doc", dt, ok)
+                post = fu._doc_cache.get(key) if key else None
+                STATE["doc"]["hit" if (pre is not None and post is pre)
+                             else "miss"] += 1
+        fn = doc
+    else:
+        def wrapped(*a, **kw):
+            t0 = time.perf_counter()
+            ok = False
+            try:
+                v = orig(*a, **kw)
+                ok = True
+                return v
+            finally:
+                _add(bucket, time.perf_counter() - t0, ok)
+        fn = wrapped
+
+    fn.__name__ = getattr(orig, "__name__", name)
+    fn.__doc__ = getattr(orig, "__doc__", None)
+    fn._filtertrace = True
+    setattr(fu, name, fn)
+    return True
+
+
+def _wrap_spec(fu, log):
+    orig = getattr(fu, "apply_spec", None)
+    if not callable(orig) or getattr(orig, "_filtertrace", False):
+        return False
+
+    def apply_spec(*a, **kw):
+        reset()
+        t0 = time.perf_counter()
+        ok = False
+        try:
+            v = orig(*a, **kw)
+            ok = True
+            return v
+        finally:
+            dt = time.perf_counter() - t0
+            _add("apply_spec", dt, ok)
+            lg = a[2] if len(a) > 2 else kw.get("log")
+            if lg is None:
+                lg = log
+            parts = []
+            for b in ("doc", "parse", "pick", "drawer_open", "chip_count",
+                      "open_drawer", "close_drawer", "clear_all",
+                      "dismiss_toast", "confirm_ex", "set_age_range"):
+                st = STATE[b]
+                if not st["n"]:
+                    continue
+                txt = "%s %d次 %.2fs" % (b, st["n"], st["t"])
+                if b == "doc":
+                    txt += "（命中 %d/未中 %d）" % (st["hit"], st["miss"])
+                if st["err"]:
+                    txt += "（异常 %d）" % st["err"]
+                parts.append(txt)
+            pu.say(lg, "[筛选计时] 合计 %.2fs | %s",
+                   dt, " | ".join(parts) or "没有可统计的筛选调用")
+    apply_spec.__name__ = getattr(orig, "__name__", "apply_spec")
+    apply_spec.__doc__ = getattr(orig, "__doc__", None)
+    apply_spec._filtertrace = True
+    fu.apply_spec = apply_spec
+    return True
+
+
+def install(log=print):
+    if not _on():
+        pu.say(log, "[筛选计时] BOSS_FILTERTRACE=0，不装")
+        return False
+    try:
+        from . import filter_ui as fu
+    except Exception as exc:
+        pu.say(log, "[筛选计时] filter_ui 导入失败，不装：%r", exc)
+        return False
+    if getattr(fu, "_filtertrace", False):
+        return False
+    done = []
+    for name, bucket in (("doc", "doc"), ("parse", "parse"), ("pick", "pick"),
+                         ("drawer_open", "drawer_open"),
+                         ("chip_count", "chip_count"),
+                         ("open_drawer", "open_drawer"),
+                         ("close_drawer", "close_drawer"),
+                         ("clear_all", "clear_all"),
+                         ("dismiss_toast", "dismiss_toast"),
+                         ("confirm_ex", "confirm_ex"),
+                         ("set_age_range", "set_age_range")):
+        try:
+            if _wrap(fu, name, bucket, log):
+                done.append(name)
+        except Exception as exc:
+            pu.say(log, "[筛选计时] 包 %s 失败（不影响筛选）：%r", name, exc)
+    try:
+        if _wrap_spec(fu, log):
+            done.append("apply_spec")
+    except Exception as exc:
+        pu.say(log, "[筛选计时] 包 apply_spec 失败（不影响筛选）：%r", exc)
+    fu._filtertrace = True
+    pu.say(log, "[筛选计时] 已装：%s —— 只计时不改行为，每岗一行。",
+           "、".join(done))
+    return bool(done)

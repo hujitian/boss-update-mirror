@@ -1,0 +1,574 @@
+# -*- coding: utf-8 -*-
+"""batchship.py —— 每批收尾落一份「批次记录」，并把日志自动送出去（2026-11-30）。
+
+用户原话（2026-11-30）：
+    「看能不能想办法能跨网络收集这个程序的日志更新以及问题，所以日志当中一定要
+      详细记载问题 …… 日志这边我也可以定位发现问题来解决，远程自动没打一次就
+      上传一次」
+
+做什么
+------
+1. **每批收尾写记录**（正常结束 / 点了停止 / 风控中止 / 异常，都算一批）：
+   `logs/批次记录.jsonl` 追加一行结构化记录 —— 批次号、账号、身份来路
+   （live 实读 / ui 亲手改 / cfg 沿用 / anon 未识别）、岗位名单、每岗 done 与状态、
+   本次确认数、停止原因、耗时、异常类型、本批 ERROR/WARNING 摘要、
+   版本 / build / 补丁戳 / 机器名。
+   同时覆盖写 `logs/最近批次.md`（人眼看的那一份，远程排查先看它）。
+2. **记录写完就自动上传**：起一个独立子进程跑
+   `日志回传.py --upload --days <n>`（LAN 接收端 → SMTP 邮件 → 目录，配了几条走几条），
+   不阻塞界面、失败不影响跑批、下一批再传。节流默认 180 秒。
+
+为什么要单独写一份记录
+----------------------
+`[批次结果]` 那行只在**跑完**时打，而且不含账号、岗位名单、筛选条件、本批告警；
+真出事（停整批 / 打不了招呼）远程只能靠人回忆。这一份是给「事后定位」用的：
+拿 `批次记录.jsonl` 按账号、按岗位、按原因一筛，哪批谁跑的、卡在哪、当时什么版本，
+全在一行里。
+
+配置（config.json → logs.ship，都可缺省）
+    after_batch          true/false，默认 **false**（2026-12-05 起：不再每批自动传，
+                          要传就点主界面「导出诊断」；想恢复自动传写 true）
+    after_batch_min_s    最小间隔秒，默认 180（防一批接一批刷爆）
+    after_batch_days     诊断包里带几天日志，默认 2
+
+开关
+    BOSS_BATCHSHIP=0         整个补丁不装
+    BOSS_BATCHSHIP_UPLOAD=1  临时打开每批自动上传（默认关）
+    BOSS_BATCHSHIP_UPLOAD=0  只写记录、不自动上传（跟默认一样）
+    BOSS_BATCHSHIP_DRYRUN=1  只记「本该上传」，不真起子进程（离线测试用）
+
+红线：只读日志和运行态；不碰登录态、不碰验证码、不抓接口；不改判定/词表/阈值/
+点击节奏；上传的是诊断包（不含账本、简历、config 原件，词表只留条数）。
+回滚：从 bootstrap.PATCHES 删 "batchship"（文件留着），或 BOSS_BATCHSHIP=0。
+"""
+
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+APP_DIR = os.environ.get("BOSS_APPDIR") or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))
+LOGS = os.path.join(APP_DIR, "logs")
+REC = os.path.join(LOGS, "批次记录.jsonl")
+LATEST = os.path.join(LOGS, "最近批次.md")
+UPD = os.path.join(APP_DIR, ".update")
+STATE = os.path.join(UPD, "batchship_state.json")
+UPLOAD_LOG = os.path.join(LOGS, "batchship-upload.log")
+SHIP = os.path.join(APP_DIR, "日志回传.py")
+
+MAX_WARN = 40            # 每批最多留多少条告警/错误（再多也够定位了）
+MAX_LINE = 220           # 单行截断长度
+
+# 这些行对远程定位最有用：等级是 WARNING/ERROR 的全留，另外按关键字挑
+_KEEP = ("停整批", "[批次结果]", "[账号]", "[账号额度]", "[本次放宽]", "[回岗]",
+         "[筛选]", "[白屏", "[续命", "[切岗", "[风控", "[上限", "[验证码",
+         "[几何", "[摆正", "[重启")
+
+_TS = re.compile(r"^(?:(\d{4}-\d{2}-\d{2}) )?(\d{2}:\d{2}:\d{2})(?:,(\d{3}))?")
+
+
+def _parse_log_ts(text, now=None):
+    try:
+        from . import runtime_state
+        match = _TS.match(text or "")
+        if not match:
+            return None
+        value = ((match.group(1) + " " if match.group(1) else "")
+                 + match.group(2)
+                 + (("," + match.group(3)) if match.group(3) else ""))
+        return runtime_state.parse_timestamp(value, now=now)
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------- 小工具
+def _read_json(p, default):
+    try:
+        with io.open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else default
+    except Exception:
+        return default
+
+
+def _write_json(p, obj):
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = p + ".tmp"
+        with io.open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, p)
+        return True
+    except Exception:
+        return False
+
+
+def _cfg():
+    try:
+        with io.open(os.path.join(APP_DIR, "config.json"), encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        d = {}
+    s = (d.get("logs") or {}).get("ship") or {}
+    try:
+        gap = float(s.get("after_batch_min_s") if s.get("after_batch_min_s") is not None else 180)
+    except Exception:
+        gap = 180.0
+    try:
+        days = int(s.get("after_batch_days") or 2)
+    except Exception:
+        days = 2
+    return {
+        # 2026-12-05 安全整改：诊断包里带界面读到的文字（姓名/公司/职位），
+        # 默认不再每批自动外传 —— 要传就点「导出诊断」。
+        "on": bool(s.get("after_batch", False)),
+        "gap": max(0.0, gap),
+        "days": max(1, min(14, days)),
+        "has_channel": bool(str(s.get("url") or "").strip()
+                            or (s.get("urls") or [])
+                            or (isinstance(s.get("smtp"), dict) and s["smtp"].get("host"))
+                            or str(s.get("dir") or "").strip()),
+    }
+
+
+def _log_path(day=None):
+    return os.path.join(LOGS, "app-%s.log" % (day or time.strftime("%Y%m%d")))
+
+
+def _say(log, level, fmt, *args):
+    msg = fmt % args if args else fmt
+    for name in (level, "info"):
+        fn = getattr(log, name, None)
+        if callable(fn):
+            try:
+                fn(msg)
+                return
+            except Exception:
+                continue
+    try:
+        print(msg)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- 日志摘要
+def _lines_since(t0, limit=MAX_WARN):
+    """本批开跑以来的告警/错误行（读今天的 app 日志；跨零点读昨天的尾巴）。"""
+    out = []
+    paths = [_log_path()]
+    try:
+        y = time.strftime("%Y%m%d", time.localtime(time.time() - 86400))
+        if t0 and t0 < time.mktime(time.strptime(time.strftime("%Y-%m-%d"), "%Y-%m-%d")):
+            paths.insert(0, _log_path(y))
+    except Exception:
+        pass
+    for p in paths:
+        if not os.path.isfile(p):
+            continue
+        try:
+            with io.open(p, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    ts = _parse_log_ts(line)
+                    if ts is None:
+                        continue
+                    if t0 and ts < t0 - 1:
+                        continue
+                    s = line.rstrip()
+                    up = s.upper()
+                    keep = (" WARNING " in up or " ERROR " in up
+                            or any(k in s for k in _KEEP))
+                    if keep:
+                        out.append(s[:MAX_LINE])
+        except Exception:
+            continue
+    return out[-limit:]
+
+
+# ---------------------------------------------------------------- 批次事实
+def _post_facts(runner):
+    """岗位名单 + 每岗 done/状态 + 该岗的筛选条件（数字/档位，不含词表）。"""
+    facts = []
+    data = {}
+    try:
+        data = getattr(getattr(runner, "progress", None), "data", None) or {}
+    except Exception:
+        data = {}
+    rows = {str(r.get("name") or ""): r for r in (data.get("posts") or [])
+            if isinstance(r, dict)}
+    profiles = {}
+    try:
+        cfg = getattr(runner, "cfg", None)
+        profiles = getattr(cfg, "post_profiles", None) or {}
+        if not isinstance(profiles, dict):
+            profiles = {}
+    except Exception:
+        profiles = {}
+    for p in (getattr(runner, "posts", None) or []):
+        name = str(getattr(p, "post_name", "") or getattr(p, "name", "") or "")
+        if not name:
+            continue
+        row = rows.get(name) or {}
+        prof = profiles.get(name) or {}
+        facts.append({
+            "post": name,
+            "done": int(row.get("done") or 0),
+            "status": str(row.get("status") or ""),
+            "filter": prof.get("filter") if isinstance(prof.get("filter"), dict) else None,
+            "min_hits": prof.get("keyword_min_hits"),
+            "kw_count": len(prof.get("keywords") or []),
+        })
+    return facts, str(data.get("stop_reason") or "")
+
+
+def _ledger_count(batch):
+    """本批账本里确认了几个人；空 batch 永不吸收历史记录。"""
+    if not str(batch or "").strip():
+        return 0, "空批次（拒绝匹配历史账本）"
+    try:
+        from . import statreport
+        n = statreport.count_batch(batch, require_verified=True)
+        if n is not None:
+            return int(n), "账本（有回执证据）"
+    except Exception:
+        pass
+    try:
+        n = 0
+        with io.open(os.path.join(LOGS, "greet_log.jsonl"), encoding="utf-8",
+                     errors="replace") as f:
+            for line in f:
+                if batch and batch not in line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue
+                if (str(r.get("batch") or "") == batch
+                        and str(r.get("result") or "") == "ok"):
+                    try:
+                        from . import verifyproof
+                        if verifyproof.verified_row(r):
+                            n += 1
+                    except Exception:
+                        pass
+        return n, "账本直读（有回执证据）"
+    except Exception:
+        return 0, "读不到"
+
+
+def _acct_facts():
+    out = {"acct": "", "identity": "", "quota": "", "switches": 0}
+    try:
+        from . import acctscope
+        out["acct"] = acctscope.current() or ""
+        try:
+            out["identity"] = acctscope.identity_source() or ""
+        except Exception:
+            out["identity"] = str(acctscope.STATE.get("identity") or "")
+        if out["acct"]:
+            try:
+                out["quota"] = acctscope.quota_line(out["acct"])
+            except Exception:
+                out["quota"] = ""
+        out["switches"] = int(acctscope.STATE.get("switches") or 0)
+    except Exception:
+        pass
+    return out
+
+
+def _version():
+    d = _read_json(os.path.join(APP_DIR, "版本.json"), {})
+    return {"version": str(d.get("version") or ""), "build": int(d.get("build") or 0),
+            "stamp": str(d.get("patch_stamp") or ""), "patches": int(d.get("patches") or 0)}
+
+
+# ---------------------------------------------------------------- 写记录
+def _append_jsonl(rec):
+    try:
+        os.makedirs(LOGS, exist_ok=True)
+        with io.open(REC, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return True
+    except Exception:
+        return False
+
+
+def _write_latest(rec):
+    """人眼看的那份：最近一批的要点 + 问题清单 + 上一批对比。"""
+    prev = []
+    try:
+        with io.open(REC, encoding="utf-8", errors="replace") as f:
+            prev = [json.loads(x) for x in f if x.strip()][-6:]
+    except Exception:
+        prev = []
+    L = []
+    L.append("# 最近批次（%s）" % rec.get("at", ""))
+    L.append("")
+    L.append("| 项 | 值 |")
+    L.append("|---|---|")
+    L.append("| 批次 | `%s` |" % rec.get("batch", ""))
+    L.append("| 结果 | %s |" % rec.get("outcome", ""))
+    L.append("| 原因 | %s |" % (rec.get("reason") or "-"))
+    L.append("| 账号 | %s（%s） |" % (rec.get("account") or "未识别",
+                                     rec.get("identity") or "-"))
+    L.append("| 今日额度 | %s |" % (rec.get("quota") or "-"))
+    L.append("| 本次确认 | %s（%s） |" % (rec.get("confirmed"), rec.get("confirmed_by")))
+    L.append("| 耗时 | %s 秒 |" % rec.get("elapsed_s"))
+    L.append("| 岗位 | %s |" % (rec.get("posts_total") or 0))
+    L.append("| 版本 | %s build %s / %s 补丁 / 戳 %s |"
+             % (rec.get("version"), rec.get("build"), rec.get("patches"), rec.get("stamp")))
+    L.append("| 上传 | %s |" % (rec.get("upload") or "-"))
+    L.append("| 团队汇总 | %s |" % (rec.get("team") or "-"))
+    L.append("")
+    posts = rec.get("posts") or []
+    if posts:
+        L.append("## 岗位")
+        L.append("")
+        L.append("| 岗位 | done | 状态 | 年龄 | 经验 | 学历 | 薪资 | 最低命中 |")
+        L.append("|---|---|---|---|---|---|---|---|")
+        for p in posts:
+            fl = p.get("filter") or {}
+            def g(k):
+                v = fl.get(k)
+                return "/".join(v) if isinstance(v, list) else (v or "-")
+            L.append("| %s | %s | %s | %s | %s | %s | %s | %s |" % (
+                p.get("post"), p.get("done"), p.get("status") or "-",
+                g("年龄"), g("经验要求"), g("学历要求"), g("薪资待遇"), p.get("min_hits")))
+        L.append("")
+    probs = rec.get("problems") or []
+    L.append("## 本批问题（%d 条）" % len(probs))
+    L.append("")
+    if probs:
+        L.append("```")
+        L.extend(probs)
+        L.append("```")
+    else:
+        L.append("没有 WARNING/ERROR。")
+    if prev:
+        L.append("")
+        L.append("## 最近几批")
+        L.append("")
+        L.append("| 时间 | 批次 | 账号 | 结果 | 原因 | 确认 |")
+        L.append("|---|---|---|---|---|---|")
+        for r in prev:
+            L.append("| %s | %s | %s | %s | %s | %s |" % (
+                str(r.get("at") or "")[5:16], r.get("batch", ""),
+                r.get("account") or "未识别", r.get("outcome", ""),
+                (r.get("reason") or "-")[:40], r.get("confirmed")))
+    try:
+        with io.open(LATEST, "w", encoding="utf-8") as f:
+            f.write("\n".join(L) + "\n")
+        return True
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- 上传
+def _launch_upload(days, batch, log):
+    """独立子进程跑 日志回传.py --upload；不阻塞、不抛。返回描述文字。"""
+    if os.environ.get("BOSS_BATCHSHIP_DRYRUN", "").strip() in ("1", "true", "on"):
+        return "dry-run（没有真上传）"
+    if not os.path.isfile(SHIP):
+        return "找不到 日志回传.py"
+    py = sys.executable or "python"
+    cmd = [py, "-X", "utf8", SHIP, "--upload", "--days", str(days), "--app", APP_DIR]
+    flags = 0
+    for name in ("CREATE_NO_WINDOW", "DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP"):
+        flags |= int(getattr(subprocess, name, 0) or 0)
+    try:
+        os.makedirs(LOGS, exist_ok=True)
+        out = open(UPLOAD_LOG, "ab")
+    except Exception:
+        out = subprocess.DEVNULL
+    try:
+        p = subprocess.Popen(cmd, cwd=APP_DIR, stdout=out, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, creationflags=flags,
+                             close_fds=True)
+        return "已起上传进程 pid=%s（批次 %s，结果见 logs\\batchship-upload.log）" % (p.pid, batch)
+    except Exception as exc:
+        return "起上传进程失败：%s" % exc
+    finally:
+        try:
+            if out is not subprocess.DEVNULL:
+                out.close()
+        except Exception:
+            pass
+
+
+def _maybe_upload(rec, log):
+    cfg = _cfg()
+    env = os.environ.get("BOSS_BATCHSHIP_UPLOAD", "").strip().lower()
+    if env in ("1", "true", "on", "yes"):
+        pass                      # 临时打开
+    elif not cfg["on"]:
+        return "未开启（默认不自动上传；点「导出诊断」才传，或 logs.ship.after_batch=true）"
+    elif env in ("0", "false", "off", "no"):
+        return "已关（BOSS_BATCHSHIP_UPLOAD=0）"
+    if not cfg["has_channel"]:
+        return "没配日志通道（logs.ship.url / urls / smtp / dir），包留在本地"
+    st = _read_json(STATE, {})
+    now = time.time()
+    last = float(st.get("last_upload_at") or 0)
+    gap = float(cfg["gap"] or 0)
+    # 出问题的一批别等 3 分钟：缩到 60 秒内必传，方便尽快定位
+    if str(rec.get("outcome") or "") not in ("成功", "ok", "success"):
+        gap = min(gap, 60.0) if gap else 60.0
+    if gap and now - last < gap:
+        return "节流中（距上次 %d 秒 < %d 秒）" % (now - last, gap)
+    msg = _launch_upload(cfg["days"], rec.get("batch", ""), log)
+    st["last_upload_at"] = now
+    st["last_batch"] = rec.get("batch", "")
+    st["last_msg"] = msg
+    st["uploads"] = int(st.get("uploads") or 0) + (0 if ("失败" in msg or "找不到" in msg) else 1)
+    _write_json(STATE, st)
+    return msg
+
+
+# ---------------------------------------------------------------- 装配
+def install(log=print):
+    """装上批次记录 + 自动上传。返回 True = 装上了。"""
+    if os.environ.get("BOSS_BATCHSHIP", "").strip().lower() in ("0", "false", "off", "no"):
+        log("[批次记录] BOSS_BATCHSHIP=0，跳过")
+        return False
+    try:
+        from . import boss_greet
+    except Exception as exc:
+        log("[批次记录] 装不上（不影响跑批）：%s" % exc)
+        return False
+    cls = getattr(boss_greet, "GreetRunner", None)
+    if cls is None:
+        log("[批次记录] 找不到 GreetRunner（版本对不上？）")
+        return False
+    if getattr(cls, "_bs_installed", False):
+        return True
+    glog = getattr(boss_greet, "log", None)
+
+    # ---------- ① 开批：记开始时间（日志摘要从这里往后挑） ----------
+    # 注意调用顺序（反汇编 `run()` 已确认）：run() → _run_all() → … → _log_run_result()，
+    # 批次结果是在 run 里面写的。所以**不能**在 _run_all 的 finally 里收尾 ——
+    # 那时 _log_run_result 还没跑，会把一批记成「未知」。收尾挂在 _log_run_result；
+    # 兜底挂在 run 的 finally（真异常没走到批次结果时才用得上）。
+    _orig_run_all = getattr(cls, "_run_all", None)
+
+    def _run_all_bs(self, *a, **k):
+        if not getattr(self, "_bs_t0", None):
+            self._bs_t0 = time.time()
+        return _orig_run_all(self, *a, **k)
+
+    if _orig_run_all is not None:
+        _run_all_bs.__name__ = "_run_all"
+        _run_all_bs.__doc__ = getattr(_orig_run_all, "__doc__", None)
+        cls._run_all = _run_all_bs
+
+    _orig_run = getattr(cls, "run", None)
+
+    def _run_bs(self, *a, **k):
+        self._bs_t0 = time.time()
+        self._bs_done = False
+        try:
+            return _orig_run(self, *a, **k)
+        finally:
+            # run 结束还没写过批次结果（抛异常/提前 return）→ 留一条，信息少也比没有强
+            if not getattr(self, "_bs_done", False):
+                try:
+                    _finish(self, "未知（run 结束但没写批次结果）", "-", "",
+                            self._bs_t0, log, glog)
+                except Exception:
+                    pass
+
+    if _orig_run is not None:
+        _run_bs.__name__ = "run"
+        _run_bs.__doc__ = getattr(_orig_run, "__doc__", None)
+        cls.run = _run_bs
+
+    # ---------- ② 收批：批次结果写完，落记录 + 触发上传 ----------
+    _orig_lr = getattr(cls, "_log_run_result", None)
+    if _orig_lr is not None:
+        def _log_run_result_bs(self, outcome, error_type, error_cause, *a, **k):
+            try:
+                return _orig_lr(self, outcome, error_type, error_cause, *a, **k)
+            finally:
+                try:
+                    _finish(self, outcome, error_type, error_cause,
+                            getattr(self, "_bs_t0", time.time()), log, glog)
+                except Exception:
+                    pass
+
+        _log_run_result_bs.__name__ = "_log_run_result"
+        _log_run_result_bs.__doc__ = getattr(_orig_lr, "__doc__", None)
+        # 把内层包装的标记带出来：statreport 的 _stat_fix、别的补丁的记号。
+        # 链上还挂着它们，自检脚本按属性找的时候不能因为多包了一层就看不见。
+        for _attr in ("_stat_fix", "_rl_batch_installed"):
+            try:
+                if getattr(_orig_lr, _attr, None):
+                    setattr(_log_run_result_bs, _attr, getattr(_orig_lr, _attr))
+            except Exception:
+                pass
+        cls._log_run_result = _log_run_result_bs
+    else:
+        log("[批次记录] 没有 _log_run_result（版本对不上），只在 run 收尾写一条")
+
+    cls._bs_installed = True
+    _say(log, "info",
+         "[批次记录] 已装：每批写 logs\\批次记录.jsonl + logs\\最近批次.md；"
+         "自动上传默认关（2026-12-05），要传点「导出诊断」，"
+         "或 logs.ship.after_batch=true / BOSS_BATCHSHIP_UPLOAD=1 恢复")
+    return True
+
+
+def _finish(self, outcome, error_type, error_cause, t0, log, glog):
+    """一批收尾：组记录 → 落盘 → 上传。所有异常就地吞掉，绝不影响跑批。"""
+    if getattr(self, "_bs_done", False):
+        return
+    self._bs_done = True
+    acct = _acct_facts()
+    posts, stop_reason = _post_facts(self)
+    batch = str(getattr(self, "batch_id", "") or "")
+    n, how = _ledger_count(batch)
+    ver = _version()
+    try:
+        elapsed = round(float(time.time() - float(t0 or time.time())), 1)
+    except Exception:
+        elapsed = None
+    reason = str(error_cause or stop_reason or "").strip() or "-"
+    rec = {
+        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "batch": batch,
+        "outcome": str(outcome or ""),
+        "error_type": str(error_type or ""),
+        "reason": reason,
+        "elapsed_s": elapsed,
+        "account": acct["acct"],
+        "identity": acct["identity"],
+        "quota": acct["quota"],
+        "confirmed": n,
+        "confirmed_by": how,
+        "posts_total": len(posts),
+        "posts": posts,
+        "problems": _lines_since(t0),
+        "version": ver["version"],
+        "build": ver["build"],
+        "patches": ver["patches"],
+        "stamp": ver["stamp"],
+        "machine": os.environ.get("COMPUTERNAME") or "",
+        "dry_run": bool(getattr(self, "dry_run", False)),
+    }
+    rec["upload"] = _maybe_upload(rec, log)
+    # 2026-12-07：团队汇总 —— 把这一批的计数摘要推到中转端 /team（操作者那台机器），
+    # 多台电脑的打招呼数据并成一张表。后台线程发，失败只留一行，不阻塞跑批。
+    try:
+        from . import teampush
+        rec["team"] = teampush.push(rec, log=glog if glog is not None else log)
+    except Exception as exc:
+        rec["team"] = "团队汇总补丁缺失/异常：%r" % (exc,)
+    _append_jsonl(rec)
+    _write_latest(rec)
+    _say(glog if glog is not None else log,
+         "info" if str(outcome) in ("成功", "ok", "success") else "warning",
+         "[批次记录] %s %s：确认 %s 人（%s），岗位 %s，耗时 %s 秒，原因=%s；上传=%s；汇总=%s"
+         % (batch, rec["outcome"] or "-", n, how, len(posts), elapsed, reason,
+            rec["upload"], rec.get("team") or "-"))
+    return rec

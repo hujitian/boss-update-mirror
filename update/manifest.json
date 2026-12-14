@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.49",
- "build": 202612140944,
- "patch_stamp": "e5e76413",
+ "version": "2.16.50",
+ "build": 202612141002,
+ "patch_stamp": "f0d529fe",
  "patches": 146,
- "created_at": "2026-12-14 09:49:13",
+ "created_at": "2026-12-14 10:03:12",
  "host": "Win10-2026JPCXK",
- "notes": "",
+ "notes": "2.16.50 plaintext mirror + source union + LAN fix",
  "files": [
   {
    "path": "boot.pyw",
@@ -143,9 +143,9 @@
   },
   {
    "path": "rpa_replica/cfgsafe.py",
-   "sha256": "dd53120d7fe1813649a3d292fcf984a956b4ec20b602a121a2ac4386f2cc5f1a",
-   "size": 11165,
-   "mtime": 1796650069
+   "sha256": "9bc59e5d7bf45046bc08af5de5a07df2b90dfc2aaf9a6372e903c76e965753a5",
+   "size": 11910,
+   "mtime": 1797213626
   },
   {
    "path": "rpa_replica/chatnav.py",
@@ -1859,7 +1859,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612140944,
+ "min_build": 202612141002,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1874,18 +1874,12 @@
  ],
  "expires": "2027-03-14",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.49.exe.enc",
-  "sha256": "e42ebdef94f87faab139522abddedd2c551254ffa92a0c5742066770189a1bf1",
-  "size": 55746910,
-  "version": "2.16.49",
-  "build": 202612140944
+  "path": "setup/BOSS-Setup-v2.16.50.exe",
+  "sha256": "2a13b5cad58e88cf4fe1bc2eac64e021d588b71f33396dfbfab9cf70dda985cc",
+  "size": 55748867,
+  "version": "2.16.50",
+  "build": 202612141002
  },
- "enc": {
-  "alg": "blake2b-ctr-etm",
-  "v": 1,
-  "key_fp": "42574e2a",
-  "suffix": ".enc"
- },
- "sig_ed": "d647c7fa756f6986c922c4d06de87e5d7fb338de36c4989b886ae26cbcdf6944303285f8e1a28dcb529a88fc6ea1d4f6ed8787e78867fbd995811e4cea08d60e",
- "sig": "2bbe6a1a6212f5252b3ca795838d783083eaa4912cf52448c8c8e626491eaf64"
+ "sig_ed": "8fa837913644b38448cada7a042fbdca4c565b9f6396576249dfae5a3913a56f0c33202eb313f8c6ae7e5b36438af7bb429c4163be410290de8d2f26bc532d0a",
+ "sig": "22f7ae49d2a17482cd53078e6e23d33660555a7776e40b76e806ebabf6e2d6b0"
 }

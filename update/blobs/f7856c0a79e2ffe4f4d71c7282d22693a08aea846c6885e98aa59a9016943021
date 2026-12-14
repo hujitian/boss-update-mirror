@@ -1,0 +1,317 @@
+# -*- coding: utf-8 -*-
+"""batchguard.py —— 跑批硬闸：同一时刻只许一个跑批，上一次卡死的强制清掉（2026-11-21）。
+
+用户 2026-11-20 23:5x 原话：
+    「只允许一个进行，然后一定要强制关掉上一个卡死的程序……判断的一定要非常准确」
+
+做法
+----
+· 认「自己人」只认命令行：python.exe / pythonw.exe 的命令行里带
+  run_greet.py / run_user*.py / run_one.py / run_qe*.py / run_sprint*.py —— 别的一律不碰；
+· 上一个跑批（或跑批的父进程）还活着：先给 3 秒自己退，再 taskkill /T /F；
+· 桌面界面（boot.pyw）活着会占单实例锁：先 PostMessage WM_CLOSE，
+  3 秒不退再 taskkill；
+· 最后写 logs/batch.lock（pid + 起跑时间），正常退出/异常都删。
+· 判断「卡死」不看 CPU：命令行还在、进程还在，就算它占着位置；
+  真要区分「活着在干活」和「卡死」由调用方决定 —— 跑批入口默认一律清掉，
+  因为同一时刻本来就只许一个。
+
+用法
+----
+    from rpa_replica import batchguard
+    batchguard.ensure_single(log=print)     # run_greet.py 一进来就调
+"""
+import ctypes
+import io
+import json
+import os
+import subprocess
+import time
+
+try:
+    from . import runtime_state
+except Exception:
+    runtime_state = None
+
+SELF_SCRIPTS = ("run_greet.py", "run_user", "run_one.py", "run_qe", "run_sprint")
+LOCK_NAME = "batch.lock"
+PROGRESS_NAME = "progress.json"
+LIVE_NAME = "live.json"
+FRESH_S = 180.0               # progress.json 多久没更新就不算「在跑」
+LIVE_FRESH_S = 150.0
+WM_CLOSE = 0x0010
+Tk_CLASS = "TkTopLevel"
+_NO_WIN = 0x08000000          # CREATE_NO_WINDOW：pythonw 里起子进程也别闪黑框
+
+
+def _appdir():
+    return os.environ.get("BOSS_APPDIR") or os.getcwd()
+
+
+def _lock_path():
+    logs = os.path.join(_appdir(), "logs")
+    try:
+        os.makedirs(logs, exist_ok=True)
+    except Exception:
+        pass
+    return os.path.join(logs, LOCK_NAME)
+
+
+def _ps_json(script):
+    """跑一段 PowerShell，返回解析后的 JSON（失败返回 None）。"""
+    try:
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-Command", script],
+            stderr=subprocess.DEVNULL, timeout=20,
+            creationflags=_NO_WIN)
+        txt = out.decode("utf-8", "replace").strip()
+        if not txt:
+            return None
+        return json.loads(txt)
+    except Exception:
+        return None
+
+
+def _procs():
+    """[{pid, ppid, cmd}] —— 只查 python*.exe，别去翻全系统。"""
+    script = (
+        "Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe'\" "
+        "| Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress"
+    )
+    data = _ps_json(script)
+    if data is None:
+        return []
+    if isinstance(data, dict):
+        data = [data]
+    out = []
+    for row in data:
+        try:
+            out.append({"pid": int(row.get("ProcessId")),
+                        "ppid": int(row.get("ParentProcessId") or 0),
+                        "cmd": row.get("CommandLine") or ""})
+        except Exception:
+            continue
+    return out
+
+
+def _ours(proc):
+    cmd = (proc.get("cmd") or "").lower()
+    return any(s.lower() in cmd for s in SELF_SCRIPTS)
+
+
+def _gui_procs(procs):
+    return [p for p in procs if "boot.pyw" in (p.get("cmd") or "").lower()]
+
+
+def _kill(pid, log):
+    try:
+        subprocess.call(["taskkill", "/PID", str(int(pid)), "/T", "/F"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        timeout=15, creationflags=_NO_WIN)
+        log("[guard] 已强制结束 pid=%s" % pid)
+        return True
+    except Exception as exc:
+        log("[guard] 结束 pid=%s 失败：%s" % (pid, exc))
+        return False
+
+
+def _close_tk(log, only_pids=None):
+    """给旧界面的 Tk 主窗发 WM_CLOSE（优雅），返回关掉几只。
+
+    only_pids：只关这些 pid 的窗口（必须传）。以前不按 pid 过滤，
+    会把「城市筛选 / 招呼总览」这类独立小窗口也一起关掉（2026-11-21 修）。
+    """
+    try:
+        from . import win32 as _w
+    except Exception:
+        return 0
+    hits = []
+    only = set(int(p) for p in (only_pids or []))
+    if not only:
+        return 0
+    try:
+        for row in _w.enum_windows():
+            hwnd, pid, cls, _title = row
+            if (cls or "") == Tk_CLASS and int(pid) in only:
+                hits.append(int(hwnd))
+    except Exception:
+        return 0
+    u = ctypes.windll.user32
+    for h in hits:
+        try:
+            u.PostMessageW(h, WM_CLOSE, 0, 0)
+        except Exception:
+            pass
+    if hits:
+        log("[guard] 给旧界面发了 WM_CLOSE（%d 只）" % len(hits))
+    return len(hits)
+
+
+def _self_chain(procs):
+    """自己 + 父/祖父链（最多 6 层）。这些永远不许杀 ——
+    run_user/run_one 这类排队父进程的命令行里也带我们的关键字，
+    不排除的话 taskkill /T 会把正在跑的这一批连根拔掉。"""
+    by_pid = {}
+    for p in procs:
+        by_pid[p["pid"]] = p
+    chain = set()
+    cur = os.getpid()
+    for _ in range(6):
+        chain.add(cur)
+        p = by_pid.get(cur)
+        if not p:
+            break
+        cur = int(p.get("ppid") or 0)
+        if not cur:
+            break
+    return chain
+
+
+def _read_json(name):
+    try:
+        with io.open(os.path.join(_appdir(), "logs", name), encoding="utf-8",
+                     errors="replace") as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+
+def _age(stamp):
+    """完整/短时间戳到现在几秒；解析不了返回 None。"""
+    if runtime_state is not None:
+        try:
+            return runtime_state.age(stamp)
+        except Exception:
+            pass
+    try:
+        t = time.mktime(time.strptime(str(stamp).strip(), "%Y-%m-%d %H:%M:%S"))
+        return max(0.0, time.time() - t)
+    except Exception:
+        return None
+
+
+def _batch_running():
+    """现在是不是真有一批在跑。返回 (bool, 说明)。
+
+    判据只看磁盘上的两处心跳（都只读）：
+      · logs/progress.json  status=running 且 updated_at 在 FRESH_S 秒内；
+      · logs/live.json      ts 在 LIVE_FRESH_S 秒内、且没标 aborted。
+    崩溃/断电留下的 stale 文件因为时间过了，不会拦人。
+    """
+    pr = _read_json(PROGRESS_NAME)
+    if pr is not None and str(pr.get("status") or "").lower() in (
+            "running", "paused"):
+        # paused 仍占用单批槽位；只有 stopped/done/aborted 才释放。
+        age = _age(pr.get("updated_at"))
+        if age is not None and age <= FRESH_S:
+            step = pr.get("step") or {}
+            status = str(pr.get("status") or "running").lower()
+            return True, ("批次 %s %s：第 %s 步「%s」，%.0f 秒前更新"
+                          % (pr.get("batch") or "?",
+                             "已暂停" if status == "paused" else "还在跑",
+                             step.get("no") or "?",
+                             str(step.get("text") or "")[:40], age))
+    lv = _read_json(LIVE_NAME)
+    if lv is not None and not lv.get("aborted"):
+        age = _age(lv.get("ts"))
+        if age is not None and age <= LIVE_FRESH_S:
+            return True, ("批次 %s 还在跑：%s（%.0f 秒前还在写 live.json）"
+                          % (lv.get("batch") or "?",
+                             str(lv.get("post") or "")[:30], age))
+    return False, ""
+
+
+def _msgbox(text, title="BOSS自动打招呼"):
+    try:
+        ctypes.windll.user32.MessageBoxW(None, text, title, 0x30)
+    except Exception:
+        pass
+
+
+def ensure_single(log=print, wait=3.0, kill_gui=True, refuse_if_running=None):
+    """清掉上一个跑批（和桌面界面），然后占住本批的锁。返回 True = 可以开跑。
+
+    2026-11-29 加的一刀：**已经有一批在跑就不许杀**。
+    桌面快捷方式双击一下，老逻辑会把正在跑的那批（和界面）直接 taskkill ——
+    等于「手一滑整批没了」。现在先看 progress.json / live.json 的心跳：
+    真在跑就弹框说清楚并返回 False（boot.pyw 据此退出），一个进程都不碰。
+    BOSS_GUARD_REFUSE=0 恢复旧行为（强制接管）。
+    """
+    if refuse_if_running is None:
+        refuse_if_running = str(
+            os.environ.get("BOSS_GUARD_REFUSE", "1")).strip().lower() not in (
+                "0", "false", "no", "off")
+    if refuse_if_running:
+        running, why = _batch_running()
+        if running:
+            # 心跳新鲜还不够：得真有跑批进程活着。崩掉/被杀之后 progress.json
+            # 会留着 status=running 的残骸，这时候拦人就等于不让人重启。
+            alive = True
+            try:
+                now_procs = _procs()
+                chain = _self_chain(now_procs)
+                alive = (any(_ours(p) and p["pid"] not in chain for p in now_procs)
+                         or any(p["pid"] not in chain for p in _gui_procs(now_procs)))
+            except Exception:
+                alive = True        # 查不到进程就当它在跑（宁可不碰）
+            if not alive:
+                log("[guard] 心跳说在跑（%s），但跑批进程已经不在了 —— 当成残留，"
+                    "照旧接管" % why)
+            else:
+                log("[guard] 已经有一批在跑（%s）—— 本次启动取消，不去碰它" % why)
+                _msgbox("已经有一批在打招呼：\n%s\n\n"
+                        "· 要停它：到界面上点「停止」；\n"
+                        "· 本次启动已取消，正在跑的那一批没被动过。\n\n"
+                        "（确实要强制接管：设 BOSS_GUARD_REFUSE=0 再启动）" % why)
+                return False
+    log("[guard] 单批硬闸：检查有没有还在跑的旧批次/界面")
+    procs = _procs()
+    chain = _self_chain(procs)
+    mine = [p for p in procs if _ours(p) and p["pid"] not in chain]
+    guis = [p for p in _gui_procs(procs) if p["pid"] not in chain]
+
+    if guis and kill_gui:
+        _close_tk(log, only_pids=[p["pid"] for p in guis])
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            time.sleep(0.4)
+            now = _procs()
+            chain = _self_chain(now)
+            if not [p for p in _gui_procs(now) if p["pid"] not in chain]:
+                break
+        now = _procs()
+        chain = _self_chain(now)
+        left = [p for p in _gui_procs(now) if p["pid"] not in chain]
+        for p in left:
+            _kill(p["pid"], log)
+
+    if mine:
+        log("[guard] 发现旧批次进程 %s，先让它们自己退"
+            % ", ".join(str(p["pid"]) for p in mine))
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            time.sleep(0.4)
+            now = _procs()
+            chain = _self_chain(now)
+            if not [p for p in now if _ours(p) and p["pid"] not in chain]:
+                break
+        now = _procs()
+        chain = _self_chain(now)
+        for p in [p for p in now if _ours(p) and p["pid"] not in chain]:
+            _kill(p["pid"], log)
+
+    # 写锁（只做痕迹，不靠它判活）
+    try:
+        with io.open(_lock_path(), "w", encoding="utf-8") as fh:
+            fh.write("%d %s\n" % (os.getpid(), time.strftime("%Y-%m-%d %H:%M:%S")))
+    except Exception:
+        pass
+    return True
+
+
+def release(log=None):
+    try:
+        os.remove(_lock_path())
+    except Exception:
+        pass

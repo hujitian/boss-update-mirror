@@ -1,0 +1,59 @@
+@echo off
+title 启动 WorkBuddy2API AI 桥
+setlocal EnableExtensions
+set "PKG=%~dp0"
+set "PORTABLE=%PKG%WorkBuddy2API"
+set "LAD=%LOCALAPPDATA%\WorkBuddy2API"
+
+if not exist "%PORTABLE%\install-full.bat" goto NOPKG
+
+rem ---- 1) 本机已经有一套栈在 43129 上跑（不管它当初从哪儿装的），不起第二套
+netstat -ano | findstr /R /C:":43129.*LISTENING" >nul 2>nul
+if not errorlevel 1 goto RUNNING
+
+rem ---- 2) 这个便携包装过（install-full.ps1 会写 state\install.json），直接起
+if exist "%LAD%\state\install.json" goto START
+
+rem ---- 3) 没装过：先装再起
+echo.
+echo [1/2] 首次运行：把 AI 桥装到 %LAD%\app
+echo        只装程序+计划任务，不碰 BOSS 招聘助手；账号要自己跑 native\login.exe
+echo.
+call "%PORTABLE%\install-full.bat"
+echo.
+goto START
+
+:START
+echo [2/2] 启动 AI 桥（supervisor 拉起 桥 / 体检 / 原生网关）
+call "%PORTABLE%\start.bat"
+echo.
+goto TAIL
+
+:RUNNING
+echo.
+echo 本机已经有一套 AI 桥在跑（端口 43129 / 43130 / 7863 固定，同一时间只能有一套）。
+echo 不重复启动，直接看现成的：
+echo.
+echo   ^> 体检页面    http://127.0.0.1:43130
+echo   ^> 模型接口    http://127.0.0.1:43129/v1/models
+echo   ^> 原生网关    http://127.0.0.1:7863/healthz
+echo.
+echo 要把在跑的那套换成这个便携包：先停旧的（桌面「停止双桥」，或旧目录里
+echo supervisor-control.ps1 -Action stop），再重新双击本脚本。
+echo.
+goto TAIL
+
+:TAIL
+echo 起来之后：
+echo   模型接口（OpenAI 兼容）  http://127.0.0.1:43129/v1
+echo   原生 WorkBuddy 网关      http://127.0.0.1:7863
+echo   体检页面                 http://127.0.0.1:43130
+echo 卸载：%PORTABLE%\uninstall.bat（保留账号、日志、备份）
+echo.
+pause
+exit /b 0
+
+:NOPKG
+echo 找不到 %PORTABLE%\install-full.bat —— 便携包目录被删了或改名了。
+pause
+exit /b 1

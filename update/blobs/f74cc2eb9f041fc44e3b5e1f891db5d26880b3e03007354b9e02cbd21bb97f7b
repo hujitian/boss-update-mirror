@@ -1,0 +1,249 @@
+# -*- coding: utf-8 -*-
+"""release_check.py —— 打包 / 发人之前的出厂闸门（2026-11-27）。
+
+为什么要有这个
+--------------
+2026-11-27 扒安装包时发现：`payload\app\rpa_replica\quotafill.py` **根本没打进去**，
+而 `bootstrap.py` 的 PATCHES 里已经写了它 —— 装到别人机器上，日志只会打一行
+「[补丁] quotafill 装不上」，用户看到的是「这个版本怎么没那个功能了」。
+同一类事还可能有：补丁版本比工作副本旧、关键 pyc 没更新、配置里带着开发机的路径。
+
+这个脚本就是闸门：**打包前跑一遍，不过就别发**。
+
+检查项
+------
+  ① PATCHES 里每个补丁，payload 有没有、跟工作副本是否一致（sha256）
+  ② 核心文件：boot.pyw / boss_greet_app.pyc / ui_modern.py / dual_slider.pyc /
+     vtable.py / config.json / 检查更新.pyw / updater.py / uia.py /
+     batchguard.py / 卸载.pyw
+  ③ payload 自带的 runtime 能不能 import 核心依赖（psutil/numpy/pypdf 必须有；
+     PIL/fitz 缺了会只影响验证码截图和简历 PDF —— 单独列出来当提醒）
+  ④ payload 的 config.json 里有没有开发机的绝对路径（发给别人一定翻车）
+  ⑤ payload 里有没有 machine_profile.json（出厂不该带开发机的基准）
+
+用法
+----
+    D:\Python310\python.exe tools\release_check.py
+        → 只看工作副本 + D:\7z\BOSS发布\payload
+    ... tools\release_check.py --payload "D:\别的\payload" --app "D:\别的\app"
+
+返回码：0 = 可以发；1 = 有致命项（缺文件 / 版本不一致 / 配置带死路径）。
+"""
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+
+WORK = os.environ.get("BOSS_APP_SRC") or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_PAYLOAD = r"D:\7z\BOSS发布\payload\app"
+
+CORE_FILES = ("boot.pyw", "boss_greet_app.pyc", "ui_modern.py", "dual_slider.pyc",
+              "vtable.py", "config.json",
+              # 2026-11-29 增量更新：这两个不在补丁层，漏打进去 A 电脑就永远收不到更新
+              "检查更新.pyw", "rpa_replica/updater.py",
+              # 2026-11-30：uia 是界面识别底座、batchguard 是单实例闸门（更新器也依赖），
+              # 卸载.pyw 只在安装包里（工作副本没有源），缺了用户卸不干净
+              "rpa_replica/uia.py", "rpa_replica/batchguard.py", "卸载.pyw")
+
+# 缺了必然崩 / 缺了只影响某一小块
+HARD_DEPS = ("psutil", "numpy", "pypdf")
+SOFT_DEPS = ("PIL", "fitz")
+
+fatal = []
+warn = []
+
+
+def sha(path):
+    try:
+        return hashlib.sha256(open(path, "rb").read()).hexdigest()
+    except Exception:
+        return None
+
+
+# 出厂时会按目标机器重写的路径键：比较 config 时忽略它们
+PATH_KEYS = ("boss_exe", "elements_file", "temp_dir", "resume_dir")
+
+
+def _norm_cfg(d):
+    def walk(o):
+        if isinstance(o, dict):
+            return {k: ("" if k in PATH_KEYS and isinstance(v, str) else walk(v))
+                    for k, v in o.items()}
+        return o
+    return walk(d)
+
+
+def _same_cfg(a, b):
+    """config 语义一致（忽略出厂路径键、格式差异）。"""
+    try:
+        da = json.load(io.open(a, encoding="utf-8"))
+        db = json.load(io.open(b, encoding="utf-8"))
+        return _norm_cfg(da) == _norm_cfg(db)
+    except Exception:
+        return False
+
+
+def say(tag, msg):
+    print("[%s] %s" % (tag, msg))
+    if tag == "致命":
+        fatal.append(msg)
+    elif tag == "提醒":
+        warn.append(msg)
+
+
+def main(argv):
+    payload = DEFAULT_PAYLOAD
+    app = WORK
+    for i, a in enumerate(argv):
+        if a == "--payload" and i + 1 < len(argv):
+            payload = argv[i + 1]
+        if a == "--app" and i + 1 < len(argv):
+            app = argv[i + 1]
+
+    print("工作副本：%s\n安装包 app：%s\n" % (app, payload))
+    if not os.path.isdir(payload):
+        say("致命", "安装包 app 目录不存在：%s" % payload)
+        return 1
+
+    sys.path.insert(0, app)
+    try:
+        from rpa_replica import bootstrap
+    except Exception as exc:
+        say("致命", "读不到 bootstrap.PATCHES：%s" % exc)
+        return 1
+    print("PATCHES 共 %d 个" % len(bootstrap.PATCHES))
+
+    # ① 补丁完整性
+    missing, stale = [], []
+    for n in bootstrap.PATCHES:
+        a = os.path.join(app, "rpa_replica", n + ".py")
+        b = os.path.join(payload, "rpa_replica", n + ".py")
+        if not os.path.exists(b):
+            missing.append(n)
+        elif sha(a) != sha(b):
+            stale.append(n)
+    if missing:
+        say("致命", "安装包缺补丁：%s（PATCHES 里有，装到别人机器会静默失效）"
+            % "、".join(missing))
+    if stale:
+        say("提醒", "安装包补丁跟工作副本不一致（更旧/更新）：%s" % "、".join(stale))
+    if not missing and not stale:
+        say("通过", "%d 个补丁齐全且与工作副本一致" % len(bootstrap.PATCHES))
+
+    # ② 核心文件
+    for rel in CORE_FILES:
+        a = os.path.join(app, rel)
+        b = os.path.join(payload, rel)
+        if not os.path.exists(b):
+            say("致命", "安装包缺核心文件：%s" % rel)
+        elif not os.path.exists(a):
+            # 只在安装包里的文件（如 卸载.pyw）：工作副本没有源，不比对内容
+            say("通过", "安装包自带核心文件：%s（工作副本无源）" % rel)
+        elif rel == "config.json" and _same_cfg(a, b):
+            say("通过", "config.json 语义一致（出厂路径键已清空，格式不计）")
+        elif sha(a) != sha(b):
+            say("提醒", "核心文件跟工作副本不一致：%s" % rel)
+
+    # ③ runtime 依赖
+    rt = os.path.join(os.path.dirname(payload.rstrip("\\")), "runtime", "python.exe")
+    if not os.path.isfile(rt):
+        say("提醒", "没找到自带运行时（%s），跳过依赖检查" % rt)
+    else:
+        for mod in HARD_DEPS + SOFT_DEPS:
+            r = subprocess.run([rt, "-c", "import %s" % mod],
+                               capture_output=True, text=True, errors="replace",
+                               timeout=60)
+            if r.returncode != 0:
+                if mod in HARD_DEPS:
+                    say("致命", "自带运行时缺硬依赖：%s" % mod)
+                else:
+                    say("提醒", "自带运行时缺 %s（只影响%s）"
+                        % (mod, "验证码截图" if mod == "PIL" else "简历 PDF"))
+
+    # ④ 配置里的开发机路径
+    try:
+        cfg = json.load(io.open(os.path.join(payload, "config.json"), encoding="utf-8"))
+    except Exception as exc:
+        say("致命", "安装包 config.json 读不了：%s" % exc)
+        cfg = {}
+    bad = []
+
+    def walk(d, pre=""):
+        for k, v in d.items():
+            if isinstance(v, dict):
+                walk(v, pre + k + ".")
+            elif isinstance(v, str) and ":\\" in v:
+                pre2 = pre + k
+                if pre2.endswith("boss_exe"):
+                    continue          # 安装器会按本机找一遍，找不到留空
+                bad.append((pre2, v))
+
+    walk(cfg)
+    if bad:
+        for k, v in bad:
+            say("提醒", "安装包配置带着这台机器的路径：%s = %s" % (k, v[:80]))
+        say("提醒", "发给别人前建议把这些键清空（boss_exe 安装器会自己找；"
+                    "elements_file 空着=退回内置元素表）")
+
+    # ⑤ 出厂基准
+    if os.path.exists(os.path.join(payload, "machine_profile.json")):
+        say("提醒", "安装包里带着 machine_profile.json（开发机的屏幕/DPI 基准）——"
+                    "别人的机器第一次跑会一直报「机器环境不一样」")
+
+    # ⑥ 产物跟不跟得上（2026-11-27 加：改了 payload 忘了重打 zip/exe 是最容易犯的）
+    import zipfile
+    dist = os.path.dirname(os.path.dirname(os.path.normpath(payload.rstrip("\\"))))
+    zp = os.path.join(dist, "payload.zip")
+    if not os.path.isfile(zp):
+        say("提醒", "还没有 payload.zip（安装器要内嵌它：%s）" % zp)
+    else:
+        try:
+            with zipfile.ZipFile(zp) as z:
+                names = set(z.namelist())
+                stale = []
+                base = os.path.dirname(payload.rstrip("\\"))
+                watch = []
+                for root, dirs, files in os.walk(payload):
+                    dirs[:] = [d for d in dirs if d not in
+                               ("logs", "简历库", "简历投喂", "temp", "__pycache__")]
+                    for f in files:
+                        if ".bak_" in f or f.endswith(".bak"):
+                            continue
+                        watch.append(os.path.relpath(os.path.join(root, f), base)
+                                     .replace("\\", "/"))
+                for rel in watch:
+                    if rel not in names:
+                        stale.append(rel + "（缺）")
+                        continue
+                    if sha(os.path.join(base, rel)) != hashlib.sha256(
+                            z.read(rel)).hexdigest():
+                        stale.append(rel)
+            if stale:
+                say("致命", "payload.zip 是旧的：%d 个文件跟 payload 对不上（%s…），先重打"
+                    % (len(stale), "、".join(stale[:3])))
+            else:
+                say("通过", "payload.zip 跟 payload 一致（%d 项）" % len(names))
+        except Exception as exc:
+            say("致命", "payload.zip 读不了：%s" % exc)
+    exe = os.path.join(dist, "dist", "BOSS招聘助手-安装程序.exe")
+    if not os.path.isfile(exe):
+        say("提醒", "还没打安装器 exe（dist\\BOSS招聘助手-安装程序.exe）")
+    elif os.path.isfile(zp) and os.path.getmtime(exe) < os.path.getmtime(zp):
+        say("致命", "安装器 exe 比 payload.zip 旧 —— 发出去还是旧包，用 PyInstaller 重打")
+    else:
+        say("通过", "安装器 exe 比 payload.zip 新")
+    return 1 if fatal else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    rc = main(sys.argv[1:])
+    print("\n结论：%s（致命 %d / 提醒 %d）"
+          % ("可以发" if rc == 0 else "不能发", len(fatal), len(warn)))
+    sys.exit(rc)

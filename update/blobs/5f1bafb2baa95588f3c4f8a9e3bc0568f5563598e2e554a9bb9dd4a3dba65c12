@@ -1,0 +1,291 @@
+# -*- coding: utf-8 -*-
+"""doctor.py —— 换机后的自检（2026-11-27）。
+
+用户原话：「我给别人发过去的时候，我发现就出现各种各样的问题，你都要提前做
+一个方案，因为我们也改了这么多次了。」
+
+这个脚本就是那份方案的可执行部分：**在同一台机器上先跑一遍，十分钟知道哪里会
+翻车**，不用等跑了 50 个人才发现。
+
+检查项
+------
+  ① 运行环境：Python 版本、位数、是不是自带运行时、安装目录、是否管理员
+  ② 依赖：psutil / numpy / pypdf（硬）、PIL / fitz（只影响验证码截图、简历 PDF）
+  ③ 补丁：bootstrap.PATCHES 里的每个文件在不在、能不能 import
+  ④ 配置：boss_exe / elements_file / temp_dir / launch_args / filter_verify
+  ⑤ 机器：屏幕、DPI、按缩放公式算出来的窗口会不会超出屏幕 / 按钮行放不放得下
+  ⑥ 客户端：进程数、主窗数、空壳窗、运行中进程的启动参数
+  ⑦ 可写：logs 目录、配置目录
+
+用法
+----
+    runtime\\python.exe app\\tools\\doctor.py        （装好之后）
+    D:\\Python310\\python.exe tools\\doctor.py        （开发机）
+
+输出：控制台 + logs\\体检-YYYYMMDD-HHMM.md；有致命项返回 1。
+只读：不改配置、不动客户端、不开窗口。
+"""
+import ctypes
+import io
+import json
+import os
+import platform
+import socket
+import sys
+import time
+
+APP = os.environ.get("BOSS_APPDIR") or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))
+LOGDIR = os.path.join(APP, "logs")
+
+fatal, warn, info = [], [], []
+
+
+def add(tag, msg):
+    print("[%s] %s" % (tag, msg))
+    {"致命": fatal, "提醒": warn, "说明": info}[tag].append(msg)
+
+
+def _admin():
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _screen():
+    try:
+        u = ctypes.windll.user32
+        u.SetProcessDPIAware()
+        w = u.GetSystemMetrics(0)
+        h = u.GetSystemMetrics(1)
+        dpi = 96
+        try:
+            dpi = int(u.GetDpiForSystem())
+        except Exception:
+            hdc = u.GetDC(0)
+            dpi = int(ctypes.windll.gdi32.GetDeviceCaps(hdc, 88))
+            u.ReleaseDC(0, hdc)
+        return w, h, dpi
+    except Exception:
+        return 0, 0, 96
+
+
+def check_env():
+    v = sys.version_info
+    add("说明", "Python %d.%d.%d（%s 位）" % (v[0], v[1], v[2],
+                                           platform.architecture()[0][:2]))
+    add("说明", "解释器：%s" % sys.executable)
+    add("说明", "程序目录：%s" % APP)
+    add("说明", "主机：%s ｜ %s" % (socket.gethostname(), platform.platform()))
+    if v[:2] != (3, 10):
+        add("提醒", "这套程序的字节码是 3.10 编的，换别的版本会读不了 pyc")
+    if "runtime" in sys.executable.lower():
+        add("说明", "用的是自带运行时（安装版）")
+    else:
+        add("提醒", "不是自带运行时 —— 发给别人时对方机器上也要有同样的 Python 3.10")
+
+
+def check_deps():
+    hard = {"psutil": "健康账/内存判断", "numpy": "截图比对", "pypdf": "简历 PDF 解析"}
+    soft = {"PIL": "采样截图（capture_steps 打开时；_cap 里的 import 在 try 内，"
+                   "缺了只记一行 debug、不影响跑批）",
+            "fitz": "简历库 / 简历评分里的 PDF 预览"}
+    for m, why in hard.items():
+        try:
+            __import__(m)
+            add("说明", "依赖 %-8s 有（%s）" % (m, why))
+        except Exception:
+            add("致命", "依赖 %-8s 缺 —— %s 直接不可用" % (m, why))
+    for m, why in soft.items():
+        try:
+            __import__(m)
+            add("说明", "依赖 %-8s 有（%s）" % (m, why))
+        except Exception:
+            add("提醒", "依赖 %-8s 缺 —— %s" % (m, why))
+
+
+def check_patches():
+    sys.path.insert(0, APP)
+    try:
+        from rpa_replica import bootstrap
+    except Exception as exc:
+        add("致命", "补丁装配器读不了：%s" % exc)
+        return
+    miss = [n for n in bootstrap.PATCHES
+            if not os.path.exists(os.path.join(APP, "rpa_replica", n + ".py"))]
+    if miss:
+        add("致命", "补丁文件缺：%s（这个版本的功能会静默消失）" % "、".join(miss))
+    else:
+        add("说明", "补丁齐全：%d 个" % len(bootstrap.PATCHES))
+
+
+def check_config():
+    p = os.path.join(APP, "config.json")
+    try:
+        cfg = json.load(io.open(p, encoding="utf-8"))
+    except Exception as exc:
+        add("致命", "config.json 读不了：%s" % exc)
+        return
+    g = cfg.get("greet") or {}
+    exe = str(g.get("boss_exe") or "")
+    if not exe:
+        add("致命", "greet.boss_exe 是空的 —— 不知道从哪启动客户端")
+    elif not os.path.isfile(exe):
+        add("致命", "greet.boss_exe 在这台机器上不存在：%s" % exe)
+    else:
+        add("说明", "客户端路径 OK：%s" % exe)
+    ef = str(g.get("elements_file") or "")
+    if ef and not os.path.isfile(ef):
+        add("提醒", "elements_file 不在这台机器上（退回内置元素表，识别率会差）：%s"
+            % ef)
+    elif not ef:
+        add("说明", "elements_file 没配：用内置元素表")
+    for key in ("temp_dir", "resume_dir"):
+        d = str(cfg.get("runtime", {}).get(key) or g.get(key) or "")
+        if d and not os.path.isdir(d):
+            add("提醒", "%s 不存在（截图/下载会失败）：%s" % (key, d))
+    args = [str(a) for a in (g.get("launch_args") or [])]
+    need = []
+    if not any("force-renderer-accessibility" in a for a in args):
+        need.append("--force-renderer-accessibility")
+    if not any("CalculateNativeWinOcclusion" in a for a in args):
+        need.append("--disable-features=CalculateNativeWinOcclusion")
+    if need:
+        add("提醒", "配置里的启动参数缺 %s（开跑前 preflight 会自动补）"
+            % "、".join(need))
+    if g.get("filter_verify") is not True:
+        add("提醒", "greet.filter_verify 不是 True：筛选没设上也会照打")
+
+
+def check_machine():
+    sw, sh, dpi = _screen()
+    if not sw:
+        add("提醒", "读不到屏幕尺寸")
+        return
+    scale = min(dpi / 96.0, 1.2)          # uikit 的上限
+    w = min(int(1390 * scale), int(sw * 0.94))
+    h = min(int(860 * scale), int(sh * 0.92))
+    mw = min(int(920 * scale), int(sw * 0.7))
+    mh = min(int(700 * scale), int(sh * 0.64))
+    add("说明", "屏幕 %dx%d ｜ DPI %d（%d%%）｜ 按比例算的窗口 %dx%d（最小 %dx%d）"
+        % (sw, sh, dpi, int(round(dpi * 100.0 / 96)), w, h, mw, mh))
+    if w > sw or h > sh:
+        add("致命", "窗口比屏幕大（%dx%d > %dx%d）—— 右侧/底部会被切" % (w, h, sw, sh))
+    # 按钮行按工作副本实测：1280 级窗口 927px、缩放 1.2 时 1123px
+    row = 1123 if scale > 1.05 else 927
+    page = w - 90
+    if row > page:
+        add("致命", "岗位设置的按钮行需要 %dpx，页面只有 %dpx —— 会切、会叠"
+            % (row, page))
+    elif page - row < 120:
+        add("提醒", "岗位设置按钮行只剩 %dpx 余量（窗口再窄一点就会切）" % (page - row))
+    else:
+        add("说明", "岗位设置按钮行余量 %dpx" % (page - row))
+    if sw < 1600 or sh < 900:
+        add("提醒", "屏幕小于 1600x900：小窗能开，但 BOSS 客户端铺满之后列表可视行数很少")
+    mp = os.path.join(APP, "machine_profile.json")
+    try:
+        base = json.load(io.open(mp, encoding="utf-8"))
+        if list(base.get("screen") or []) != [sw, sh] or base.get("dpi") != dpi:
+            add("提醒", "机器基准是 %s dpi=%s，这台是 [%d, %d] dpi=%d —— 坐标按比例"
+                        "缩放，第一次跑先看 10 分钟日志"
+                % (base.get("screen"), base.get("dpi"), sw, sh, dpi))
+    except Exception:
+        add("说明", "没有 machine_profile.json（第一次跑会按当前机器建基准）")
+
+
+def check_client():
+    try:
+        from rpa_replica import preflight
+    except Exception as exc:
+        add("提醒", "读不到 preflight（客户端检查跳过）：%s" % exc)
+        return
+    n = preflight._proc_count("boss-zhipin.exe")
+    add("说明", "boss-zhipin 进程 %d 个" % n)
+    if not n:
+        add("说明", "客户端没在跑（程序会自己拉一只）")
+        return
+    try:
+        lines = preflight._proc_cmdlines("boss-zhipin.exe")
+        mains = [cl for cl in lines
+                 if "--type=" not in cl.lower() and "daemon" not in cl.lower()]
+        miss = set()
+        for cl in mains:
+            for f in preflight.REQUIRED_LAUNCH_ARGS:
+                if f not in cl:
+                    miss.add(f)
+            if "CalculateNativeWinOcclusion" not in cl:
+                miss.add(preflight.REQUIRED_OCCLUSION_FLAG)
+        if miss:
+            add("提醒", "运行中客户端（主进程 %d 个）缺启动参数：%s —— 白屏的一个来源"
+                % (len(mains), "、".join(sorted(miss))))
+        else:
+            add("说明", "运行中客户端启动参数齐全（主进程 %d 个）" % len(mains))
+    except Exception as exc:
+        add("说明", "核对启动参数失败：%s" % exc)
+    try:
+        mains, ghosts = preflight._boss_windows()
+        add("说明", "BOSS 主窗 %d 个，空壳窗 %d 个" % (len(mains), len(ghosts)))
+        if len(mains) > 1:
+            add("提醒", "主窗不止一个 —— 双开，界面会读错")
+        if ghosts:
+            add("说明", "空壳窗会在开跑前被收掉（SW_HIDE，可逆）")
+    except Exception as exc:
+        add("说明", "枚举窗口失败：%s" % exc)
+
+
+def check_writable():
+    try:
+        os.makedirs(LOGDIR, exist_ok=True)
+        p = os.path.join(LOGDIR, ".doctor_%d" % os.getpid())
+        with io.open(p, "w", encoding="utf-8") as fh:
+            fh.write("ok")
+        os.remove(p)
+        add("说明", "logs 目录可写")
+    except Exception as exc:
+        add("致命", "logs 目录写不了（账本/日志都写不进去）：%s" % exc)
+
+
+def render(sw_sh=None):
+    lines = ["# 体检报告 %s" % time.strftime("%Y-%m-%d %H:%M:%S"), "",
+             "- 机器：%s ｜ %s" % (socket.gethostname(), platform.platform()),
+             "- 目录：%s" % APP,
+             "- 解释器：%s" % sys.executable, ""]
+    for tag, items in (("致命", fatal), ("提醒", warn), ("说明", info)):
+        if not items:
+            continue
+        lines.append("## %s（%d）" % (tag, len(items)))
+        lines.append("")
+        for m in items:
+            lines.append("- %s" % m)
+        lines.append("")
+    lines.append("*只读体检，没有改配置、没有动客户端。*")
+    return "\n".join(lines) + "\n"
+
+
+def main():
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    check_env()
+    check_deps()
+    check_patches()
+    check_config()
+    check_machine()
+    check_client()
+    check_writable()
+    try:
+        os.makedirs(LOGDIR, exist_ok=True)
+        out = os.path.join(LOGDIR, "体检-%s.md" % time.strftime("%Y%m%d-%H%M"))
+        io.open(out, "w", encoding="utf-8", newline="").write(render())
+        print("\n报告：%s" % out)
+    except Exception as exc:
+        print("\n报告写不进去：%s" % exc)
+    print("结论：致命 %d ｜ 提醒 %d ｜ 说明 %d" % (len(fatal), len(warn), len(info)))
+    return 1 if fatal else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

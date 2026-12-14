@@ -1,0 +1,180 @@
+# -*- coding: utf-8 -*-
+"""postcache.py —— 本地已有岗位名单时，启动不再去客户端自动读（2026-11-22，2026-11-25 重写判断）。
+
+用户原话（11-22）：「只要不是新安装的，或者是重新登录的号，你不用每次都读取一遍
+岗位信息……添加的话就直接读取，要删除也可以直接删除。」
+
+用户原话（11-25 23:5x）：「打开那个程序的时候……感觉他一半天都打不开这个打招呼
+的程序」——现场（23:25 起那次启动）实测：
+
+    23:25:20  自动读岗位：启动后静默读一次（有缓存 16 个但已对不上）
+    23:26:42  ‼ 读岗位前等了 20 秒界面还没渲染出来，照原样试一次
+    23:26:52 / 23:26:56 / 23:27:00  第 1/2/3 次点开岗位下拉失败
+    23:27:04  自动读岗位：一个都没读到（岗位下拉打不开）
+
+    整整 104 秒，主线程全花在点客户端下拉上，界面像死了。
+
+为什么以前的补丁没拦住
+------------------
+v1 判断写的是 `getattr(self.greet, "post_names")`，可 `self.greet` 在字节码里是
+配置里的 **dict**（不是对象），`.post_names` 取不到 → names 空 → 照样去读。
+
+现在怎么判（三级，取到就用）
+--------------------------
+  ① `self.greet` 是 dict → `greet["post_names"]`
+  ② 是对象 → `self.greet.post_names`
+  ③ 都取不到 → 直接读 `%BOSS_APPDIR%/config.json` 的 `greet.post_names`
+名单非空 = 这次启动**不点客户端**，日志一行说明；名单为空（新装/清过配置）才读。
+
+要强制启动就读一遍：设环境变量 `BOSS_FORCE_READ_POSTS=1`。
+进「岗位设置 → 读取岗位」也照旧能刷新；开跑前的岗位确认/切岗一代不受影响
+（那是要切岗，必须对客户端）。
+
+顺带保留 11-22 的第二段：同号不换号时，选岗位/关键词也不触发 read_current_post。
+"""
+import io
+import json
+import os
+import sys
+
+STATE = {"skipped": 0, "last_names": 0}
+
+
+def _say(log, msg):
+    """install(log=print) 传进来的是个函数，不是 logger —— 两种都要能说话。
+
+    2026-11-25 现场：v1 里直接写 log.info(...)，而 install_all 传的是 print，
+    所以那句 log.info 一抛 AttributeError 就被 except 吃掉、直接落到 base(self)
+    —— 补丁看着装上了，实际一次都没拦住。这个 bug 就是「启动越来越慢」的根。
+    """
+    for fn in (getattr(log, "info", None), log if callable(log) else None, print):
+        try:
+            if fn is not None:
+                fn(msg)
+                return
+        except Exception:
+            continue
+
+
+def _config_names(path=None):
+    """从 config.json 里取 greet.post_names（读不到就空表）。"""
+    p = path or os.path.join(os.environ.get("BOSS_APPDIR", os.getcwd()), "config.json")
+    try:
+        with io.open(p, encoding="utf-8") as fh:
+            data = json.load(fh)
+        names = (data.get("greet") or {}).get("post_names") or []
+        return [str(x).strip() for x in names if str(x).strip()]
+    except Exception:
+        return []
+
+
+def cached_names(app, cfg_path=None):
+    """取本地名单；已确认账号时只认该账号 overlay，不回退团队底稿。
+
+    账号 overlay 明确保存空列表也代表该账号没有岗位，不能因为空而把
+    config.json 的团队名单偷偷拿来跑。只有未启用/未识别账号才走旧的 live
+    配置和团队文件回退。
+    """
+    acct = ""
+    acct_on = False
+    try:
+        from . import acctpost
+        acct_on = bool(acctpost._on())
+        acct = str(acctpost.current_key() or "")
+        if acct_on and acct:
+            ov = acctpost._overlay(acct)
+            if isinstance(ov, dict) and isinstance(ov.get("post_names"), list):
+                return [str(x).strip() for x in ov["post_names"] if str(x).strip()]
+            # 已知账号但 overlay 缺失/损坏：fail-closed，不拿团队岗位冒充账号岗位。
+            return []
+        if acct_on:
+            # 补丁开启但当前身份为空（未登录、多 UID 冲突或 UID 读取失败）时，
+            # 也不能回退团队名单；让上层走显式读取/未识别路径。
+            return []
+    except Exception:
+        # 账号隔离链自己报错也 fail-closed，绝不拿团队底稿冒充账号岗位。
+        if acct_on:
+            return []
+    g = getattr(app, "greet", None)
+    names = []
+    if isinstance(g, dict):
+        names = g.get("post_names") or []
+    if not names and g is not None and not isinstance(g, dict):
+        names = getattr(g, "post_names", None) or []
+    names = [str(x).strip() for x in names if str(x).strip()]
+    if not names:
+        names = _config_names(cfg_path)
+    return names
+
+
+def install(log=print):
+    from rpa_replica import ui_theme
+
+    if getattr(ui_theme, "_postcache_wrapped", False):
+        # 同一进程里只装一次；判断逻辑在上面的 install 里，不叠层
+        return False
+    orig = ui_theme.apply
+
+    def apply2(root, scale=1.0, *a, **k):
+        out = orig(root, scale, *a, **k)
+        try:
+            mod = sys.modules.get("__main__")
+            cls = getattr(mod, "BossGreetApp", None) if mod is not None else None
+            if cls is not None and not getattr(cls, "_postcache", False):
+                # 1) 启动自动读岗位：本地有名单就跳过
+                base = getattr(cls, "_auto_read_posts_start", None)
+                if base is not None:
+                    def auto_read(self, *a, **k):
+                        if os.environ.get("BOSS_FORCE_READ_POSTS", "") == "1":
+                            _say(log, "[postcache] BOSS_FORCE_READ_POSTS=1，这次照旧读")
+                            return base(self, *a, **k)
+                        try:
+                            names = cached_names(self)
+                            if names:
+                                STATE["skipped"] += 1
+                                STATE["last_names"] = len(names)
+                                _say(log,
+                                     "[postcache] 本地已有岗位名单 %d 个，这次启动不点"
+                                     "客户端（开跑前/点「读取岗位」才读）；"
+                                     "要强制读设 BOSS_FORCE_READ_POSTS=1" % len(names))
+                                return None
+                        except Exception as exc:
+                            _say(log, "[postcache] 判断本地名单出错（照旧读）：%s" % exc)
+                        return base(self, *a, **k)
+
+                    cls._auto_read_posts_start = auto_read
+
+                # 2) 选岗位/关键词时也不读客户端（同号不换号）
+                base2 = getattr(cls, "_fp_set_run_post", None)
+                if base2 is not None:
+                    def set_run_post(self, *a, **k):
+                        # 2026-12-13 审计：原实现两个分支都 return base2(...)，
+                        # 日志却写「不读客户端」，看着像这里拦掉了读取；反汇编
+                        # 冻结的 `_fp_set_run_post` 确认它本身从不碰客户端。
+                        # 只留一条真话日志，调用口保持一次。
+                        try:
+                            names = cached_names(self)
+                            name = str(getattr(self, "var_fp_post",
+                                               None) and
+                                       self.var_fp_post.get() or "").strip()
+                            if names and name:
+                                _say(log, "[postcache] 设本次岗位「%s」"
+                                          "（本地名单 %d 个；该入口本身不读客户端）"
+                                     % (name, len(names)))
+                        except Exception:
+                            pass
+                        return base2(self, *a, **k)
+
+                    cls._fp_set_run_post = set_run_post
+
+                cls._postcache = True
+                ui_theme._postcache_v2 = True
+                log("[postcache] 已挂：有本地名单就跳过启动自动读岗位 + 选岗位不读客户端")
+        except Exception as exc:
+            log("[postcache] 挂载失败（不影响主程序）：%s" % exc)
+        return out
+
+    ui_theme.apply = apply2
+    ui_theme._postcache_wrapped = True
+    ui_theme._postcache_v2 = True
+    return True

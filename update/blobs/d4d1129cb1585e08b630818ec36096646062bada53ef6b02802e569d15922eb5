@@ -1,0 +1,301 @@
+﻿# -*- coding: utf-8 -*-
+"""pace.py —— 节奏整形（2026-12-02）。
+
+用户原话
+--------
+    「然后把每个步骤的随机性也改一下，要不然太像机器人了，时间也要快，
+      看怎么样平衡，因为我们之前也研究过很多次了有很多方案去叠加」
+
+现状（反汇编 `boss_greet.pyc` / `humanize.pyc` 核实）
+----------------------------------------------------
+冻结核心已经带了一套 `humanize`：
+  · 打招呼间隔：对数正态，`greet_interval_min/max`（现 0.2~0.55 秒），sigma 0.3；
+  · 固定延时：`HumanTiming.delay()` 加 `delay_jitter`（现 0.15，即 ±15%）；
+  · 点前停顿：`pre_click` 0.1~0.3 秒均匀；
+  · 每 35 次休息一次，`break_seconds_min/max`（现 15/15，**固定 15 秒整**）；
+  · 少量「多看一会儿」`long_look_chance` 0.04 × 1.8。
+
+但核心还有大量**绕开 humanize 的裸 `time.sleep`**（`wait_ready` 轮询、下拉开关、
+前台等待、重启/重载等待、打开卡片 0.4 秒……），都是固定数；休息点又是严格的
+每 35 次、每次 15.0 秒，日志里一眼能看出节拍。
+
+这个补丁只做三件事（不动判定、词表、次数、筛选、阈值）
+------------------------------------------------------
+① 固定等待分档整形（包 `boss_greet.time` 的 sleep，只影响核心模块）：
+   · < 0.3 秒：不动（轮询/微等待，保持响应）；
+   · 0.3~0.8 秒：×0.90 再 ±30% 抖动（界面落稳的时间只轻压）；
+   · 0.8~120 秒：×0.80 再 ±30% 抖动（等待/重载/翻页明显变快，且不雷同）；
+   · > 120 秒：不动（锁屏等待、风险冷却这类安全等待）；
+   · 下限 0.02 秒。
+② 间隔/停顿的分布加宽（只给本进程的 `HumanTiming` 一份只读视图，**不写 config**）：
+   · delay_jitter 0.15 → ≥0.32；
+   · greet_interval_jitter 0.30 → ≥0.42；
+   · pre_click 上限抬到 ≥0.50 秒；
+   · long_look_chance ≥0.07、long_look_factor ≥1.7。
+   `rhythm="fixed"` 时全部原样，方便对照/排障。
+③ 休息点去整点化：每 `break_every` 次不再必然歇、歇的时长也不再固定：
+   · 35% 概率把这次休息推迟一拍（下一人歇），时长 ×0.7~1.1；
+   · 正常休息时长 ×0.75~1.35。
+   总休息量基本不变（不额外拖慢）。
+
+开关：`BOSS_PACE=0` 整体关；`BOSS_PACE_SPEED`（默认 0.80）、
+      `BOSS_PACE_MID`（默认 0.90）、`BOSS_PACE_JITTER`（默认 0.30）可调。
+回滚：删 "pace" 或 `BOSS_PACE=0`；不碰任何文件与配置。
+"""
+import os
+import random
+
+STATE = {"on": False, "calls": 0, "orig": 0.0, "shaped": 0.0,
+         "speed": 0.80, "mid": 0.90, "jitter": 0.30,
+         "small": 0.30, "fast": 0.80, "cap": 120.0,
+         "tuned": {}, "break_delay": 0}
+
+_RNG = random      # 测试里可换成固定种子
+
+# 除核心外，也把这些补丁模块里的固定等待整形（筛选/切岗/读岗位/消息页等步骤）。
+# 都是 UI 落稳/轮询类等待；超过 120 秒的安全等待照样不动。
+EXTRA = ("postguard", "msgnav", "filterguard", "profpick", "majorcat",
+         "agedrift", "ageslider", "scrollgate")
+
+
+def _envf(name, default):
+    try:
+        return float(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _say(log, msg, *a):
+    try:
+        text = (msg % a) if a else msg
+    except Exception:
+        text = msg
+    for fn in (getattr(log, "info", None), log if callable(log) else None):
+        try:
+            if fn is not None:
+                fn(text)
+                return
+        except Exception:
+            continue
+
+
+def shape(x):
+    """一个固定等待整形后的秒数。0 表示不睡。"""
+    try:
+        x = float(x)
+    except (TypeError, ValueError):
+        return x
+    if x <= 0:
+        return 0.0
+    if x < STATE["small"]:
+        return x
+    if x > STATE["cap"]:
+        return x
+    y = x
+    if x >= STATE["fast"]:
+        y *= STATE["speed"]
+    else:
+        y *= STATE["mid"]
+    y *= 1.0 + _RNG.uniform(-STATE["jitter"], STATE["jitter"])
+    return max(0.02, round(y, 3))
+
+
+class _TimeProxy:
+    """只替换 sleep；time()/monotonic() 等原样转发。"""
+
+    def __init__(self, real, log):
+        self._real = real
+        self._log = log
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def sleep(self, seconds):
+        try:
+            x = float(seconds)
+        except (TypeError, ValueError):
+            return self._real.sleep(seconds)
+        if x <= 0:
+            return self._real.sleep(0)
+        y = shape(x)
+        STATE["calls"] += 1
+        STATE["orig"] += x
+        STATE["shaped"] += y
+        return self._real.sleep(y)
+
+
+class _CfgView:
+    """给 HumanTiming 看的只读视图：节奏字段换成加宽后的值，其余原样。"""
+
+    def __init__(self, cfg, tuned):
+        object.__setattr__(self, "_cfg", cfg)
+        object.__setattr__(self, "_tuned", tuned)
+
+    def __getattr__(self, key):
+        tuned = object.__getattribute__(self, "_tuned")
+        if key in tuned:
+            return tuned[key]
+        cfg = object.__getattribute__(self, "_cfg")
+        if cfg is None:
+            raise AttributeError(key)
+        return getattr(cfg, key)
+
+
+def _f(cfg, key, default):
+    try:
+        v = getattr(cfg, key, default)
+        return default if v is None else float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _tuned(cfg, log):
+    """算出加宽后的节奏参数；rhythm=fixed 或全关时返回空 dict。"""
+    if cfg is None:
+        return {}
+    try:
+        rhythm = str(getattr(cfg, "rhythm", "human") or "human").lower()
+    except Exception:
+        rhythm = "human"
+    if rhythm == "fixed":
+        _say(log, "[节奏] rhythm=fixed：间隔/抖动保持原样，只做固定等待整形")
+        return {}
+
+    out = {}
+    dj = max(_f(cfg, "delay_jitter", 0.15), 0.32)
+    if dj > _f(cfg, "delay_jitter", 0.15):
+        out["delay_jitter"] = round(dj, 3)
+
+    ij = max(_f(cfg, "greet_interval_jitter", 0.30), 0.42)
+    if ij > _f(cfg, "greet_interval_jitter", 0.30):
+        out["greet_interval_jitter"] = round(ij, 3)
+
+    pmax = max(_f(cfg, "pre_click_max", 0.30), 0.50)
+    if pmax > _f(cfg, "pre_click_max", 0.30):
+        out["pre_click_max"] = round(pmax, 3)
+        out["pre_click_min"] = round(
+            min(_f(cfg, "pre_click_min", 0.10), pmax), 3)
+
+    lc = max(_f(cfg, "long_look_chance", 0.04), 0.07)
+    if lc > _f(cfg, "long_look_chance", 0.04):
+        out["long_look_chance"] = round(lc, 3)
+    lf = max(_f(cfg, "long_look_factor", 1.8), 1.7)
+    out["long_look_factor"] = round(lf, 3)
+
+    lo = _f(cfg, "break_seconds_min", 15.0)
+    hi = _f(cfg, "break_seconds_max", 15.0)
+    if hi > 0:
+        if hi - lo < 4.0:          # 15/15 这种整点 → 围绕中值摊开，均值不变
+            mid = (lo + hi) / 2.0
+            lo, hi = max(3.0, mid * 0.55), max(mid * 0.55 + 4.0, mid * 1.45)
+        out["break_seconds_min"] = round(lo, 3)
+        out["break_seconds_max"] = round(hi, 3)
+
+    return out
+
+
+def install(log=print):
+    if os.environ.get("BOSS_PACE", "") == "0":
+        _say(log, "[节奏] BOSS_PACE=0：本补丁不装")
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        _say(log, "[节奏] 装不上（不影响跑批）：%s", exc)
+        return False
+    if getattr(bg, "_pace_on", 0):
+        return False
+
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        _say(log, "[节奏] 找不到 GreetRunner（版本对不上？）")
+        return False
+
+    STATE["speed"] = max(0.5, min(_envf("BOSS_PACE_SPEED", 0.80), 1.0))
+    STATE["mid"] = max(0.6, min(_envf("BOSS_PACE_MID", 0.90), 1.0))
+    STATE["jitter"] = max(0.0, min(_envf("BOSS_PACE_JITTER", 0.30), 0.6))
+
+    # ---- ① 核心模块里的固定 sleep ----
+    real_time = getattr(bg, "time", None)
+    if real_time is not None and not isinstance(real_time, _TimeProxy):
+        bg.time = _TimeProxy(real_time, log)
+
+    # ---- ①b 常用补丁模块里的固定 sleep（同一档规则）----
+    import importlib
+    for name in EXTRA:
+        try:
+            mod = getattr(bg, name, None)
+            if mod is None:
+                mod = importlib.import_module("." + name, __package__)
+            mt = getattr(mod, "time", None)
+            if mt is not None and not isinstance(mt, _TimeProxy):
+                mod.time = _TimeProxy(mt, log)
+        except Exception as exc:
+            _say(log, "[节奏] %s 的等待整形跳过：%s", name, exc)
+
+    # ---- ② 间隔/点前停顿的分布加宽（只在本进程，不写 config）----
+    orig_timing = getattr(cls, "_timing", None)
+    if callable(orig_timing) and not getattr(orig_timing, "_pace_tm", False):
+        def timing_pace(self, *a, **k):
+            t = getattr(self, "_timing_obj", None)
+            if t is not None:
+                return t
+            cfg = getattr(self, "cfg", None)
+            try:
+                tuned = _tuned(cfg, log)
+                if tuned and not STATE["tuned"]:
+                    STATE["tuned"] = dict(tuned)
+                    _say(log, "[节奏] 本进程节奏加宽：%s（config 不改）", tuned)
+                t = bg.humanize.timing_for(_CfgView(cfg, tuned))
+            except Exception as exc:
+                _say(log, "[节奏] 间隔加宽出错（用原节拍）：%s", exc)
+                return orig_timing(self, *a, **k)
+            self._timing_obj = t
+            return t
+
+        timing_pace.__name__ = "_timing"
+        timing_pace.__doc__ = getattr(orig_timing, "__doc__", None)
+        timing_pace._pace_tm = True
+        cls._timing = timing_pace
+
+    # ---- ③ 休息点去整点化 ----
+    try:
+        ht = bg.humanize.HumanTiming
+        orig_break = getattr(ht, "break_after", None)
+    except Exception:
+        orig_break = None
+    if callable(orig_break) and not getattr(orig_break, "_pace_br", False):
+        def break_pace(self, done):
+            try:
+                fixed = bool(getattr(self, "is_fixed", False))
+            except Exception:
+                fixed = False
+            debt = getattr(self, "_pace_debt", 0.0)
+            v = orig_break(self, done)
+            if v <= 0:
+                if debt > 0:
+                    self._pace_debt = 0.0
+                    return round(debt * _RNG.uniform(0.9, 1.1), 3)
+                return v
+            if fixed:
+                return v
+            if _RNG.random() < 0.35:
+                # 这次先不歇，下一人补上（总休息量不变，节奏不再卡点）
+                self._pace_debt = v * _RNG.uniform(0.7, 1.1)
+                STATE["break_delay"] += 1
+                return 0.0
+            return round(v * _RNG.uniform(0.75, 1.35), 3)
+
+        break_pace.__name__ = "break_after"
+        break_pace.__doc__ = getattr(orig_break, "__doc__", None)
+        break_pace._pace_br = True
+        ht.break_after = break_pace
+
+    bg._pace_on = 1
+    STATE["on"] = True
+    _say(log, "[节奏] 已挂：核心固定等待 0.3~0.8 秒 ×%.2f、0.8~120 秒 ×%.2f，均 ±%d%%；"
+              "间隔/点前停顿加宽；休息点随机（35%% 推迟一拍）；"
+              "锁屏与 >120 秒安全等待不动"
+         % (STATE["mid"], STATE["speed"], int(STATE["jitter"] * 100)))
+    return True
+

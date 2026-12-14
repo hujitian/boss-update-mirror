@@ -1,0 +1,457 @@
+# -*- coding: utf-8 -*-
+"""health.py —— 读「健康账」，一眼看出越刷越慢到底解决没。
+
+背景
+----
+BOSS 的推荐列表每翻一屏就往 DOM 里堆节点，节点一多，UIA 树就大，
+读一个「打招呼」按钮要扫的节点就多 —— 于是**越刷越慢**。
+字节码每打 10 个人写一行「健康账」，记着当前的 DOM 节点数 / 读按钮 p50 / 内存。
+
+日志里还有一个现成的批次标记：
+
+    [批次开始] 批次=133050-6c39 版本=2.12.0 … 重建阈值=每12屏/3000节点/每岗6次
+
+**「重建阈值」这一段就是当时生效的阈值** —— 调优之后应该变成
+`每6屏/1500节点/每岗12次`。这一行直接证明补丁有没有装上，不用猜。
+
+2026-11-19 调优后（见 rpa_replica/tuning.py）的目标值：
+
+    节点数   < 1500   （重建的危险线；重建之后应打回个位数）
+    读按钮 p50 < 1.0 秒（超过 2.5 秒就该整只重启了）
+    后段/前段 耗时比 < 2 倍（原来能到 4.5 倍）
+
+用法
+----
+    python tools/health.py                     # 读今天的日志，按批次结账
+    python tools/health.py --batch 3           # 只看第 3 个批次（从 1 数）
+    python tools/health.py --all               # 每个批次都结一遍账
+    python tools/health.py --log logs/app-20261119.log
+    python tools/health.py --watch             # 跑批期间盯着看，一行行刷
+
+只读日志，不碰 BOSS、不碰界面。
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import os
+import re
+import sys
+import time
+
+# ---- 判据（跟 rpa_replica/tuning.py 保持一致；那边改了这里也要改）----
+NODE_LIMIT = 1500        # REBUILD_DANGER_NODES：到这个数就该重建
+P50_SOFT = 1.0           # 读按钮 p50 的目标线
+P50_HARD = 2.5           # 整只重启的线
+SPEED_RATIO_LIMIT = 2.0  # 后段/前段 耗时比上限
+
+# 调优后应该出现在「重建阈值」里的三个数
+WANT_THRESH = "每6屏/1500节点/每岗12次"
+
+RE_HEALTH = re.compile(
+    r"\[健康账\]\s*(?P<job>.+?)\s*第\s*(?P<n>\d+)\s*人："
+    r"节点=(?P<nodes>\d+)\s+读按钮p50=(?P<p50>-?[\d.]+)秒\s+"
+    r"内存=(?P<mem>[\d.]+)MB\s+未响应=(?P<hang>\d+)\s+重启=(?P<restart>\d+)")
+RE_REBUILD = re.compile(
+    r"【重建列表】完成：用时\s*(?P<sec>[\d.]+)\s*秒，"
+    r"条件\s*(?P<a>\d+)\s*→\s*(?P<b>\d+)\s*条，"
+    r"本岗第\s*(?P<k>\d+)\s*次重建")
+RE_TIME = re.compile(r"\[计时\] 这一位全程\s*(?P<total>[\d.]+)\s*秒")
+RE_BATCH = re.compile(r"\[批次开始\]\s*批次=(?P<bid>\S+)\s+版本=(?P<ver>\S+)")
+RE_THRESH = re.compile(r"重建阈值=(?P<th>\S+)")
+RE_PLAN = re.compile(r"\[本批计划\]\s*(?P<plan>.+)")
+RE_RESTART = re.compile(r"整只重启（不掉登录）")
+RE_REVIVE = re.compile(r"客户端已重启，回到岗位")
+RE_STALL = re.compile(r"已经\s*\d+\s*秒没推进")
+
+# 日志里有两个 handler 往同一个文件追加（一个带日期毫秒、一个只有时分秒），
+# 各自带缓冲，**行序会互相打乱**。所以归批必须按时间戳，不能按文件行序。
+RE_TS_FULL = re.compile(r"^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})(?:[,.](\d{1,3}))?")
+RE_TS_TIME = re.compile(r"^(\d{2}):(\d{2}):(\d{2})(?:[,.](\d{1,3}))?")
+RE_FILE_DATE = re.compile(r"(\d{8})")
+
+
+def _line_ts(line: str, log_date):
+    """取一行的时间戳（datetime 或 None）。log_date 是日志文件那天的 date。"""
+    m = RE_TS_FULL.match(line)
+    if m:
+        y, mo, d, h, mi, s, ms = m.groups()
+        try:
+            import datetime
+            return datetime.datetime(int(y), int(mo), int(d), int(h), int(mi),
+                                     int(s), int((ms or "0").ljust(3, "0")) * 1000)
+        except Exception:
+            return None
+    m = RE_TS_TIME.match(line)
+    if m and log_date is not None:
+        import datetime
+        h, mi, s = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        try:
+            return datetime.datetime(log_date[0], log_date[1], log_date[2],
+                                     h, mi, s)
+        except Exception:
+            return None
+    return None
+
+
+def _utf8_stdout() -> None:
+    """控制台默认 GBK，打「✔ / ✠」会 UnicodeEncodeError 直接崩。"""
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+
+def default_log() -> str:
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    stamp = time.strftime("%Y%m%d")
+    return os.path.join(here, "logs", "app-%s.log" % stamp)
+
+
+def new_batch(bid="", ver=""):
+    return {"bid": bid, "ver": ver, "thresh": "", "plan": "", "health": [],
+            "rebuilds": [], "times": [], "restarts": 0, "revives": 0, "stalls": 0}
+
+
+def parse(path: str) -> dict:
+    """把一份日志切成一个个批次，每批一份账。
+
+    归批按**时间戳**，不按文件行序 —— 同一份日志里有两个写者在交替追加，
+    行序是乱的，按行序归会把别的批次的行算到这一批头上。
+    """
+    out = {"path": path, "batches": [], "size": 0}
+    try:
+        with io.open(path, "r", encoding="utf-8", errors="replace") as fh:
+            data = fh.read()
+    except Exception as exc:
+        out["error"] = str(exc)
+        return out
+    out["size"] = len(data)
+
+    import datetime
+
+    # 日志文件是哪天
+    log_date = None
+    mf = RE_FILE_DATE.search(os.path.basename(path))
+    if mf:
+        s = mf.group(1)
+        log_date = (int(s[0:4]), int(s[4:6]), int(s[6:8]))
+    else:
+        m = RE_TS_FULL.search(data)
+        if m:
+            log_date = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    out["log_date"] = log_date
+
+    # 第一遍：把每行打上时间戳，找出所有批次起点
+    stamped = []
+    starts = []          # (ts, batch)
+    for idx, line in enumerate(data.splitlines()):
+        ts = _line_ts(line, log_date)
+        stamped.append((ts, line))
+        mb = RE_BATCH.search(line)
+        if mb:
+            b = new_batch(mb.group("bid"), mb.group("ver"))
+            mt = RE_THRESH.search(line)
+            if mt:
+                b["thresh"] = mt.group("th")
+            b["start_ts"] = ts
+            starts.append((ts, b))
+
+    if not starts:
+        out["error"] = "这份日志里没有 [批次开始] 标记 —— 可能不是跑批日志"
+        return out
+
+    out["batches"] = [b for _, b in starts]
+    # 两个写者交错 → [批次开始] 在文件里的顺序 ≠ 时间顺序。
+    # 查表用按时间排过的副本，显示仍按文件顺序。
+    starts_sorted = sorted(
+        [s for s in starts if s[0] is not None], key=lambda s: s[0])
+
+    # 第二遍：按时间戳把每一行派给对应的批次
+    def owner(ts):
+        """返回 ts 所属的批次（取起点时间 <= ts 的最后一个）。"""
+        if ts is None:
+            return None
+        lo, hi = 0, len(starts_sorted) - 1
+        found = None
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if starts_sorted[mid][0] <= ts:
+                found = starts_sorted[mid][1]
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return found
+
+    fallback = out["batches"][0]
+    for ts, line in stamped:
+        mb = RE_BATCH.search(line)
+        if mb:
+            continue
+        cur = owner(ts) or fallback
+        mp = RE_PLAN.search(line)
+        if mp:
+            if not cur["plan"]:
+                cur["plan"] = mp.group("plan").strip()
+            continue
+        m = RE_HEALTH.search(line)
+        if m:
+            try:
+                p50 = float(m.group("p50"))
+            except ValueError:
+                p50 = -1.0
+            cur["health"].append({
+                "job": m.group("job").strip(),
+                "n": int(m.group("n")),
+                "nodes": int(m.group("nodes")),
+                "p50": p50,
+                "mem": float(m.group("mem")),
+                "hang": int(m.group("hang")),
+                "restart": int(m.group("restart")),
+            })
+            continue
+        m = RE_REBUILD.search(line)
+        if m:
+            cur["rebuilds"].append({
+                "sec": float(m.group("sec")),
+                "a": int(m.group("a")), "b": int(m.group("b")),
+                "k": int(m.group("k")),
+            })
+            continue
+        m = RE_TIME.search(line)
+        if m:
+            try:
+                cur["times"].append(float(m.group("total")))
+            except ValueError:
+                pass
+            continue
+        if RE_REVIVE.search(line):
+            cur["revives"] += 1
+        elif RE_RESTART.search(line):
+            cur["restarts"] += 1
+        elif RE_STALL.search(line):
+            cur["stalls"] += 1
+
+    # 健康账按人序号排一遍（写序会被两个写者打乱）
+    for b in out["batches"]:
+        b["health"].sort(key=lambda r: (r["job"], r["n"]))
+    return out
+
+
+def verdict(b: dict) -> dict:
+    """按目标值算一份结论。"""
+    v = {"ok": True, "notes": [], "bad": []}
+    h = b["health"]
+
+    if b.get("thresh"):
+        v["thresh_ok"] = (b["thresh"] == WANT_THRESH)
+        v["notes"].append("生效的重建阈值：%s%s"
+                          % (b["thresh"],
+                             " ✔（已打上 2026-11-19 的调优）"
+                             if v["thresh_ok"] else " ← 不是调优后的值"))
+        if not v["thresh_ok"]:
+            v["bad"].append("这一批跑的不是打过补丁的版本")
+            v["ok"] = False
+
+    if not h:
+        v["notes"].append("这个批次没有健康账 —— 没打满 10 个人，或中途停了")
+        if not b["times"]:
+            v["ok"] = False
+            v["bad"].append("这个批次什么也没跑")
+        return v
+
+    nodes_max = max(r["nodes"] for r in h)
+    p50_vals = [r["p50"] for r in h if r["p50"] >= 0]
+    p50_max = max(p50_vals) if p50_vals else -1.0
+    v["nodes_max"] = nodes_max
+    v["p50_max"] = p50_max
+    v["nodes_last"] = h[-1]["nodes"]
+    v["p50_last"] = h[-1]["p50"]
+
+    if nodes_max >= NODE_LIMIT:
+        v["ok"] = False
+        v["bad"].append("节点峰值 %d ≥ %d：还是涨上去了，重建没及时触发"
+                        % (nodes_max, NODE_LIMIT))
+    else:
+        v["notes"].append("节点峰值 %d < %d ✔" % (nodes_max, NODE_LIMIT))
+
+    if p50_max < 0:
+        v["notes"].append("读按钮 p50 没采到样（本批没记录）")
+    elif p50_max > P50_HARD:
+        v["ok"] = False
+        v["bad"].append("读按钮 p50 峰值 %.2f 秒 > %.1f 秒：慢到该整只重启了"
+                        % (p50_max, P50_HARD))
+    elif p50_max > P50_SOFT:
+        v["notes"].append("读按钮 p50 峰值 %.2f 秒（目标 %.1f 秒）"
+                          % (p50_max, P50_SOFT))
+    else:
+        v["notes"].append("读按钮 p50 峰值 %.2f 秒 < %.1f 秒 ✔" % (p50_max, P50_SOFT))
+
+    t = b["times"]
+    if len(t) >= 8:
+        k = max(1, len(t) // 4)
+        front = sum(t[:k]) / k
+        back = sum(t[-k:]) / k
+        ratio = back / max(0.01, front)
+        v["ratio"], v["front"], v["back"] = ratio, front, back
+        if ratio > SPEED_RATIO_LIMIT:
+            v["ok"] = False
+            v["bad"].append("后段/前段 %.1f 倍（%.1f→%.1f 秒）：还是越刷越慢"
+                            % (ratio, front, back))
+        else:
+            v["notes"].append("后段/前段 %.1f 倍（%.1f→%.1f 秒）✔"
+                              % (ratio, front, back))
+    else:
+        v["notes"].append("样本太少（%d 人），看不出衰减" % len(t))
+
+    rb = b["rebuilds"]
+    if rb:
+        v["rebuild_sec"] = sum(r["sec"] for r in rb)
+        v["notes"].append("重建 %d 次，合计 %.1f 秒（占本批 %.1f%%）"
+                          % (len(rb), v["rebuild_sec"],
+                             100.0 * v["rebuild_sec"] / max(1.0, sum(t))))
+    else:
+        v["notes"].append("没有重建过")
+
+    v["restarts"] = b["restarts"]
+    v["revives"] = b["revives"]
+    v["stalls"] = b["stalls"]
+    if b["restarts"]:
+        v["notes"].append("整只重启 %d 次（贵手段，说明重建没顶住）" % b["restarts"])
+    if b["stalls"]:
+        v["notes"].append("卡点告警 %d 条" % b["stalls"])
+    return v
+
+
+def show_batch(idx: int, b: dict, v: dict) -> None:
+    print("─── 批次 #%d  %s  版本 %s ───" % (idx, b["bid"] or "?", b["ver"] or "?"))
+    if b["plan"]:
+        print("  计划：%s" % b["plan"])
+    h = b["health"]
+    if h:
+        print("  %-4s %6s %8s %10s %9s %6s %6s"
+              % ("人", "节点", "", "读按钮p50", "内存MB", "未响应", "重启"))
+        job = None
+        for r in h:
+            if r["job"] != job:
+                job = r["job"]
+                print("  -- %s" % job)
+            p50 = ("%.2f 秒" % r["p50"]) if r["p50"] >= 0 else "-"
+            print("     %4d %8d %10s %9.1f %6d %6d"
+                  % (r["n"], r["nodes"], p50, r["mem"], r["hang"], r["restart"]))
+    if b["rebuilds"]:
+        print("  重建列表：")
+        for r in b["rebuilds"]:
+            print("    第%d次：用时 %.1f 秒，条件 %d → %d 条"
+                  % (r["k"], r["sec"], r["a"], r["b"]))
+    for n in v["notes"]:
+        print("  · %s" % n)
+    for n in v.get("bad", []):
+        print("  ✘ %s" % n)
+    print("  => %s" % ("这一批没毛病 ✔" if v["ok"] else "这一批有问题 ✘"))
+
+
+def report(parsed: dict, batches) -> None:
+    print("日志：%s（%.1f MB）  共 %d 个批次"
+          % (parsed["path"], parsed["size"] / 1048576.0, len(parsed["batches"])))
+    if not batches:
+        print("没有批次记录。")
+        return
+    for idx, b in batches:
+        show_batch(idx, b, verdict(b))
+
+
+def watch(path: str, every: float) -> int:
+    """盯着日志尾巴，新出现的健康账行一行行刷出来。"""
+    print("盯着 %s（Ctrl+C 退出）" % path)
+    pos = 0
+    try:
+        pos = os.path.getsize(path)
+    except Exception:
+        pos = 0
+    while True:
+        try:
+            size = os.path.getsize(path)
+        except Exception:
+            size = 0
+        if size < pos:          # 日志被轮转了，从头读
+            pos = 0
+        if size > pos:
+            with io.open(path, "r", encoding="utf-8", errors="replace") as fh:
+                fh.seek(pos)
+                chunk = fh.read()
+                pos = fh.tell()
+            for line in chunk.splitlines():
+                mb = RE_BATCH.search(line)
+                if mb:
+                    mt = RE_THRESH.search(line)
+                    print("  %s 新批次 %s 重建阈值=%s"
+                          % (time.strftime("%H:%M:%S"), mb.group("bid"),
+                             mt.group("th") if mt else "?"))
+                    continue
+                m = RE_HEALTH.search(line)
+                if not m:
+                    if RE_REBUILD.search(line):
+                        rb = RE_REBUILD.search(line)
+                        print("  %s 重建列表：用时 %s 秒，条件 %s → %s 条"
+                              % (time.strftime("%H:%M:%S"), rb.group("sec"),
+                                 rb.group("a"), rb.group("b")))
+                    continue
+                try:
+                    p50 = float(m.group("p50"))
+                except ValueError:
+                    p50 = -1.0
+                nodes = int(m.group("nodes"))
+                flag = "OK" if nodes < NODE_LIMIT else "!!"
+                p50s = ("%.2f 秒" % p50) if p50 >= 0 else "-"
+                slow = "" if p50 < 0 or p50 <= P50_SOFT else "  <- 慢"
+                print("  %s [%s] 第%s人 节点=%-6d %s 读按钮p50=%-8s 内存=%sMB%s"
+                      % (time.strftime("%H:%M:%S"), m.group("job").strip()[:18],
+                         m.group("n"), nodes, flag, p50s, m.group("mem"), slow))
+        time.sleep(max(0.5, every))
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--log", default="")
+    ap.add_argument("--batch", type=int, default=0,
+                    help="只看第 N 个批次（从 1 数）；0 = 最后一个")
+    ap.add_argument("--all", action="store_true", help="每个批次都结一遍账")
+    ap.add_argument("--watch", action="store_true")
+    ap.add_argument("--every", type=float, default=5.0)
+    a = ap.parse_args()
+    _utf8_stdout()
+    path = a.log or default_log()
+    if a.watch:
+        return watch(path, a.every)
+    if not os.path.isfile(path):
+        print("找不到日志：%s" % path)
+        return 2
+    parsed = parse(path)
+    if parsed.get("error"):
+        print("读不了：%s" % parsed["error"])
+        return 2
+    allb = parsed["batches"]
+    if not allb:
+        print("这份日志里没有 [批次开始] 标记 —— 可能不是跑批日志")
+        return 2
+    if a.all:
+        picked = list(enumerate(allb, 1))
+    elif a.batch > 0:
+        if a.batch > len(allb):
+            print("只有 %d 个批次，没有第 %d 个" % (len(allb), a.batch))
+            return 2
+        picked = [(a.batch, allb[a.batch - 1])]
+    else:
+        picked = [(len(allb), allb[-1])]
+    report(parsed, picked)
+    ok = all(verdict(b)["ok"] for _, b in picked)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(0)

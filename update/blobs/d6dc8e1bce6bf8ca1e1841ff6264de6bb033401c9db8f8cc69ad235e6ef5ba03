@@ -1,0 +1,238 @@
+# -*- coding: utf-8 -*-
+"""gatelog.py —— 闸门透明：把每个岗位**实际生效**的关键词门槛打到日志里（2026-12-10）。
+
+现场（130141-110f / 163555-802d）
+---------------------------------
+    界面全局：最低 1 分 / 至少中 1 条
+    岗位方案：验证工程师、失效分析、SQA、公用设备…… keyword_min_hits=2
+    结果：大量候选人只中 1 条被拒；用户在界面上把「最低 1 分」改了又改，
+          实际判定根本没用这个值，日志里也看不到「本岗至少中 2 条」。
+
+这个补丁只加**日志**，不改任何判定、词表、阈值、点击：
+  ① 每岗开工时打一行 `[闸门] 岗位「X」实际生效：至少中 N 条（来源：岗位方案/全局）`，
+     带关键词数、必要词数；
+  ② 当岗位方案的 `keyword_min_hits` 与全局 `keyword_min_hits` 不一致时，用 warning
+     明确写「界面全局值不参与本岗判定，要改就改岗位方案里的至少中 N 条」；
+  ③ 本批开跑时汇总岗位方案：哪些岗要求 >=2 条、共几个，避免再靠猜。
+
+环境开关：BOSS_GATELOG=0 关闭；文件留着，删 bootstrap.PATCHES 里的 "gatelog" 也可回滚。
+"""
+import os
+
+from . import patchutil as pu
+
+STATE = {"posts": 0, "warned": 0}
+
+
+def _on():
+    return str(os.environ.get("BOSS_GATELOG", "1") or "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def _say(log, msg, *a):
+    return pu.say(log, msg, *a)
+
+
+def _warn(log, msg, *a):
+    try:
+        fn = getattr(log, "warning", None)
+        if callable(fn):
+            fn((msg % a) if a else msg)
+            return
+    except Exception:
+        pass
+    _say(log, msg, *a)
+
+
+def _greet_cfg(self):
+    base = getattr(self, "_base_cfg", None) or getattr(self, "cfg", None)
+    try:
+        return getattr(base, "greet", base)
+    except Exception:
+        return base
+
+
+def _int(v, default=0):
+    try:
+        return int(v)
+    except Exception:
+        return int(default)
+
+
+def _post_name(self, post):
+    try:
+        fn = getattr(self, "_post_name_of", None)
+        if callable(fn):
+            n = str(fn(post) or "").strip()
+            if n:
+                return n
+    except Exception:
+        pass
+    for attr in ("post_name", "name", "title"):
+        try:
+            n = str(getattr(post, attr, "") or "").strip()
+            if n:
+                return n
+        except Exception:
+            pass
+    return str(post or "").strip() or "（未知岗位）"
+
+
+def _entry(self, post):
+    try:
+        fn = getattr(self, "_post_profile_entry", None)
+        if callable(fn):
+            e = fn(post)
+            if isinstance(e, dict):
+                return e
+    except Exception:
+        pass
+    return {}
+
+
+def _short(name, n=26):
+    s = str(name or "").strip()
+    return s if len(s) <= n else s[:n] + "…"
+
+
+def _log_post_gate(self, post, log):
+    name = _post_name(self, post)
+    key = name.strip().casefold()
+    seen = getattr(self, "_gate_log_seen", None)
+    if not isinstance(seen, set):
+        seen = set()
+        try:
+            self._gate_log_seen = seen
+        except Exception:
+            pass
+    if key in seen:
+        return
+    seen.add(key)
+    STATE["posts"] += 1
+
+    g = _greet_cfg(self)
+    gm = _int(getattr(g, "keyword_min_hits", 0), 0)
+    gs = _int(getattr(g, "keyword_min_score", 0), 0)
+    e = _entry(self, post)
+    if e and e.get("keyword_min_hits") is not None:
+        mh = _int(e.get("keyword_min_hits"), gm)
+        src = "岗位方案"
+    else:
+        mh = gm
+        src = "全局（本岗没匹配到方案）"
+    kws = e.get("keywords") if isinstance(e.get("keywords"), (list, tuple)) else []
+    must = e.get("keywords_must") if isinstance(e.get("keywords_must"), (list, tuple)) else []
+
+    base = ("[闸门] 岗位「%s」实际生效：至少中 %d 条（来源：%s；加分词 %d 个、必要词 %d 个）；"
+            "界面全局：最低 %d 分 / 至少中 %d 条")
+    args = (name, mh, src, len(kws), len(must), gs, gm)
+    if mh != gm:
+        STATE["warned"] += 1
+        _warn(log, base + " —— 两边不一致，界面全局值**不参与本岗判定**；"
+                         "要降门槛就改岗位方案里的「至少中 %d 条」，只改界面不会生效",
+              *(args + (mh,)))
+    elif mh >= 2:
+        _say(log, base + " —— 本岗是严格门槛：只中 1 条的候选人会被拒（要放宽只能改岗位方案）",
+             *args)
+    else:
+        _say(log, base, *args)
+
+
+def _batch_summary(self, log):
+    g = _greet_cfg(self)
+    profs = getattr(g, "post_profiles", None)
+    if not isinstance(profs, dict) or not profs:
+        return
+    gm = _int(getattr(g, "keyword_min_hits", 0), 0)
+    rows = []
+    strict = 0
+    for k, v in profs.items():
+        if not isinstance(v, dict):
+            continue
+        mh = _int(v.get("keyword_min_hits", gm), gm)
+        if mh >= 2:
+            strict += 1
+        rows.append("%s=%d" % (_short(k, 18), mh))
+    _say(log, "[闸门] 本批岗位方案 %d 个，其中要求 >=2 条的关键岗 %d 个：%s",
+         len(rows), strict, "；".join(rows))
+    if strict:
+        _warn(log, "[闸门] 这 %d 个岗按方案里的「至少中 2 条」判定；界面全局「最低 %d 分 / "
+                   "至少中 %d 条」只给没有方案的岗位兜底。产出上不去时先看这里，"
+                   "不要反复改界面全局值", strict, _int(getattr(g, "keyword_min_score", 0), 0), gm)
+
+
+def _wrap_greet_one(cls, log):
+    orig = getattr(cls, "_greet_one_post", None)
+    if orig is None or getattr(orig, "_gatelog_one", False):
+        return False
+
+    def greet_one_gatelog(self, post, *a, **k):
+        try:
+            _log_post_gate(self, post, getattr(self, "log", None) or log)
+        except Exception as exc:
+            _say(log, "[闸门] 打门槛日志失败（不影响跑批）：%s", exc)
+        return orig(self, post, *a, **k)
+
+    greet_one_gatelog.__name__ = "_greet_one_post"
+    greet_one_gatelog.__doc__ = getattr(orig, "__doc__", None)
+    greet_one_gatelog._gatelog_one = True
+    cls._greet_one_post = greet_one_gatelog
+    return True
+
+
+def _wrap_run_all(cls, log):
+    orig = getattr(cls, "_run_all", None)
+    if orig is None or getattr(orig, "_gatelog_runall", False):
+        return False
+
+    def run_all_gatelog(self, *a, **k):
+        try:
+            self._gate_log_seen = set()
+        except Exception:
+            pass
+        try:
+            _batch_summary(self, getattr(self, "log", None) or log)
+        except Exception as exc:
+            _say(log, "[闸门] 汇总岗位方案失败（不影响跑批）：%s", exc)
+        return orig(self, *a, **k)
+
+    run_all_gatelog.__name__ = "_run_all"
+    run_all_gatelog.__doc__ = getattr(orig, "__doc__", None)
+    run_all_gatelog._gatelog_runall = True
+    cls._run_all = run_all_gatelog
+    return True
+
+
+def install(log=print):
+    if not _on():
+        _say(log, "[闸门] BOSS_GATELOG=0：本补丁不装")
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        _say(log, "[闸门] 装不上（不影响跑批）：%s", exc)
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        _say(log, "[闸门] 找不到 GreetRunner（版本对不上？）")
+        return False
+    if getattr(cls, "_gatelog", 0) >= 1:
+        return False
+
+    done = []
+    try:
+        if _wrap_run_all(cls, log):
+            done.append("本批汇总岗位门槛")
+    except Exception as exc:
+        _say(log, "[闸门] 包 _run_all 失败：%s", exc)
+    try:
+        if _wrap_greet_one(cls, log):
+            done.append("每岗打印实际生效门槛")
+    except Exception as exc:
+        _say(log, "[闸门] 包 _greet_one_post 失败：%s", exc)
+
+    cls._gatelog = 1
+    if done:
+        _say(log, "[闸门] 已装：%s（只加日志，不改判定/词表/阈值；BOSS_GATELOG=0 关闭）",
+             "、".join(done))
+    return True

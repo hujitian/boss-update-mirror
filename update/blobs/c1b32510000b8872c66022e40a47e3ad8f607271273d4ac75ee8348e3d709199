@@ -1,0 +1,103 @@
+# -*- coding: utf-8 -*-
+"""kwcap.py —— 把每岗加分词的生效上限从 40 放到 80（2026-11-30 拍板，方案 B）。
+
+背景（只读排查结论，见 排查-加分词40上限-20261130.md）：
+
+    冻结字节码 rpa_replica/aijudge.pyc 里
+
+        def mix_rules(user_words, rules, caps=40):
+            ...
+            if len(out) >= caps:
+                return out          # 到上限就返回，后面的词不再进判定池
+
+    唯一调用点 GreetRunner._reqs 只传两个参数（`aijudge.mix_rules(bonus, rules)`），
+    所以每岗人写的加分词实际只用前 40 条；现役 4 个岗被截：
+        工程主管 56、光学工艺 59、失效分析 58、SQA 50
+    日志里「加分 x/y」的分母最大就是 40，可作实证。
+
+本补丁只改「进判定池的条数」，不动判定口径：
+
+    * must / need / min_score / 排除词 / 加权分 / 筛选 / 次数 —— 一个字没碰；
+    * 池子变大只会让原来「写了不生效」的词开始生效（略放宽），不会把
+      must 硬闸门或最低分闸门放掉；
+    * AI 自己写词的收口（BONUS_CAP=8）也不动，那条走 split_must，另一条路。
+
+开关（环境变量，重启程序生效）：
+
+    BOSS_KW_CAP 未设  → 80（本补丁的默认）
+    BOSS_KW_CAP=0     → 回退原版行为（caps=40，等价于不装本补丁）
+    BOSS_KW_CAP=N     → 用 N（1~500；大于等于词表长度即「不限」）
+    BOSS_KW_CAP=off   → 同 0
+
+回滚：从 bootstrap.PATCHES 去掉 "kwcap"，或设 BOSS_KW_CAP=0。
+"""
+import os
+
+DEFAULT_CAP = 80
+ORIG_CAP = 40                 # 冻结程序 mix_rules 的默认值
+
+
+def cap_now():
+    """当前生效的加分词上限（给 uikit / preflight 的告警用，口径与 install 一致）。"""
+    raw = os.environ.get("BOSS_KW_CAP")
+    if raw is None or str(raw).strip() == "":
+        return DEFAULT_CAP
+    s = str(raw).strip().lower()
+    if s in ("0", "off", "none", "false", "no"):
+        return ORIG_CAP
+    try:
+        n = int(s)
+    except Exception:
+        return DEFAULT_CAP
+    if n <= 0:
+        return ORIG_CAP
+    return n
+
+
+def _explicit_off():
+    """BOSS_KW_CAP 是否被显式设成「回退」（0/off/none/false/no）。"""
+    raw = os.environ.get("BOSS_KW_CAP")
+    if raw is None:
+        return False
+    return str(raw).strip().lower() in ("0", "off", "none", "false", "no")
+
+
+def install(log=print):
+    """包 aijudge.mix_rules，把默认 caps 改成本次生效上限。幂等。"""
+    try:
+        from . import aijudge
+    except Exception as exc:
+        log("[词表上限] 装不上（不影响跑批）：%s" % exc)
+        return False
+    orig = getattr(aijudge, "mix_rules", None)
+    if orig is None:
+        log("[词表上限] aijudge 里没有 mix_rules（版本对不上？）")
+        return False
+    if getattr(orig, "_kwcap", False):
+        return True
+    try:
+        cap = cap_now()
+    except Exception:
+        cap = DEFAULT_CAP
+    if cap <= 0:
+        cap = ORIG_CAP
+    if _explicit_off():
+        # 明确要求回退：不包，保持冻结程序原样（caps=40）
+        log("[词表上限] BOSS_KW_CAP=%s → 回退原版（每岗只用前 %d 条）"
+            % (os.environ.get("BOSS_KW_CAP"), ORIG_CAP))
+        return True
+
+    def mix_rules_capped(user_words, rules=None, caps=None):
+        # 每次调用都读环境变量：体检/界面/判定看到的是同一个数，不用重启两套口径
+        n = cap_now()
+        if caps is None:
+            caps = n if n >= 1 else ORIG_CAP
+        return orig(user_words, rules, caps)
+
+    mix_rules_capped.__name__ = "mix_rules"
+    mix_rules_capped.__doc__ = getattr(orig, "__doc__", None)
+    mix_rules_capped._kwcap = True
+    aijudge.mix_rules = mix_rules_capped
+    log("[词表上限] 已装：每岗加分词上限 %d（BOSS_KW_CAP 可调，0=回退 %d）"
+        % (cap, ORIG_CAP))
+    return True

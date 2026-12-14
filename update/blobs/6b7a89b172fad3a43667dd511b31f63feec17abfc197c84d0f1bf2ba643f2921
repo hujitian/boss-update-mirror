@@ -1,0 +1,226 @@
+# 修复记录 2026-11-23 01：换新感知（判定前剔除已打过的人）+ 符合度排名改虚拟表格
+
+用户指示（2026-11-23）：
+
+> 「先把程序修改完，先不操作。」
+
+即：本轮**只改程序、不跑批、不碰 BOSS 客户端**。下面所有改动都在本机完成，
+全部经过本地回归，未对线上客户端做任何操作。
+
+---
+
+## 一、改程序 A：`rpa_replica/recycleaware.py`（换新感知 + 判定前去重）
+
+### 1.1 问题
+
+字节码里换客户端只有一个入口 `GreetRunner._recycle_if_stale()`，三条路径都走它：
+
+| 路径 | 调用方 |
+|---|---|
+| 首岗换新 | `_greet_one_post → _recycle_if_stale(first_post=…)` |
+| 岗尾换新 | `_run_all → _recycle_if_stale(first_post=False)` |
+| 岗中重启 | `_restart_if_degraded → _recycle_if_stale(force_why=…)` |
+
+换新之后 BOSS 的推荐列表是**重新拉一遍**的，里面混着以前打过招呼的人。
+
+字节码对「打过招呼的人」的防线**只挂在点击那一刻**：
+
+```
+GreetRunner._greet_btn()  →  glog.seen(post.post_name, who)  →  返回 'dup'
+```
+
+也就是说这些人**照样要先判一遍**（关键词 + AI，白花时间），判完了才在点下去
+之前被丢掉。2026-11-23 07:55 那批就是这个样子：读到约 148 人、判定跑了 148 个人，
+最后 0 个放行。
+
+### 1.2 挂点：`GreetRunner._judge_scan(post, seen)`
+
+`_judge_scan` 是唯一同时满足三个条件的点：
+
+| 候选 | 有没有 `post` | 能不能省判定 | 结论 |
+|---|---|---|---|
+| `_scan_cards(max_new, skip)` | ❌ 拿不到岗位 | 只省读卡片 | 驳回（只能按所有岗位乱剔，会误伤） |
+| `_judge_scan(post, seen)` | ✅ | ✅ 省整段判定（关键词 + AI） | **采用** |
+| `_greet_btn(btn, name, post, …)` | ✅ | ❌ 只省一次点击 | 太晚 |
+
+### 1.3 键空间对得上（这是能剔的前提）
+
+两边**同一个键**，不需要任何翻译：
+
+```
+_card_key(name, card)                       ← boss_greet.pyc:15364
+  有名字 → 去掉空白的名字
+  没名字 → '#' + sha1(card)[:12]
+
+_scan_cards  →  out[key] = {...}            ← boss_greet.pyc:16960
+_greet_btn   →  who = self._card_key(...)   ← boss_greet.pyc:17900
+             →  glog.append(post.post_name, who, …)   ← 账本 name 列
+GreetLog.names(post)                        ← 账本里 result=='ok' 的 name 集合
+```
+
+所以 `seen` 的键 和 `greet_log.names(post.post_name)` 的元素**天然可比**。
+
+### 1.4 做法
+
+```python
+# 只剔「这个岗位上」打过的人 —— 跟字节码 glog.seen(post.post_name, who) 同口径
+greeted = glog.names(post.post_name)
+keep   = {k: v for k, v in seen.items() if k not in greeted}
+return 原判定(self, post, keep, ...)
+```
+
+三个刻意的设计：
+
+1. **不动调用方的 `seen`** —— 按页判的 `walked`、老两遍的 `len(seen)` 都靠它记账；
+   就地删会让下一页把这个人当新面孔重读重判。
+2. **原判定放在 try 外面** —— 放里面的话，原方法自己抛异常会被我的 `except` 抓住，
+   再拿原 `seen` 调一遍，判定就跑两遍。（回归里有专门的用例盯这条。）
+3. **`dedupe_cross_batch` 关了就不动** —— 那是用户的设置，字节码那边会重复打招呼，
+   补丁不能替他改。
+
+### 1.5 换新感知（补丁的另一半）
+
+包 `_recycle_if_stale`：前后比 `_last_recycle_at`，变了就记下**换新的时刻和原因**
+（`self._ra_recycled_at` / `_ra_recycled_why`），并写一行日志。
+换新那一刻正是「推荐列表被重拉」的时点，事后能对账。
+
+### 1.6 留痕
+
+| 位置 | 内容 |
+|---|---|
+| 模块日志 `boss_greet.log` | 「岗位「X」这一批 N 人里，M 个是这个岗上已经打过招呼的 —— 判定前剔掉（剩 K 人要判）」 |
+| GUI 步骤条 `self._step(35, …)` | 「这一批 N 人里有 M 个以前打过，判定前先剔掉（剩 K 人）」 |
+| 一岗汇总 `summary.details` | 「X：判定前剔掉 M 个以前打过招呼的人（省 M 次判定）」 |
+
+### 1.7 不动的东西
+
+用户的关键词 / 必要条件 / 阈值 / 次数 / 城市 / 活跃度：**一个都没动**。
+判定逻辑本身没动（还是字节码那套三层）。换新策略没动。
+账本不写、客户端不碰 —— 纯粹少干无用功。
+
+### 1.8 接入
+
+`rpa_replica/bootstrap.py` 的 `PATCHES` 末尾加 `"recycleaware"`，
+`boot.pyw`（GUI）和 `probe/run_greet.py`（CLI）两个入口都会自动装上。
+已核实两条入口用的是**同一个类对象** `rpa_replica.boss_greet.GreetRunner`
+（GUI 在 `BossGreetApp._run_batch` 里 `from rpa_replica.boss_greet import GreetRunner`；
+CLI 在 `greet_job.main` 里同一句），且两边都把 `runner.greet_log` 挂上了
+（GUI `_run_batch` @447 / CLI `main` @345）—— 补丁查账本的前提成立。
+
+### 1.9 回归（32 项，全过）
+
+`probe/test_recycleaware.py`：
+
+| 组 | 查了什么 |
+|---|---|
+| A | 装得上、幂等、重装还是包过的 |
+| B | 剔掉的正是打过招呼那批；只剔本岗、不跨岗乱杀 |
+| C | 调用方的 `seen` 一个都没少；`_ra_dropped` 记对；GUI 步骤有留痕 |
+| D | **原判定只跑一次**（异常时也不能跑两遍） |
+| E | 原判定的异常原样冒出来 |
+| F | `greet_log` 为空 / 岗位名为空 / `post=None` / `dedupe_cross_batch=False` → 一个字都不动 |
+| G | `_card_key` 与真账本 `names()` 对得上（写临时账本实测） |
+| H | 一岗跑完报剔除数量 |
+| 换新 | 换过之后记时刻/原因；没换成功不记；原返回值原样传出 |
+
+装配链自检（`probe/_t_installall.py`）：11 个补丁全部装上，无冲突。
+
+---
+
+## 二、改程序 B：符合度排名窗口 → Canvas 虚拟表格
+
+### 2.1 问题
+
+原来用的是 `ttk.Treeview`。Treeview **每一行都是一个真 item** —— 几千行就建不动、
+滚不动、排序整表重建更卡。这个窗口的数据是当天全部命中记录（今天 254 行，
+多的时候上千）。
+
+### 2.2 做法
+
+新增 `vtable.py`：`VirtualTable(tk.Canvas)` —— 只画**看得见的那几十行**，
+滚动时重画。照抄了这个窗口用到的 Treeview 方法，调用点基本不用改。
+
+### 2.3 踩的坑（tk.Canvas 原生方法名冲突）
+
+`tk.Canvas` 自己就有 `delete(*items)` / `insert(index, text)` / `focus(item)` /
+`yview` / `yview_moveto` / `yview_scroll` / `configure`。同名覆盖会出事：
+
+* `delete` 被盖掉 → `_redraw` 里的 `self.delete("all")` 变成「删数据行 + 标脏 +
+  再排一次重绘」→ `after_idle` **无限循环 → 窗口卡死**（这个真卡过一次，
+  杀了 3 个失控的 python 进程）。
+* `insert` 被盖掉 → 往画出来的文本图元里插字，语义全错。
+* `focus` 被盖掉 → 「把焦点给某个图元」，跟 Treeview 的「键盘焦点行」不是一回事。
+* `configure` 被盖掉 → Canvas 内部到处调它（改高亮、改字体），容易出怪事。
+
+改成：
+
+| 原名 | 改成 | 备注 |
+|---|---|---|
+| `delete` | `delete_rows` | 内部明确调 `tk.Canvas.delete(self, "all")` |
+| `insert` | `insert_row` | |
+| `focus` | `set_focus` | |
+| `configure(yscrollcommand=)` | `set_yscrollcommand(cb)` | 不劫持 `configure` |
+
+`yview` / `yview_moveto` / `yview_scroll` 保留 —— Canvas 和 Treeview 语义一致。
+
+另外：重绘用 `after_idle` 延迟（`_mark` → `_flush_job` → `_redraw`），
+避免整表刷新时 O(n²) 重画。
+
+### 2.4 性能（实测，`probe/_t_vtable.py`）
+
+| 场景 | 结果 |
+|---|---|
+| 1000 行 | 只画 **60** 个图元 |
+| 2000 行整表重建 | **0.009 秒** |
+| 2000 行逐行改值 + 重画 | **0.009 秒** |
+| 排名窗口实际（254 行） | 119 个图元 |
+
+### 2.5 回归（26 项，全过）
+
+`probe/test_vtable_rank.py`：表格类型、行数、选中、复制、详情栏、9 列表头、
+排序箭头、点表头排序、虚拟滚动、搜索过滤、FA 栏切换、状态标记落盘与回显、
+导出 CSV。
+
+---
+
+## 三、顺手修的：导出 CSV 被 WPS 锁住 → 导出直接报错
+
+**现场**：`符合度排名-20261123.csv` 被 WPS 占着（导出完 `os.startfile` 自动打开的，
+用户没关），第二次导出 `Permission denied`，功能直接不可用。
+
+**改法**：`export()` 写成 —— 先按原名导；撞到 `PermissionError` 就自动改存
+`符合度排名-20261123(2).csv`，并在详情栏说明「原来那份被别的程序占着，
+另存了一份」。原文件不删、不动。
+
+**验证**：回归里导出后详情栏显示「已导出（原来那份被别的程序占着，另存了一份）…」，
+新文件表头正确。
+
+（顺带把回归里的 `os.startfile` 屏蔽了 —— 测试不该给用户桌面弹 WPS 窗口。）
+
+---
+
+## 四、改动文件清单
+
+| 文件 | 改了什么 |
+|---|---|
+| `rpa_replica/recycleaware.py` | **新增** —— 换新感知 + 判定前去重补丁 |
+| `rpa_replica/bootstrap.py` | `PATCHES` 末尾加 `"recycleaware"` |
+| `vtable.py` | **新增** —— Canvas 虚拟表格 |
+| `符合度排名.pyw` | Treeview → VirtualTable；导出 CSV 加锁兜底 |
+
+新增测试（本机，不进应用目录）：
+`probe/test_recycleaware.py`、`probe/test_vtable_rank.py`、
+`probe/_t_installall.py`、`probe/_t_classid.py`、`probe/_t_greetlog.py`、
+`probe/_t_vtable.py`。
+
+---
+
+## 五、还没做 / 等你拍板的
+
+1. **没跑批、没碰客户端** —— 按你说的「先不操作」。补丁要等下一批真跑才看得出
+   「省了多少次判定」。
+2. **`cfg.client_max_age_min = 20.0`**（config.json:3143）—— 20 分钟就换一次客户端，
+   偏低。改这个是行为变更，**等你点头**。
+3. **采购代表 / 工程主管的阈值放宽** —— **等你点头**，没动。
+4. **板卡 daily cap 固化成常驻配置** —— **等你点头**，没动。
+5. 词表、阈值、必要条件：**一个字都没动**。

@@ -1,11 +1,11 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.48",
- "build": 202612140504,
+ "version": "2.16.49",
+ "build": 202612140944,
  "patch_stamp": "e5e76413",
  "patches": 146,
- "created_at": "2026-12-14 05:06:43",
+ "created_at": "2026-12-14 09:49:13",
  "host": "Win10-2026JPCXK",
  "notes": "",
  "files": [
@@ -1859,22 +1859,26 @@
   }
  ],
  "delete": [],
- "min_build": 202612140504,
+ "min_build": 202612140944,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
   "https://raw.githubusercontent.com/hujitian/boss-update-mirror/main/update",
   "https://gh-proxy.com/https://raw.githubusercontent.com/hujitian/boss-update-mirror/main/update",
   "https://ghproxy.net/https://raw.githubusercontent.com/hujitian/boss-update-mirror/main/update",
-  "https://cdn.jsdelivr.net/gh/hujitian/boss-update-mirror@main/update"
+  "https://cdn.jsdelivr.net/gh/hujitian/boss-update-mirror@main/update",
+  "https://fastly.jsdelivr.net/gh/hujitian/boss-update-mirror@main/update",
+  "https://gcore.jsdelivr.net/gh/hujitian/boss-update-mirror@main/update",
+  "https://testingcf.jsdelivr.net/gh/hujitian/boss-update-mirror@main/update",
+  "https://raw.githack.com/hujitian/boss-update-mirror/main/update"
  ],
  "expires": "2027-03-14",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.48.exe.enc",
-  "sha256": "73f3ddbc4a8e37661732fd84b33b772748f45142dafe54a3f2359df806cc8c6f",
-  "size": 55747655,
-  "version": "2.16.48",
-  "build": 202612140504
+  "path": "setup/BOSS-Setup-v2.16.49.exe.enc",
+  "sha256": "e42ebdef94f87faab139522abddedd2c551254ffa92a0c5742066770189a1bf1",
+  "size": 55746910,
+  "version": "2.16.49",
+  "build": 202612140944
  },
  "enc": {
   "alg": "blake2b-ctr-etm",
@@ -1882,6 +1886,6 @@
   "key_fp": "42574e2a",
   "suffix": ".enc"
  },
- "sig_ed": "e6a8dc8ed8f1f24fc44daa0bd6178318c6c265c1a8a5b56f0265bb738bc6e71eed195685a1be6b7faa49d885728735b0ff8d1e1ff57d603225b41ec6e866410f",
- "sig": "1f6d9ce53cc4efb12769b540c969354692027adbddb0dbcc83628acc09633e15"
+ "sig_ed": "d647c7fa756f6986c922c4d06de87e5d7fb338de36c4989b886ae26cbcdf6944303285f8e1a28dcb529a88fc6ea1d4f6ed8787e78867fbd995811e4cea08d60e",
+ "sig": "2bbe6a1a6212f5252b3ca795838d783083eaa4912cf52448c8c8e626491eaf64"
 }

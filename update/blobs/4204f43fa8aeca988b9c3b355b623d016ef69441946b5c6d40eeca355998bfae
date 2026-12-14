@@ -1,0 +1,327 @@
+# -*- coding: utf-8 -*-
+"""restarttrace.py —— 客户端真被重启时，把「谁下的手、从哪条路下来」记成证据。
+（2026-12-14，第 153 个补丁）
+
+为什么要它
+----------
+操作者反复说「筛选完就给我重启了」「重启之后找不到打招呼页面」。补丁层里已经
+有好几条闸（recyclegate 先自救、greetrestart 本岗没开张不许保养换新、failproof
+最后一岗不换新），但**到底哪条路最后真的把客户端换掉了**，日志里只有一句
+「换了一只新客户端」，看不出调用来源（`_greet_one_post` 开头？`_run_all` 岗尾？
+`_restart_if_degraded`？`treealive.ensure()`？）。下次跑批再出现，只能猜。
+
+这个补丁只做取证：
+  ① 包 `GreetRunner._recycle_if_stale`（最外层）：进函数前记下客户端进程号 +
+     窗口句柄，出函数后再读一次；**进程号变了 = 真的换了一只客户端**，就打一行
+     `[重启取证]` + 当时的 `first_post` / `force_why` / 返回真假 + 调用栈（只留
+     rpa_replica / boss_greet_app 的帧，带 file:line 与函数名）。
+  ② 同时把这一笔追加到 `logs/重启取证.jsonl`（含栈、原因、前后 pid）。
+  ③ 只记录「真的重启」；没重启就一个字节都不写（不刷日志）。
+
+不做什么
+--------
+· 不改任何闸门、判定、阈值、词表、次数、点击节奏；
+· 不自己重启、不自己杀进程、不碰登录态/验证码；
+· 取 pid 失败 / 拿不到窗口 / 任何异常 → 只计数，不影响原流程；原函数异常原样抛。
+
+开关 / 回滚
+-----------
+BOSS_RESTARTTRACE=0             整条不装
+BOSS_RESTARTTRACE_FILE=<路径>   改 JSONL 落盘位置（默认 app/logs/重启取证.jsonl）
+BOSS_RESTARTTRACE_DEPTH=<n>     栈帧上限（默认 18）
+删 bootstrap.PATCHES 里的 "restarttrace" 亦可。
+"""
+import ctypes
+import io
+import json
+import os
+import time
+import traceback
+
+from . import patchutil as pu
+
+MARK = "[重启取证]"
+STATE = {"installed": False, "calls": 0, "restarts": 0, "errors": 0,
+         "jsonl": 0}
+
+
+def _on():
+    return pu.env_on("BOSS_RESTARTTRACE", True)
+
+
+def _depth():
+    try:
+        return max(6, min(40, int(os.environ.get(
+            "BOSS_RESTARTTRACE_DEPTH", "18"))))
+    except (TypeError, ValueError):
+        return 18
+
+
+def _file():
+    p = str(os.environ.get("BOSS_RESTARTTRACE_FILE", "") or "").strip()
+    if p:
+        return p
+    try:
+        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    except Exception:
+        return ""
+    return os.path.join(base, "logs", "重启取证.jsonl")
+
+
+def _say(log, text):
+    fn = getattr(log, "warning", None) if log is not None else None
+    if not callable(fn):
+        fn = getattr(log, "info", None) if log is not None else None
+    if callable(fn):
+        try:
+            fn(text)
+            return
+        except Exception:
+            pass
+    try:
+        print(text)
+    except Exception:
+        pass
+
+
+def _append(rec):
+    path = _file()
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with io.open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        STATE["jsonl"] += 1
+    except Exception:
+        STATE["errors"] += 1
+
+
+def _pid_of(hwnd):
+    """窗口句柄 → 进程号；拿不到返回 0（绝不抛）。"""
+    try:
+        hwnd = int(hwnd or 0)
+        if not hwnd:
+            return 0
+        import ctypes.wintypes as wt
+        pid = wt.DWORD()
+        ctypes.windll.user32.GetWindowThreadProcessId(int(hwnd),
+                                                      ctypes.byref(pid))
+        return int(pid.value or 0)
+    except Exception:
+        return 0
+
+
+def _mark(self, bg=None):
+    """当前客户端身份：(hwnd, pid)。
+
+    优先用 `boss_greet.find_boss_window()` 现场找一次 —— 换新之后 runner 的
+    `self.hwnd` 往往要等回岗那一步才重绑，只看它会漏记。找不到再退到 self.hwnd。
+    """
+    hwnd = 0
+    try:
+        fn = getattr(bg, "find_boss_window", None)
+        if callable(fn):
+            hwnd = int(fn() or 0)
+    except Exception:
+        hwnd = 0
+    if not hwnd:
+        try:
+            hwnd = int(getattr(self, "hwnd", 0) or 0)
+        except Exception:
+            hwnd = 0
+    return hwnd, _pid_of(hwnd)
+
+
+def _stack():
+    try:
+        frames = traceback.extract_stack(limit=_depth() + 10)
+    except Exception:
+        return []
+    out = []
+    for fr in frames:
+        fn = (fr.filename or "").replace("\\", "/")
+        if "rpa_replica/" in fn or "boss_greet_app" in fn or fn.endswith(".pyc"):
+            out.append("%s:%s in %s" % (
+                fn.rsplit("/", 1)[-1], fr.lineno, fr.name))
+    return out[-_depth():]
+
+
+def _pid_now(bg, self=None):
+    """现在这只客户端的 pid（find_boss_window 优先，退 self.hwnd）。"""
+    try:
+        hwnd = 0
+        fn = getattr(bg, "find_boss_window", None)
+        if callable(fn):
+            hwnd = int(fn() or 0)
+        if not hwnd and self is not None:
+            hwnd = int(getattr(self, "hwnd", 0) or 0)
+        return _pid_of(hwnd)
+    except Exception:
+        return 0
+
+
+_LAST = {}
+
+
+def _quiet(kind, changed):
+    """同一类事件 30 秒内只打一次（pid 变了不受限）。"""
+    if changed:
+        return False
+    t = time.time()
+    last = _LAST.get(kind, 0)
+    if t - last < 30:
+        return True
+    _LAST[kind] = t
+    return False
+
+
+def _wrap_simple(kind, orig, log, bg=None, method=False):
+    """包一个「会换掉客户端」的入口：记调用 + pid 前后 + 调用栈，不改行为。
+
+    2026-12-14 实跑补的洞：QE 那次重启是 `_kill_flagless_dupes`（就绪闩发现
+    手动开的客户端缺 accessibility 参数）干的，`_recycle_if_stale` 根本没被走到，
+    所以第一版 restarttrace 一条都没记。
+    """
+    def _inner(*a, **kw):
+        STATE["calls"] += 1
+        self = a[0] if (method and a) else None
+        pid0 = _pid_now(bg, self)
+        t0 = time.time()
+        err = ""
+        try:
+            out = orig(*a, **kw)
+            return out
+        except BaseException as exc:
+            err = "%s: %s" % (type(exc).__name__, exc)
+            raise
+        finally:
+            try:
+                pid1 = _pid_now(bg, self)
+                changed = bool(pid0 and pid1 and pid1 != pid0)
+                if not _quiet(kind, changed):
+                    stack = _stack()
+                    _say(log,
+                         "%s [%s] pid %s → %s 耗时 %.1fs 返回=%r 原因=%r；"
+                         "调用路：%s"
+                         % (MARK, kind, pid0 or "?", pid1 or "?",
+                            time.time() - t0, out,
+                            kw.get("why") or (a[1] if len(a) > 1 else None),
+                            " ← ".join(reversed(stack[-8:])) or "（栈读不出）"))
+                    _append({"t": time.strftime("%F %T"), "kind": kind,
+                             "pid_before": pid0, "pid_after": pid1,
+                             "changed": changed,
+                             "sec": round(time.time() - t0, 2),
+                             "ret": repr(out), "stack": stack, "err": err})
+                    if changed:
+                        STATE["restarts"] += 1
+            except Exception:
+                STATE["errors"] += 1
+
+    _inner.__name__ = getattr(orig, "__name__", kind)
+    _inner.__doc__ = getattr(orig, "__doc__", None)
+    _inner._restarttrace = True
+    _inner._inner = orig
+    _inner._restarttrace_kind = kind
+    return _inner
+
+
+def _wrap(orig, log, bg=None):
+    def _recycle_if_stale(self, *a, **kw):
+        STATE["calls"] += 1
+        first = kw.get("first_post")
+        if first is None and a:
+            first = a[0]
+        force = kw.get("force_why")
+        if force is None and len(a) >= 2:
+            force = a[1]
+        hw0, pid0 = _mark(self, bg)
+        t0 = time.time()
+        out = None
+        err = ""
+        try:
+            out = orig(self, *a, **kw)
+            return out
+        except BaseException as exc:
+            err = "%s: %s" % (type(exc).__name__, exc)
+            raise
+        finally:
+            try:
+                hw1, pid1 = _mark(self, bg)
+                changed = bool(pid0 and pid1 and pid1 != pid0) or \
+                    bool(hw0 and hw1 and hw1 != hw0)
+                if changed:
+                    STATE["restarts"] += 1
+                    stack = _stack()
+                    _say(log,
+                         "%s 客户端真的换了：pid %s → %s（hwnd %s → %s）；"
+                         "first_post=%r force_why=%r 返回=%r 耗时 %.1fs；"
+                         "调用路：%s"
+                         % (MARK, pid0 or "?", pid1 or "?", hw0 or "?",
+                            hw1 or "?", first, force, out,
+                            time.time() - t0,
+                            " ← ".join(reversed(stack[-8:])) or "（栈读不出）"))
+                    _append({"t": time.strftime("%F %T"),
+                             "pid_before": pid0, "pid_after": pid1,
+                             "hwnd_before": hw0, "hwnd_after": hw1,
+                             "first_post": first,
+                             "force_why": "" if force is None else str(force),
+                             "ret": repr(out),
+                             "sec": round(time.time() - t0, 2),
+                             "stack": stack, "err": err})
+            except Exception:
+                STATE["errors"] += 1
+    _recycle_if_stale.__name__ = getattr(orig, "__name__",
+                                         "_recycle_if_stale")
+    _recycle_if_stale.__doc__ = getattr(orig, "__doc__", None)
+    _recycle_if_stale._restarttrace = True
+    _recycle_if_stale._inner = orig
+    return _recycle_if_stale
+
+
+def install(log=print):
+    if not _on():
+        pu.say(log, "%s BOSS_RESTARTTRACE=0，不装", MARK)
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        pu.say(log, "%s 导入失败，不装：%r", MARK, exc)
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    marks = []
+
+    # ① 保养线换新（第一版）
+    orig = getattr(cls, "_recycle_if_stale", None) if cls else None
+    if callable(orig) and not getattr(orig, "_restarttrace", False):
+        cls._recycle_if_stale = _wrap(orig, log, bg)
+        marks.append("_recycle_if_stale")
+
+    # ② 就绪闩杀「不带参数的影子客户端」—— 2026-12-14 QE 那次真重启就是它
+    fn = getattr(bg, "_kill_flagless_dupes", None)
+    if callable(fn) and not getattr(fn, "_restarttrace", False):
+        setattr(bg, "_kill_flagless_dupes",
+                _wrap_simple("flagless_kill", fn, log, bg))
+        marks.append("_kill_flagless_dupes")
+
+    # ③ 白屏自救里的整只重开
+    fn = getattr(bg, "recover_blank_client", None)
+    if callable(fn) and not getattr(fn, "_restarttrace", False):
+        setattr(bg, "recover_blank_client",
+                _wrap_simple("blank_recover", fn, log, bg))
+        marks.append("recover_blank_client")
+
+    # ④ 第 4 级硬重启
+    fn = getattr(cls, "_hard_restart", None) if cls else None
+    if callable(fn) and not getattr(fn, "_restarttrace", False):
+        cls._hard_restart = _wrap_simple("hard_restart", fn, log, bg,
+                                         method=True)
+        marks.append("_hard_restart")
+
+    if not marks:
+        pu.say(log, "%s 找不到可包的入口（版本对不上？），不装", MARK)
+        return False
+    STATE["installed"] = True
+    pu.say(log, "%s 已装：%s；只在真换客户端/自杀影子进程时记一行 + %s；"
+                "不改任何闸门。", MARK, "、".join(marks), _file())
+    return True

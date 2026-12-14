@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.51",
- "build": 202612141948,
- "patch_stamp": "1d18aa13",
+ "version": "2.16.52",
+ "build": 202612142257,
+ "patch_stamp": "7566f80c",
  "patches": 149,
- "created_at": "2026-12-14 19:48:08",
+ "created_at": "2026-12-14 22:57:41",
  "host": "Win10-2026JPCXK",
- "notes": "年龄：滑杆越界判据改标定滑轨、相邻1岁的 clamp 去掉多扣、复位计入轮次预算；22-40 全矩阵 171/171 通过（每对最多2轮，平均5.8秒）。专业：弹层有搜索框就「清空→搜索→点结果→核芯片」，失败自动回退门类扫描。新增步骤账（每岗计划/实做 logs/步骤账.jsonl）与重启取证（客户端真换新时记调用栈 logs/重启取证.jsonl）。词表/阈值/判定/筛选条件未改。",
+ "notes": "跑批器换新改走彻底清理（杀 daemon+全进程→带两参数重开→等到读得出字），修掉换新起白壳；开跑前白壳自检；死锁 batch.lock 自动清理；PCBA 词表真源改为 config.json（8 词/中1/必备采购）并真机验证；光学工艺实跑记录（池子19人，词表/阈值未改）。",
  "files": [
   {
    "path": "boot.pyw",
@@ -755,9 +755,9 @@
   },
   {
    "path": "rpa_replica/restarttrace.py",
-   "sha256": "cb089a0d46b7f125559e70d6dd6ab4969736b544dc6a826b18c5f4508bffdfe2",
-   "size": 8143,
-   "mtime": 1797247020
+   "sha256": "4204f43fa8aeca988b9c3b355b623d016ef69441946b5c6d40eeca355998bfae",
+   "size": 12223,
+   "mtime": 1797257188
   },
   {
    "path": "rpa_replica/restartwait.py",
@@ -1066,6 +1066,12 @@
    "mtime": 1797128028
   },
   {
+   "path": "tools/batch_runner.py",
+   "sha256": "dc33807859114b61cbc4c1dbc8375ce018ba36f91b48be0339d87c8a50b52d39",
+   "size": 27318,
+   "mtime": 1797259753
+  },
+  {
    "path": "tools/doctor.py",
    "sha256": "5f1bafb2baa95588f3c4f8a9e3bc0568f5563598e2e554a9bb9dd4a3dba65c12",
    "size": 11554,
@@ -1084,6 +1090,12 @@
    "mtime": 1795072786
   },
   {
+   "path": "tools/pcba_kw.py",
+   "sha256": "7a719bcda70a4ff06678322759b18e4d6939c0127943095b239fc50c5278e247",
+   "size": 5353,
+   "mtime": 1797257452
+  },
+  {
    "path": "tools/plan_audit.py",
    "sha256": "25d95801cbdecce1ff4277f850cafa59fe0ae87048985e99ec4be9e22246545b",
    "size": 3764,
@@ -1100,6 +1112,12 @@
    "sha256": "4ef1c709d4ca6c2e67a3741ad9ba4a273771b9458e1caff3061910c5bc17ef59",
    "size": 2506,
    "mtime": 1794415746
+  },
+  {
+   "path": "tools/run_six_posts.py",
+   "sha256": "98e1472a3aaa425bd87ed03e82c092997828d1493118a97fe2846729c0beb6ac",
+   "size": 9429,
+   "mtime": 1797249567
   },
   {
    "path": "tools/test_acct_isolation.py",
@@ -1883,7 +1901,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612141948,
+ "min_build": 202612142257,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1898,12 +1916,12 @@
  ],
  "expires": "2027-03-14",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.51.exe",
-  "sha256": "72fbd61a031dac7f47097474afc62ca4cdedaab1201068bed90f664997a2a47f",
-  "size": 55764797,
-  "version": "2.16.51",
-  "build": 202612141948
+  "path": "setup/BOSS-Setup-v2.16.52.exe",
+  "sha256": "fe6dfcf5d0adfa517b055971ad82dafa8e579fec3c8617c984a329e702c39d72",
+  "size": 55783505,
+  "version": "2.16.52",
+  "build": 202612142257
  },
- "sig_ed": "21bad60ac649d5efb6f2be27c008398c483fcc1074d19c48019352bbe347c9f23c6a5a46170558178a0ad18b8d376f2fcbbca33aa89f63c88fe25191b0627605",
- "sig": "a83f3363651a8f04b50a157b53da4c06e76cdf5ab96857e9395cb5d49a99c1a1"
+ "sig_ed": "d010d81c067d324d3cad31465d373cebd2742838c11fb37bc08a27c9d9a331ef60654af01c60750597313a67609b026b652e935ab90ca90a069f8561ad77b80c",
+ "sig": "37cadacf045043feb9dceb0619fc191cc0b8d47baf12f1aeb3333d976823f44c"
 }

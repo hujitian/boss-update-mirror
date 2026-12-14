@@ -1,0 +1,247 @@
+# -*- coding: utf-8 -*-
+"""run_six_posts.py —— 六个目标岗位批量招呼（**默认只做体检，不跑**）。
+
+目标（操作者 2026-12-13 原话）：QE 100、SQA 100、失效分析 100、PCBA 100、
+激光 100、光学工艺 100。
+
+安全约定
+--------
+· 不加 --run 只打印「客户端有没有这个岗 / 有没有方案 / 词表门槛」，一个招呼都不发；
+· 加 --run 才真的按岗依次跑（等同操作者在界面点开跑），每岗 --count 默认 100；
+· 词表/阈值/判定/筛选条件一律不动：跑的就是账号舱里该岗方案；
+· 客户端没有的岗位直接判 BLOCKED，不猜、不改名、不替你写词表。
+
+PCBA 口径（操作者原话）：PCBA、PCB、DIP、SMT、委外、元器件、贴片、光板
+命中一个即可，必备词是「采购」。对得上的客户端岗位只有
+「采购项目代表（电子与结构物料）」，脚本只**核对**该岗词表是否符合这个口径，
+不符合就报 NO-KW 并列出差异，不自动改。
+
+用法
+----
+    <runtime python> tools\\run_six_posts.py               体检
+    <runtime python> tools\\run_six_posts.py --run          真跑（需授权）
+    <runtime python> tools\\run_six_posts.py --run --only QE
+"""
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+
+ROOT = r"C:\Users\Administrator\AppData\Local\BOSS招聘助手"
+APP = os.path.join(ROOT, "app")
+PY = os.path.join(ROOT, "runtime", "python.exe")
+LAUNCH = os.path.join(ROOT, "app_launch.pyw")
+
+PCBA_MUST = ["采购"]
+PCBA_ANY = ["PCBA", "PCB", "DIP", "SMT", "委外", "元器件", "贴片", "光板"]
+
+# (目标标签, 岗位名匹配词, 界面上没有时的说明, 期望词表口径 or None)
+TARGETS = [
+    ("QE", ("QE",), "", None),
+    ("SQA", ("SQA",), "", None),
+    ("失效分析", ("失效分析",), "客户端岗位名单里没有「失效分析」", None),
+    ("PCBA", ("采购项目代表",),
+     "客户端没有 PCBA 岗；按「必备词=采购」只有采购项目代表对得上", None),
+    ("激光", ("激光工程师",), "", None),
+    ("光学工艺", ("光学工艺",), "", None),
+]
+
+
+def _latin(ch):
+    return ch.isascii() and ch.isalpha()
+
+
+def _score(name, word):
+    """名里出现 word 的匹配强度：0 不成 / 2 命中 / 3 开头命中。
+
+    ASCII 词（QE/SQA/PCBA）要求两侧不是英文字母，否则 SQE 会被 QE 命中。
+    """
+    i = name.find(word)
+    if i < 0:
+        return 0
+    if not any(_latin(c) for c in word):
+        return 3 if i == 0 else 2
+    j = i + len(word)
+    if i > 0 and _latin(name[i - 1]):
+        return 0
+    if j < len(name) and _latin(name[j]):
+        return 0
+    return 3 if i == 0 else 2
+
+
+def _pick(names, words):
+    """开头命中 > 命中；同分取更短的岗名（更具体的那个）。"""
+    best = None
+    for n in names:
+        s = max(_score(n, w) for w in words)
+        if s <= 0:
+            continue
+        key = (s, -len(n))
+        if best is None or key > best[0]:
+            best = (key, n)
+    return best[1] if best else None
+
+
+def _cabin(app):
+    root = os.path.join(app, "logs", "accounts")
+    best = None
+    if os.path.isdir(root):
+        for sub in os.listdir(root):
+            p = os.path.join(root, sub, "postcfg.json")
+            if os.path.isfile(p) and (best is None or
+                                      os.path.getmtime(p) > os.path.getmtime(best)):
+                best = p
+    return best
+
+
+def _kwinfo(entry):
+    kws = [str(x) for x in ((entry or {}).get("keywords") or [])]
+    must = [str(x) for x in ((entry or {}).get("keywords_must") or [])]
+    mh = (entry or {}).get("keyword_min_hits")
+    try:
+        mh = int(mh or 0)
+    except Exception:
+        mh = 0
+    return kws, must, mh
+
+
+def _pcba_gap(entry):
+    """对照操作者 PCBA 口径，返回差异列表（空 = 完全符合）。"""
+    kws, must, mh = _kwinfo(entry)
+    gaps = []
+    if "采购" not in must:
+        gaps.append("必要词缺「采购」")
+    hit = [w for w in PCBA_ANY if w in kws]
+    if not hit:
+        gaps.append("8 个词一个都没有")
+    miss = [w for w in PCBA_ANY if w not in kws]
+    if miss:
+        gaps.append("缺词 %s" % "/".join(miss))
+    if mh != 1:
+        gaps.append("至少中 %d 个（你要 1 个）" % mh)
+    return gaps
+
+
+def audit():
+    sys.path.insert(0, APP)
+    from rpa_replica import boss_greet as bg
+    cabin = _cabin(APP)
+    if not cabin:
+        print("找不到账号舱 postcfg.json")
+        return {}, [], {}, set()
+    doc = json.load(io.open(cabin, encoding="utf-8"))
+    names = [str(x) for x in (doc.get("post_names") or [])]
+    cfg = bg.GreetConfig.from_dict(doc)
+    rows = []
+    for label, words, why, spec in TARGETS:
+        hit = _pick(names, words)
+        if not hit:
+            rows.append((label, None, "BLOCKED", "-", why or "客户端岗位名单里没有"))
+            continue
+        try:
+            entry = cfg.profile_for(hit) or {}
+        except Exception:
+            entry = {}
+        kws, must, mh = _kwinfo(entry)
+        secs = len(((entry or {}).get("filter") or {}))
+        kwtxt = "%d 词/中%d%s" % (len(kws), mh,
+                                 ("/必备" + "、".join(must)) if must else "")
+        if not entry:
+            rows.append((label, hit, "NO-PLAN", "0 节", "这一岗一格筛选都不做"))
+            continue
+        if label == "PCBA":
+            gaps = _pcba_gap(entry)
+            if gaps:
+                rows.append((label, hit, "NO-KW", "%d 节" % secs,
+                             kwtxt + " ← " + "；".join(gaps)))
+                continue
+        rows.append((label, hit, "READY", "%d 节" % secs, kwtxt))
+    # 孤儿方案要按「全部客户端岗位」逐个真解析，不能用六目标集合去减
+    matched = set()
+    for n in names:
+        try:
+            k = cfg.profile_key(n, allow_default=False)
+        except Exception:
+            k = None
+        if k:
+            matched.add(k)
+    return rows, names, (doc.get("post_profiles") or {}), matched
+
+
+def main():
+    argv = sys.argv[1:]
+    do_run = "--run" in argv
+    only = ""
+    if "--only" in argv:
+        i = argv.index("--only")
+        only = argv[i + 1] if i + 1 < len(argv) else ""
+    count = 100
+    if "--count" in argv:
+        i = argv.index("--count")
+        try:
+            count = int(argv[i + 1])
+        except (IndexError, ValueError):
+            count = 100
+    rows, names, prof, matched = audit()
+    print("客户端岗位 %d 个：%s" % (len(names), " | ".join(names)))
+    print("%-6s %-46s %-8s %-6s %s" % ("目标", "客户端岗位", "状态", "方案", "词表/说明"))
+    print("-" * 120)
+    run_ables = []
+    for label, post, state, secs, why in rows:
+        print("%-6s %-46s %-8s %-6s %s" % (label, post or "-", state, secs, why))
+        if state == "READY" and (not only or only in label or only in (post or "")):
+            run_ables.append((label, post))
+    orphans = [k for k in prof if k not in matched]
+    print("\n孤儿方案 %d 个（客户端名单里没有能对上的岗位）：" % len(orphans))
+    for k in orphans:
+        e = prof.get(k) or {}
+        print("  - %s（%d 节，%d 词）"
+              % (k, len(e.get("filter") or {}), len(e.get("keywords") or [])))
+    if not do_run:
+        print("\n（体检模式，一个招呼都没发。要跑加 --run，或 --run --only QE）")
+        return 0
+    if not run_ables:
+        print("\n没有可跑岗位（BLOCKED/NO-PLAN/NO-KW 的先在界面里补岗位/方案/词表）")
+        return 2
+    out = os.path.join(APP, "logs", "跑批-六岗-%s.jsonl" % time.strftime("%Y%m%d_%H%M"))
+    stamp = time.strftime("%Y%m%d_%H%M")
+    for label, post in run_ables:
+        t0 = time.time()
+        rec = {"label": label, "post": post, "count": count,
+               "start": time.strftime("%H:%M:%S")}
+        cmd = [PY, LAUNCH, "--mcp-greet-job", "--post", post,
+               "--count", str(count)]
+        if "--restart-client" in argv:
+            cmd.append("--restart-client")
+        plog = os.path.join(APP, "logs", "跑批-%s-%s.log" % (stamp, label))
+        rec["log"] = plog
+        print("[跑批] %s → %s（%d 个，日志 %s）"
+              % (label, post, count, os.path.basename(plog)), flush=True)
+        try:
+            with io.open(plog, "w", encoding="utf-8") as lf:
+                p = subprocess.run(cmd, cwd=APP, stdout=lf,
+                                   stderr=subprocess.STDOUT, timeout=7200)
+            txt = io.open(plog, encoding="utf-8", errors="replace").read().strip()
+            last = txt.splitlines()[-1] if txt else ""
+            try:
+                rec.update(json.loads(last))
+            except Exception:
+                rec["raw"] = txt[-2000:]
+                rec["rc"] = p.returncode
+        except Exception as exc:
+            rec["error"] = "%s: %s" % (type(exc).__name__, exc)
+        rec["seconds_wall"] = round(time.time() - t0, 1)
+        rec["end"] = time.strftime("%H:%M:%S")
+        with io.open(out, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        print(json.dumps({k: rec.get(k) for k in
+                          ("label", "post", "count", "greetings", "aborted",
+                           "seconds_wall", "error")}, ensure_ascii=False))
+    print("记录：%s" % out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

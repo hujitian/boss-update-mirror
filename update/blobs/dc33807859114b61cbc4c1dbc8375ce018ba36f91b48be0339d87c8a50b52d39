@@ -1,0 +1,682 @@
+# -*- coding: utf-8 -*-
+"""batch_runner.py —— 六目标岗跑批器（体检 / 实时状态 / 真跑），单一真源。
+
+为什么重写 run_six_posts.py
+---------------------------
+1. 岗位方案的真源是 `app\\config.json` 的 `greet.post_profiles`，不是
+   `logs\\accounts\\<uid>\\postcfg.json`。后者只是按账号的落盘快照，改它不影响跑批
+   （2026-12-14 20:35 实测：PCBA 岗实跑用的仍是 config.json 里 38 词/中3）。
+2. 子进程的 stdout 是空的（GUI 程序），原来靠最后一行 JSON 拿结果，永远拿到 null。
+   真实成绩在 `logs\\长跑-岗位.jsonl` 的 post_end 和 `logs\\greet_log.jsonl`。
+3. 长跑岗会卡在「滚不动 → 换页签 → F5 → 重启」循环里，进程还在、心跳还在，
+   但人数不动。这里做实时看门狗：N 秒没新增 ok 且本步超时 → 判卡死（可自动收工）。
+
+子命令
+------
+    audit    只读：每个目标的岗位/方案/词表门槛，客户端名单里有没有
+    status   只读：今日每个目标实打多少、当前到哪一步、卡了多久
+    run      真跑：按目标顺序跑，实时打印进度，卡死判定，跑完写 summary
+
+用法
+----
+    <runtime python> tools\\batch_runner.py audit
+    <runtime python> tools\\batch_runner.py status
+    <runtime python> tools\\batch_runner.py run --count 100
+    <runtime python> tools\\batch_runner.py run --only PCBA --count 100 --no-resume
+    <runtime python> tools\\batch_runner.py run --kill-stall      # 卡死自动收工（默认只报不杀）
+
+安全：audit/status 不点界面、不发招呼；run 才真跑，词表/阈值一律用 config.json 原样。
+"""
+import argparse
+import collections
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+
+APP = r"C:\Users\Administrator\AppData\Local\BOSS招聘助手\app"
+LAUNCH = r"C:\Users\Administrator\AppData\Local\BOSS招聘助手\app_launch.pyw"
+PY = r"C:\Users\Administrator\AppData\Local\BOSS招聘助手\runtime\python.exe"
+
+PCBA_MUST = ["采购"]
+PCBA_ANY = ["PCBA", "PCB", "DIP", "SMT", "委外", "元器件", "贴片", "光板"]
+
+TARGETS = [
+    ("QE", ("QE",), "", None),
+    ("SQA", ("SQA",), "", None),
+    ("失效分析", ("失效分析",), "客户端岗位名单里没有「失效分析」", None),
+    ("PCBA", ("采购项目代表",), "", (PCBA_MUST, PCBA_ANY, 1)),
+    ("激光", ("激光工程师",), "", None),
+    ("光学工艺", ("光学工艺",), "", None),
+]
+
+
+# ---------------------------------------------------------------- 读配置
+
+def _latin(ch):
+    return ch.isascii() and ch.isalpha()
+
+
+def _score(name, word):
+    i = name.find(word)
+    if i < 0:
+        return 0
+    if not any(_latin(c) for c in word):
+        return 3 if i == 0 else 2
+    j = i + len(word)
+    if i > 0 and _latin(name[i - 1]):
+        return 0
+    if j < len(name) and _latin(name[j]):
+        return 0
+    return 3 if i == 0 else 2
+
+
+def _pick(names, words):
+    best = None
+    for n in names:
+        s = max(_score(n, w) for w in words)
+        if s <= 0:
+            continue
+        key = (s, -len(n))
+        if best is None or key > best[0]:
+            best = (key, n)
+    return best[1] if best else None
+
+
+def plans(app):
+    """运行时真源：config.json 的 greet.post_profiles。"""
+    p = os.path.join(app, "config.json")
+    if not os.path.isfile(p):
+        return {}
+    with io.open(p, encoding="utf-8") as fh:
+        doc = json.load(fh)
+    return ((doc.get("greet") or {}).get("post_profiles") or {})
+
+
+def client_names(app):
+    """客户端名单：按 mtime 最新的账号舱（客户端刷新后写进去的那份）。"""
+    root = os.path.join(app, "logs", "accounts")
+    best = None
+    if os.path.isdir(root):
+        for sub in os.listdir(root):
+            p = os.path.join(root, sub, "postcfg.json")
+            if os.path.isfile(p) and (best is None or
+                                      os.path.getmtime(p) > os.path.getmtime(best)):
+                best = p
+    if not best:
+        return []
+    with io.open(best, encoding="utf-8") as fh:
+        doc = json.load(fh)
+    return [str(x) for x in (doc.get("post_names") or [])]
+
+
+def _kw(entry):
+    kws = [str(x) for x in ((entry or {}).get("keywords") or [])]
+    must = [str(x) for x in ((entry or {}).get("keywords_must") or [])]
+    try:
+        mh = int((entry or {}).get("keyword_min_hits") or 0)
+    except Exception:
+        mh = 0
+    return kws, must, mh
+
+
+def audit_rows(app):
+    names = client_names(app)
+    prof = plans(app)
+    rows = []
+    for label, words, why, spec in TARGETS:
+        hit = _pick(names, words)
+        if not hit:
+            rows.append({"label": label, "post": None, "state": "BLOCKED",
+                         "secs": 0, "kws": 0, "must": [], "min": 0,
+                         "note": why or "客户端岗位名单里没有"})
+            continue
+        entry = prof.get(hit)
+        if not isinstance(entry, dict):
+            rows.append({"label": label, "post": hit, "state": "NO-PLAN",
+                         "secs": 0, "kws": 0, "must": [], "min": 0,
+                         "note": "config.json 里没这一岗的方案 → 0 步筛选"})
+            continue
+        kws, must, mh = _kw(entry)
+        secs = len(entry.get("filter") or {})
+        note = ""
+        state = "READY"
+        if spec:
+            want_must, want_any, want_min = spec
+            gaps = []
+            if [w for w in want_must if w not in must]:
+                gaps.append("必要词缺 %s" % "/".join(want_must))
+            if not [w for w in want_any if w in kws]:
+                gaps.append("8 词一个没中")
+            if mh != want_min:
+                gaps.append("至少中 %d（要 %d）" % (mh, want_min))
+            if gaps:
+                state = "NO-KW"
+                note = "；".join(gaps)
+        rows.append({"label": label, "post": hit, "state": state,
+                     "secs": secs, "kws": len(kws), "must": must,
+                     "min": mh, "note": note})
+    return rows, names, prof
+
+
+# ---------------------------------------------------------------- 读日志
+
+def _log_lines(app, name):
+    p = os.path.join(app, "logs", name)
+    if not os.path.isfile(p):
+        return []
+    with io.open(p, encoding="utf-8", errors="replace") as fh:
+        return fh.read().splitlines()
+
+
+def today_ok(app, post, day=None):
+    day = day or time.strftime("%Y-%m-%d")
+    c = collections.Counter()
+    for ln in _log_lines(app, "greet_log.jsonl"):
+        try:
+            d = json.loads(ln)
+        except Exception:
+            continue
+        if str(d.get("day")) != day or d.get("post") != post:
+            continue
+        c[d.get("result") or "?"] += 1
+    return c
+
+
+def last_post_end(app, post):
+    got = None
+    for ln in _log_lines(app, "长跑-岗位.jsonl"):
+        try:
+            d = json.loads(ln)
+        except Exception:
+            continue
+        if d.get("event") == "post_end" and d.get("post") == post:
+            got = d.get("got")
+    return got
+
+
+def applog(app):
+    return os.path.join(app, "logs", "app-%s.log" % time.strftime("%Y%m%d"))
+
+
+def _tail_new(path, offset):
+    if not os.path.isfile(path):
+        return [], offset
+    with io.open(path, "rb") as fh:
+        fh.seek(offset)
+        chunk = fh.read()
+        offset = fh.tell()
+    txt = chunk.decode("utf-8", "replace")
+    return [ln for ln in txt.splitlines() if ln.strip()], offset
+
+
+# ---------------------------------------------------------------- status
+
+def cmd_status(app, rows):
+    print("%-7s %-44s %-8s %-4s %s" % ("目标", "客户端岗位", "状态", "方案", "今日 ok/skip"))
+    print("-" * 110)
+    for r in rows:
+        c = today_ok(app, r["post"]) if r["post"] else collections.Counter()
+        print("%-7s %-44s %-8s %-4s ok=%d skip=%d fail=%d"
+              % (r["label"], (r["post"] or "-")[:44], r["state"],
+                 ("%d节" % r["secs"]) if r["secs"] else "-",
+                 c.get("ok", 0), c.get("skip", 0),
+                 c.get("fail", 0) + c.get("abort", 0)))
+    p = applog(app)
+    if os.path.isfile(p):
+        lines = _log_lines(app, os.path.basename(p))
+        age = time.time() - os.path.getmtime(p)
+        print("\napp 日志：%d 行，%.0f 秒前更新%s"
+              % (len(lines), age, "（像在跑）" if age < 120 else "（没在跑）"))
+        for ln in lines[-3:]:
+            print("  " + ln[-200:])
+    return 0
+
+
+# ---------------------------------------------------------------- run
+
+def _health(app, post):
+    """取这一岗最后一条 [健康账]：节点/读按钮 p50/内存。"""
+    last = None
+    for ln in _log_lines(app, "app-%s.log" % time.strftime("%Y%m%d")):
+        if "[健康账]" in ln and post[:20] in ln:
+            last = ln
+    if not last:
+        return {}
+    out = {}
+    for key, pat in (("nodes", "节点="), ("p50", "读按钮p50="),
+                     ("rss", "内存="), ("rebuild", "重启=")):
+        try:
+            out[key] = last.split(pat, 1)[1].split(" ", 1)[0]
+        except Exception:
+            pass
+    return out
+
+
+def _live_rss_mb():
+    """当前 boss-zhipin.exe 总内存（MB）；拿不到返回 0（不当成脏）。"""
+    try:
+        import psutil
+        tot = 0
+        for p in psutil.process_iter(attrs=("name", "memory_info")):
+            try:
+                if (p.info.get("name") or "").lower() == "boss-zhipin.exe":
+                    tot += (p.info["memory_info"].rss or 0)
+            except Exception:
+                pass
+        return tot / (1024.0 * 1024.0)
+    except Exception:
+        return 0.0
+
+
+def _degraded(app, rss_mb=2400.0):
+    """客户端跑脏了没有：只看**当前进程**实时内存。
+
+    坑（2026-12-14 22:24 实测）：健康账里的读按钮 p50 是上一只客户端留下的，
+    新客户端刚起来也会被误判成 15.6 秒 → 又换新 → 反复折腾。p50 只做参考，
+    不进判定。
+    """
+    rss = _live_rss_mb()
+    return (rss >= rss_mb), {"rss": "%.0fMB" % rss}
+
+
+def _client_pids():
+    """daemon + 全部客户端进程 [(pid, name)]；拿不到 psutil 返回 []。"""
+    try:
+        import psutil
+    except Exception:
+        return []
+    out = []
+    for p in psutil.process_iter(attrs=("name",)):
+        nm = (p.info.get("name") or "").lower()
+        if nm in ("boss-zhipin.exe", "boss-zhipin-daemon.exe"):
+            out.append((p.pid, nm))
+    return out
+
+
+def _clear_stale_lock(app, log=None):
+    """job 死掉会留下 logs/batch.lock（内容 `<pid> <时间>`），死 pid 的锁要清掉再起。"""
+    p = os.path.join(app, "logs", "batch.lock")
+    if not os.path.isfile(p):
+        return False
+    try:
+        head = io.open(p, encoding="utf-8", errors="replace").read().strip().split()
+        pid = int(head[0]) if head else 0
+    except Exception:
+        pid = 0
+    alive = False
+    if pid:
+        try:
+            import psutil
+            alive = psutil.pid_exists(pid)
+        except Exception:
+            alive = True
+    if alive:
+        return False
+    try:
+        os.remove(p)
+    except Exception:
+        pass
+    if log:
+        log.write("[锁] 清掉死进程 %s 留下的 batch.lock\n" % pid)
+        log.flush()
+    print("[锁] 清掉死进程 %s 留下的 batch.lock" % pid, flush=True)
+    return True
+
+
+def _clean_restart(app, log=None, wait_readable_s=120.0):
+    """彻底换新（2026-12-14 实测定型）：杀 daemon + 全部客户端 → 隔 5 秒 → 带参重开 → 等读得出字。
+
+    为什么不用 job 自带的 --restart-client：程序内换新不清 daemon/旧实例，实测两次
+    两次起白壳（UIA Text=0 → 90 秒后「BOSS 客户端未就绪」收工）。手动杀干净
+    daemon + 全部 boss-zhipin.exe、隔 5 秒带 `--force-renderer-accessibility
+    --disable-features=CalculateNativeWinOcclusion` 启动，立刻恢复（登录态还在）。
+
+    返回 (ok, detail)；失败不抛。
+    """
+    t0 = time.time()
+    if app not in sys.path:
+        sys.path.insert(0, app)
+    try:
+        import psutil
+    except Exception as exc:
+        return False, "没有 psutil，不敢换新：%s" % exc
+    pids = _client_pids()
+    for pid, nm in pids:
+        try:
+            psutil.Process(pid).terminate()
+        except Exception:
+            pass
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        if not _client_pids():
+            break
+        time.sleep(0.5)
+    for pid, nm in _client_pids():
+        try:
+            psutil.Process(pid).kill()
+        except Exception:
+            pass
+    time.sleep(5)
+    try:
+        from rpa_replica import boss_greet as bg
+    except Exception as exc:
+        return False, "导不进 boss_greet：%s" % exc
+    # 真源必须是 config.json —— 裸 GreetConfig() 的 boss_exe 是默认值
+    # （C:\Program Files (x86)\boss-zhipin\...），2026-12-14 实测直接启动失败。
+    cfg = None
+    exe = ""
+    try:
+        doc = json.load(io.open(os.path.join(app, "config.json"), encoding="utf-8"))
+        exe = str(((doc.get("greet") or {}).get("boss_exe")) or "")
+        cfg = bg.GreetConfig.from_dict(doc)
+    except Exception:
+        try:
+            cfg = bg.GreetConfig()
+        except Exception:
+            cfg = None
+    launched = False
+    try:
+        bg.launch_client(cfg, force_restart=False)
+        launched = True
+        detail_launch = "launch_client ok"
+    except Exception as exc:
+        detail_launch = "launch_client 异常 %r" % (exc,)
+    # 兜底：launch_client 没起进程就按 config.json 的 greet.boss_exe + 两个必需参数直接起
+    # （GreetConfig 的 boss_exe 默认值指向 C:\Program Files (x86)\...，本机不存在）
+    if not _client_pids():
+        if not exe or not os.path.isfile(exe):
+            exe = str(getattr(cfg, "boss_exe", "") or "")
+        if exe and os.path.isfile(exe):
+            try:
+                argv = [exe, "--force-renderer-accessibility",
+                        "--disable-features=CalculateNativeWinOcclusion"]
+                subprocess.Popen(argv, cwd=os.path.dirname(exe))
+                launched = True
+                detail_launch += "；兜底直接启动 %s" % exe
+            except Exception as exc:
+                detail_launch += "；兜底启动失败 %r" % (exc,)
+        else:
+            detail_launch += "；客户端 exe 不存在：%r" % (exe,)
+    # 等窗口读得出字（和人工救法同一判据：Text >= MIN_READABLE_TEXTS）
+    limit = int(getattr(bg, "MIN_READABLE_TEXTS", 3) or 3)
+    last = ""
+    while time.time() - t0 < wait_readable_s:
+        hwnd = 0
+        try:
+            res = bg.find_boss_window()
+            if res:
+                first = res[0]
+                hwnd = first[0] if isinstance(first, (list, tuple)) else int(first)
+        except Exception:
+            hwnd = 0
+        if hwnd:
+            try:
+                n = int(bg._text_count(hwnd, tries=1, gap=0.0) or 0)
+            except Exception:
+                n = 0
+            last = "窗口 %s Text=%d" % (hwnd, n)
+            if n >= limit:
+                det = "%.0fs 杀 %d 进程 → 重启 → %s（%s）" % (
+                    time.time() - t0, len(pids), last, detail_launch)
+                if log:
+                    log.write("[换新] %s\n" % det)
+                    log.flush()
+                print("[换新] %s" % det, flush=True)
+                return True, det
+        time.sleep(2)
+    det = "%.0fs 仍读不出（%s；%s）" % (time.time() - t0, last or "没窗口",
+                                       detail_launch)
+    if log:
+        log.write("[换新失败] %s\n" % det)
+        log.flush()
+    print("[换新失败] %s" % det, flush=True)
+    return (False, det) if not launched else (False, det)
+
+
+def _heal_if_shell(app, log=None):
+    """开跑前看客户端：没窗口 / 读不出字（白壳）→ 直接彻底换新，别让 job 烧 90 秒自愈。"""
+    try:
+        if app not in sys.path:
+            sys.path.insert(0, app)
+        from rpa_replica import boss_greet as bg
+        hwnd = 0
+        res = bg.find_boss_window()
+        if res:
+            first = res[0]
+            hwnd = first[0] if isinstance(first, (list, tuple)) else int(first)
+        limit = int(getattr(bg, "MIN_READABLE_TEXTS", 3) or 3)
+        n = int(bg._text_count(hwnd, tries=1, gap=0.0) or 0) if hwnd else 0
+    except Exception as exc:
+        print("[壳检查] 跳过（%r）" % (exc,), flush=True)
+        return False
+    if hwnd and n >= limit:
+        return False
+    print("[壳检查] hwnd=%r Text=%d → 白壳/没窗口，先彻底换新" % (hwnd, n), flush=True)
+    if log:
+        log.write("[壳检查] hwnd=%r Text=%d → 换新\n" % (hwnd, n))
+        log.flush()
+    _clean_restart(app, log)
+    return True
+
+
+def _monitor(app, post, count, kill_stall, stall_s, timeout_s, log,
+             restart_client=False):
+    """起一个岗位 job，边跑边盯。返回 stats。"""
+    _clear_stale_lock(app, log)
+    if restart_client:
+        _clean_restart(app, log)
+    else:
+        _heal_if_shell(app, log)
+    argv = [PY, LAUNCH, "--mcp-greet-job", "--post", post, "--count", str(count)]
+    log.write("[%s] 启动：%s%s\n" % (time.strftime("%H:%M:%S"), post,
+                                    "（岗前换新）" if restart_client else ""))
+    log.flush()
+    t0 = time.time()
+    p = subprocess.Popen(argv, cwd=app, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.STDOUT)
+    apath = applog(app)
+    off = os.path.getsize(apath) if os.path.isfile(apath) else 0
+    ok0 = today_ok(app, post).get("ok", 0)
+    stats = {"ok": 0, "skip": 0, "step": "", "step_s": 0, "loosen": 0,
+             "risk": "0/0", "stalled": False, "rc": None, "lines": 0}
+    last_progress = time.time()
+    last_print = 0.0
+    while True:
+        time.sleep(4)
+        new, off = _tail_new(apath, off)
+        for ln in new:
+            stats["lines"] += 1
+            if "心跳] 第" in ln:
+                try:
+                    seg = ln.split("第 ", 1)[1]
+                    stats["step"] = seg.split(" 步", 1)[0].strip()
+                    stats["step_s"] = int(seg.split("本步 ", 1)[1].split(" 秒")[0])
+                except Exception:
+                    pass
+            if "[本次放宽]" in ln or "[放宽再搜]" in ln:
+                stats["loosen"] += 1
+            if "风控 真实" in ln:
+                stats["risk"] = ln.split("风控 真实", 1)[1].split(" ·")[0]
+            if "已打招呼" in ln:
+                last_progress = time.time()
+            if "本岗位结束" in ln or "滚到底了" in ln:
+                last_progress = time.time()
+        c = today_ok(app, post)
+        stats["ok"] = c.get("ok", 0) - ok0
+        stats["skip"] = c.get("skip", 0)
+        if new:
+            last_progress = max(last_progress, time.time() if any(
+                "已打招呼" in x or "新出现" in x for x in new) else last_progress)
+        now = time.time()
+        if now - last_print >= 30:
+            last_print = now
+            print("  [%s] %d/%d ｜ 步 %s 本步 %ds ｜ 放宽 %d ｜ 风控 %s ｜ 静默 %.0fs"
+                  % (post[:18], stats["ok"], count, stats["step"] or "?",
+                     stats["step_s"], stats["loosen"], stats["risk"],
+                     now - last_progress), flush=True)
+        # 卡死判定：本步超时 + 长时间没有新人
+        if (now - last_progress) > stall_s and stats["step_s"] > stall_s:
+            stats["stalled"] = True
+            print("  [%s] 判卡死：静默 %.0fs、本步 %ds（步 %s）"
+                  % (post[:18], now - last_progress, stats["step_s"], stats["step"]),
+                  flush=True)
+            log.write("[%s] STALL %s 静默 %.0fs 本步 %ds\n"
+                      % (time.strftime("%H:%M:%S"), post, now - last_progress,
+                         stats["step_s"]))
+            log.flush()
+            if kill_stall:
+                p.terminate()
+                try:
+                    p.wait(20)
+                except Exception:
+                    p.kill()
+                print("  [%s] 已收工（--kill-stall）" % post[:18], flush=True)
+                break
+            last_progress = now  # 只报一次，下个窗口再报
+        if p.poll() is not None:
+            stats["rc"] = p.returncode
+            break
+        if now - t0 > timeout_s:
+            print("  [%s] 超时 %.0fs，收工" % (post[:18], timeout_s), flush=True)
+            p.terminate()
+            stats["rc"] = -9
+            break
+    stats["seconds"] = round(time.time() - t0, 1)
+    log.write(json.dumps({"post": post, "count": count, "stats": stats},
+                         ensure_ascii=False) + "\n")
+    log.flush()
+    return stats
+
+
+def cmd_run(app, rows, count, only, resume, kill_stall, stall_s, timeout_s,
+            restart_between=False, restart_first=False,
+            restart_if_degraded=True):
+    stamp = time.strftime("%Y%m%d_%H%M")
+    out = os.path.join(app, "logs", "跑批-%s.jsonl" % stamp)
+    logp = os.path.join(app, "logs", "跑批-%s.log" % stamp)
+    log = io.open(logp, "w", encoding="utf-8")
+    todo = []
+    for r in rows:
+        if r["state"] != "READY":
+            print("[跳过] %s：%s %s" % (r["label"], r["state"], r["note"]))
+            continue
+        if only and only not in r["label"] and only not in (r["post"] or ""):
+            continue
+        got = today_ok(app, r["post"]).get("ok", 0)
+        if resume and got >= count:
+            print("[已完成] %s：今日已打 %d ≥ %d" % (r["label"], got, count))
+            continue
+        todo.append(r)
+    if not todo:
+        print("没有要跑的岗位")
+        log.close()
+        return 2
+    print("待跑 %d 个岗：%s（每岗 %d）"
+          % (len(todo), "、".join(x["label"] for x in todo), count))
+    summary = []
+    for idx, r in enumerate(todo):
+        post = r["post"]
+        ok0 = today_ok(app, post).get("ok", 0)
+        # 换新策略（2026-12-14 实测）：
+        #   · 默认不换 —— 换新走「杀客户端 + 带参数重开」，偶发 90 秒读不出字直接收工；
+        #   · 客户端跑脏了（内存 ≥2200MB 或读按钮 p50 ≥3s）才在**岗前**换一次；
+        #   · --restart-first / --restart-between 可强制。
+        dirty, h0 = _degraded(app)
+        fresh = bool((restart_between and idx > 0) or
+                     (restart_first and idx == 0) or
+                     (restart_if_degraded and dirty))
+        if dirty:
+            print("[岗前换新] 客户端跑脏：%s" % (h0,), flush=True)
+        st = _monitor(app, post, count, kill_stall, stall_s, timeout_s, log,
+                      restart_client=fresh)
+        # 0 成绩但不是卡死（客户端未就绪那种）→ 等 20 秒，换新重试一次
+        retried = False
+        if st["ok"] == 0 and not st["stalled"] and st["rc"] in (0, None):
+            print("[重试] %s 本次 0 个且非卡死，20 秒后换新重试一次" % r["label"],
+                  flush=True)
+            time.sleep(20)
+            retried = True
+            st2 = _monitor(app, post, count, kill_stall, stall_s, timeout_s, log,
+                           restart_client=True)
+            st2["retried"] = True
+            st2["seconds"] = round(st["seconds"] + st2["seconds"], 1)
+            st = st2
+        rec = {"label": r["label"], "post": post, "count": count,
+               "ok_before": ok0, "ok_after": ok0 + st["ok"],
+               "got_this_run": st["ok"], "skipped": st["skip"],
+               "stalled": st["stalled"], "loosen": st["loosen"],
+               "seconds": st["seconds"], "rc": st["rc"],
+               "restart_before": fresh, "retried": retried,
+               "health": _health(app, post),
+               "end": time.strftime("%H:%M:%S")}
+        summary.append(rec)
+        with io.open(out, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        print("[结果] %s 本次 ok=%d 跳过=%d 放宽=%d 卡死=%s 用时=%.0fs 健康=%s"
+              % (r["label"], st["ok"], st["skip"], st["loosen"],
+                 st["stalled"], st["seconds"], rec["health"] or "-"), flush=True)
+    log.close()
+    # 人看的总结
+    md = os.path.join(app, "logs", "跑批-%s.md" % stamp)
+    with io.open(md, "w", encoding="utf-8") as fh:
+        fh.write("# 跑批 %s（每岗 %d）\n\n" % (stamp, count))
+        fh.write("| 目标 | 岗位 | 本次 ok | 今日累计 | 跳过 | 放宽 | 卡死 | 节点/读按钮/内存 | 用时(s) |\n")
+        fh.write("|---|---|---|---|---|---|---|---|---|\n")
+        for x in summary:
+            h = x.get("health") or {}
+            hx = "%s/%s/%s" % (h.get("nodes", "-"), h.get("p50", "-"),
+                               h.get("rss", "-"))
+            fh.write("| %s | %s | %d | %d | %d | %d | %s | %s | %.0f |\n"
+                     % (x["label"], x["post"], x["got_this_run"], x["ok_after"],
+                        x["skipped"], x["loosen"], "是" if x["stalled"] else "否",
+                        hx, x["seconds"]))
+    print("记录：%s\n总结：%s" % (out, md))
+    return 0
+
+
+# ---------------------------------------------------------------- main
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=("audit", "status", "run"))
+    ap.add_argument("--app", default=APP)
+    ap.add_argument("--count", type=int, default=100)
+    ap.add_argument("--only", default="")
+    ap.add_argument("--no-resume", action="store_true")
+    ap.add_argument("--kill-stall", action="store_true")
+    ap.add_argument("--restart-between", action="store_true",
+                    help="每岗开跑前都换新客户端（默认不换，只在跑脏时换）")
+    ap.add_argument("--no-degraded-restart", action="store_true",
+                    help="跑脏了也不换（内存/p50 超线照样硬跑）")
+    ap.add_argument("--restart-first", action="store_true",
+                    help="开跑前先换一只客户端（跑单岗/客户端跑脏了时用）")
+    ap.add_argument("--stall-s", type=int, default=240)
+    ap.add_argument("--timeout", type=int, default=3600)
+    a = ap.parse_args()
+    rows, names, prof = audit_rows(a.app)
+    if a.cmd == "audit":
+        print("客户端岗位 %d 个 / config.json 方案 %d 个" % (len(names), len(prof)))
+        print("%-7s %-44s %-8s %-4s %s" % ("目标", "客户端岗位", "状态", "方案", "词表"))
+        print("-" * 110)
+        for r in rows:
+            print("%-7s %-44s %-8s %-4s %d词/中%d%s %s"
+                  % (r["label"], (r["post"] or "-")[:44], r["state"],
+                     ("%d节" % r["secs"]) if r["secs"] else "-",
+                     r["kws"], r["min"],
+                     ("/必备" + "、".join(r["must"])) if r["must"] else "",
+                     r["note"]))
+        return 0
+    if a.cmd == "status":
+        return cmd_status(a.app, rows)
+    return cmd_run(a.app, rows, a.count, a.only, not a.no_resume,
+                   a.kill_stall, a.stall_s, a.timeout,
+                   restart_between=a.restart_between,
+                   restart_first=a.restart_first,
+                   restart_if_degraded=not a.no_degraded_restart)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

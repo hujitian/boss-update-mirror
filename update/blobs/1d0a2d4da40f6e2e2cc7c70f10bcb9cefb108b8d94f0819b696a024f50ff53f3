@@ -1,0 +1,3027 @@
+# -*- coding: utf-8 -*-
+"""agedrift v11 —— 新 BOSS 滑杆（2026-12-01 晚）：整行 OCR 读两端真值 + 现场斜率。
+
+背景
+----
+BOSS 2026-12-01 把年龄滑杆改了：数值满量程从 46/50 变成 16~60，最右一格是「不限」，
+面板也从中右抽屉改成居中弹层。v7 的「30/34 格」假设和 v9 的「夹死两端读不出就失败」
+都用不了。
+
+v10 的做法
+----------
+1. 两端夹死：左 = 16（固定），右 = 不限。
+2. 整行 OCR（只在整行、scale=8 时稳定）：把手正上方那排数字一次读出左右两个值。
+   左边第一个数就是 lo，右边最后一个数是 hi / 不限。
+3. 斜率不猜：右把手放在两个不同位置各读一次，用 (x,岁) 两点算 px/岁；
+   多点时最小二乘。量不出就明说失败，不拿错的去设。
+4. 设置顺序：先把 hi 拉到「不限」或高位，再设 lo，最后设 hi；
+   每次设完 OCR 复核，差 1 岁就按斜率修正一次。
+5. 左右标签「不限」都按上限处理。诊断照旧落 logs/年龄滑杆诊断-最新.json。
+6. 两台机器的比例（2026-12-01 实机）：
+     本机 2560x1600@120Hz 150%(DPI 144) -> 逻辑 1707x1067，16:10
+     虚拟机 1920x1080@60Hz 100%(DPI 96)  -> 逻辑 1920x1080，16:9
+   像素比 宽 1.333 / 高 1.481 / 面积 1.975，三个都不一样；
+   但 BOSS 界面按 DPI 缩放，滑杆斜率 8.44 -> 12.667，正好 1.5008 倍。
+   1K 机器的逻辑画面反而比 2K 宽 12.5%，所以坐标不能按分辨率比例硬换，
+   只能每屏实测：标定 key 带 屏宽/屏高/DPI/窗口宽高档/窗口高档/客户端版本戳，换屏自动重标。
+   DPI 推算值 8.44*dpi/96 只用来交叉校验 / 兜底，不直接当结果。
+
+2026-12-11 提速（不动读数规则）
+------------------------------
+两端都是数字的行（例如 26-42）以前最高只有 2 分，永远跑满 6 个 OCR 倍数；
+实测量每个倍数 0.35~0.45s，一次行读 2.4s，一次设年龄要读 8~12 次。现在：
+两个不同倍数读出同一对 16~60 内、间距≥2 的年龄就收工（≈0.8s）；单值或
+间距<2 不算读全，「59不限」合并气泡仍交给 10 倍；读到「不限」的高分结果
+仍会覆盖普通读数。`_best_ocr_reading` 有离线回归（probe/_test_age_ocr_fast.py）。
+
+回滚：删 "agedrift" 或 BOSS_AGEDRIFT=0；本次提速可单独回滚到
+agedrift.py.bak_20261211_ocrfast。
+"""
+import ctypes
+import json
+import math
+import os
+import re
+import struct
+import time
+
+from . import filter_ui
+from . import ocr
+
+from .filter_ui import (AGE_FLOOR, age_geometry, _age_win_key, renderer,
+                        user32, wintypes, _win32)
+
+_ORIG = None
+TAG = 'v11-row-ocr'
+_SCALE = {}       # (窗口宽档, DPI档) -> OCR 放大倍数（分辨率切换后会自己换）
+_CALIB = {}       # (屏宽,屏高,DPI,窗口宽档,窗口高档,客户端版本戳) -> (L,R,px/岁)
+_STAMP = [None]
+# 2026-12-08 实机：两把手贴近（|hi-lo| 只 1~2 格，例如 59-不限）时 BOSS 只画
+# 一个合并气泡「59不限」、深橙段几乎消失、两条白把手并成一块 —— 像素几何法
+# 一定量不到。所以把「最后一次量准的整行几何 + 标定」落盘，量不到时用它裁行
+# OCR 读出真值，再按 x = a + b*v 反推把手位置。
+# 结构：{key: {y, track_lo, track_hi, radius, L, R, b, saved}}
+_GEO = {}
+_GEO_LD = [False]
+_GEO_PATH = os.path.join(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))), 'filter_age_geo.json')
+# 2026-12-13：最后一次真读到的 (y, 白团签名, lo, hi)。read_age() / age_range
+# 兜底只在像素签名一模一样时回话 —— 谁动了滑杆签名就变，绝不报旧值。
+_LAST_AGE = {}
+_ORIG_READ = None
+
+
+def _geo_hashable(x):
+    """json 回来的是 list；键里套着 stamp 数组（[大小, 改时间]），
+    tuple(list) 不可哈希 —— 必须递归转成 tuple，否则整条缓存被静默跳过。"""
+    if isinstance(x, (list, tuple)):
+        return tuple(_geo_hashable(i) for i in x)
+    return x
+
+
+def _geo_load():
+    if _GEO_LD[0]:
+        return _GEO
+    _GEO_LD[0] = True
+    try:
+        with open(_GEO_PATH, 'r', encoding='utf-8') as fh:
+            raw = json.load(fh)
+        for k, v in (raw or {}).items():
+            try:
+                key = _geo_hashable(json.loads(k))
+                hash(key)
+            except Exception:
+                continue
+            if isinstance(v, dict):
+                _GEO[key] = v
+    except Exception:
+        pass
+    return _GEO
+
+
+def _geo_save(key, g, L, R, b, wr=None):
+    try:
+        _geo_load()
+        rec = {'y': round(float(g['y']), 1),
+               'track_lo': round(float(g['track_lo']), 1),
+               'track_hi': round(float(g['track_hi']), 1),
+               'radius': round(float(g.get('radius') or 17.0), 1),
+               'L': round(float(L), 1), 'R': round(float(R), 1),
+               'b': round(float(b), 4), 'saved': time.strftime('%F %T')}
+        # 2026-12-08：L/R/y 全是**屏幕绝对坐标**，窗口一挪就全错。窗口尺寸桶
+        # 只挡尺寸变化、不挡位置变化，所以把窗口矩形一起存，用前必须校。
+        if wr:
+            rec['wr'] = [int(wr[0]), int(wr[1]), int(wr[2]), int(wr[3])]
+        _GEO[key] = rec
+        tmp = _GEO_PATH + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            json.dump({json.dumps(list(k), ensure_ascii=False): v
+                       for k, v in _GEO.items()}, fh, ensure_ascii=False,
+                      indent=1, sort_keys=True)
+        os.replace(tmp, _GEO_PATH)
+    except Exception:
+        pass
+
+
+def _geo_drop(key):
+    """把一条落盘几何/标定删掉（最终复核没过时用）。
+
+    2026-12-13：原来只 _CALIB.pop(key)，文件里的那条还在 —— 下次进程
+    _geo_entry 又把它读回来，同一块屏永远复用坏标定。删内存 + 重写文件。
+    """
+    try:
+        _geo_load()
+        if _GEO.pop(key, None) is None:
+            return False
+        tmp = _GEO_PATH + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            json.dump({json.dumps(list(k), ensure_ascii=False): v
+                       for k, v in _GEO.items()}, fh, ensure_ascii=False,
+                      indent=1, sort_keys=True)
+        os.replace(tmp, _GEO_PATH)
+        return True
+    except Exception:
+        return False
+
+
+def _geo_entry(key, main=None):
+    """取一条可用的落盘几何：窗口位置变了（前后左右差 >24px）就作废。
+
+    老记录没有 wr 字段（2026-12-08 之前存的），按「位置没变过」接受；
+    从下一次 _geo_save 起都会带上 wr。
+    """
+    geo = _geo_load().get(key)
+    if not isinstance(geo, dict):
+        return None
+    wr = geo.get('wr')
+    if wr and main:
+        try:
+            cur = wintypes.RECT()
+            user32.GetWindowRect(int(main), ctypes.byref(cur))
+            cur_box = (int(cur.left), int(cur.top),
+                       int(cur.right), int(cur.bottom))
+            drift = _rect_drift(wr, cur_box)
+            if drift is not None and drift > 3.0:
+                moved = _geo_reanchor(geo, wr, cur_box)
+                if not moved:
+                    _GEO.pop(key, None)
+                    return None
+                if not _geo_in_box(moved, cur_box):
+                    _GEO.pop(key, None)
+                    return None
+                geo = moved
+        except Exception:
+            return None
+    return geo
+
+
+# ------------------------------------------------- 把手团像素测量（贴近救急）
+# 2026-12-08 实机：|hi-lo| ≤ 2 格时两条白把手叠成一团，BOSS 把 lo 的数字气泡和
+# hi 的「不限」气泡**互相压字**渲染（「60不限」里 0 和 不 叠在一起），OCR 在
+# 任何倍数都认不出。替代信号：白团 = [h_lo-radius, h_hi+radius] —— 左沿
+# +radius 就是 h_lo，右沿-radius 就是 h_hi。
+# 注意：GDI **GetPixel 在这台机器上 8ms/次**，逐点扫 3400 点要 28 秒 ——
+# 必须先 BitBlt 抓一小块再内存里扫（_grab_pixels，一次 ~30ms）。
+try:
+    _gdi32 = ctypes.windll.gdi32
+    user32.GetDC.restype = ctypes.c_void_p
+    user32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    _gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
+    _gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+    _gdi32.CreateCompatibleBitmap.restype = ctypes.c_void_p
+    _gdi32.CreateCompatibleBitmap.argtypes = [ctypes.c_void_p,
+                                              ctypes.c_int, ctypes.c_int]
+    _gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    _gdi32.BitBlt.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                              ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+                              ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+    _gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+    _gdi32.DeleteDC.argtypes = [ctypes.c_void_p]
+except Exception:
+    _gdi32 = None
+
+
+def _grab_pixels(x1, y1, x2, y2):
+    """BitBlt 抓一小块屏幕，返回 (w, h, raw)；raw 是自上而下 32 位 BGRX。"""
+    if _gdi32 is None:
+        return None
+    try:
+        w, h = int(x2 - x1), int(y2 - y1)
+        if w <= 2 or h <= 2:
+            return None
+        hdc = user32.GetDC(0)
+        if not hdc:
+            return None
+        mem = _gdi32.CreateCompatibleDC(hdc)
+        bmp = _gdi32.CreateCompatibleBitmap(hdc, w, h)
+        _gdi32.SelectObject(mem, bmp)
+        _gdi32.BitBlt(mem, 0, 0, w, h, hdc, int(x1), int(y1), 0x00CC0020)
+        bi = _BIH(ctypes.sizeof(_BIH), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+        buf = ctypes.create_string_buffer(w * h * 4)
+        _gdi32.GetDIBits(mem, bmp, 0, h, buf, ctypes.byref(bi), 0)
+        _gdi32.DeleteObject(bmp)
+        _gdi32.DeleteDC(mem)
+        user32.ReleaseDC(0, hdc)
+        return w, h, buf.raw
+    except Exception:
+        return None
+
+
+def _blob_handle_edges(y, track_hi, radius):
+    """量轨道右端那一段白色把手团的左右沿，返回 (h_lo, h_hi) 或 None。
+
+    只在团贴着轨道右端（hi 在「不限」或 60）时有效 —— 扫描窗是
+    [track_hi-280, track_hi+60]；单把手圆饼宽正好 2*radius，团宽只比它大
+    1px 以内说明窗里只有 hi 一个把手（lo 离得远），一律放弃，绝不猜。
+    """
+    if _gdi32 is None:
+        return None
+    try:
+        y = int(y)
+        hi_x = float(track_hi)
+        rad = float(radius or 17.0)
+        xa = int(hi_x - 280)
+        xb = int(hi_x + 60)
+        got = _grab_pixels(xa, y - 9, xb, y + 10)
+        if not got:
+            return None
+        w, h, raw = got
+        left = None
+        right = None
+        for ry in range(1, h - 1, 2):
+            off = ry * w * 4
+            run0 = None
+            for rx in range(w):
+                i = off + rx * 4
+                if raw[i + 2] >= 250 and raw[i + 1] >= 250 and raw[i] >= 250:
+                    if run0 is None:
+                        run0 = rx
+                    continue
+                if run0 is not None:
+                    if rx - run0 >= 4:
+                        if left is None or run0 < left:
+                            left = run0
+                        if right is None or rx - 1 > right:
+                            right = rx - 1
+                    run0 = None
+            if run0 is not None and w - run0 >= 4:
+                if left is None or run0 < left:
+                    left = run0
+                if right is None or w - 1 > right:
+                    right = w - 1
+        if left is None or right is None:
+            return None
+        if left <= 1:
+            return None              # 左沿被扫描窗裁掉：团向左延伸出窗，lo 量不准
+        left += xa
+        right += xa
+        if right < hi_x + rad - 60:
+            return None              # 团没贴到右端，说明不是「hi 在 60/不限」
+        if right - left <= 2 * rad + 1:
+            return None              # 单把手，left+radius 是 hi，不能当 lo
+        return (left + rad, right - rad)
+    except Exception:
+        return None
+
+
+def _blob_span(y, x1, x2):
+    """扫整条轨道行带，返回白色把手团的列区间 [(l, r), ...]（像素坐标）。
+
+    2026-12-13 实机：单值 [v,v] 时两把手完全重合，BOSS 只画一个白圆饼
+    （宽 = 2r），标签也只剩一个数。`_blob_handle_edges` 明说「单把手一律
+    放弃」——所以单值状态它永远返回 None，几何永远量不到。
+    这里不做任何「猜端点」的判断，只回答「这一行有几个白团、各多宽」：
+      * 1 个团、宽 ≈ 2r            → 两把手重合 = 单值状态；
+      * 1 个团、宽 > 2r+6          → 两把手紧贴（|hi-lo| 1~2 格），交给 OCR；
+      * 2 个团                     → 正常两端。
+    只扫 y±9（轨道只有 ~4px 高，这一带横穿的只有圆饼）；抓图失败返回 None。
+    """
+    if _gdi32 is None:
+        return None
+    try:
+        y = int(y)
+        x1 = int(x1)
+        x2 = int(x2)
+        if x2 - x1 < 20:
+            return None
+        got = _grab_pixels(x1, y - 9, x2, y + 10)
+        if not got:
+            return None
+        w, h, raw = got
+        cols = bytearray(w)
+        for ry in range(1, h - 1):
+            off = ry * w * 4
+            for rx in range(w):
+                i = off + rx * 4
+                if raw[i + 2] >= 250 and raw[i + 1] >= 250 and raw[i] >= 250:
+                    cols[rx] = 1
+        runs = []
+        start = None
+        for rx in range(w):
+            if cols[rx]:
+                if start is None:
+                    start = rx
+            else:
+                if start is not None:
+                    if rx - start >= 8:
+                        runs.append((start + x1, rx - 1 + x1))
+                    start = None
+        if start is not None and w - start >= 8:
+            runs.append((start + x1, w - 1 + x1))
+        return runs
+    except Exception:
+        return None
+
+
+def _blob_values(y, L, b, rad, x1, x2):
+    """白团 → [(岁数, 把手中心x), ...]（按位置升序）。量不到返回 None。
+
+    2026-12-13 实机：滑块小字号标签的 OCR 会整行读错（[17,18] 读成「17 8」，
+    8 < 17 直接被几何层判非法 → 滑杆永远量不到，卡死「抽屉打不开」）。
+    白色把手团的位置是硬的：中心按标定 x=(L-16b)+b*v 换算，±1px≈±0.08 岁。
+    一个宽 ≈2r 的团 = 两把手重合；一个更宽的团 = 两把手紧贴（拆两端）；
+    两个团 = 正常两端。只认宽度合理的团，不猜。
+    """
+    runs = _blob_span(y, x1, x2)
+    if not runs:
+        return None
+    rad = float(rad or 17.0)
+    small = [r for r in runs if 10 <= (r[1] - r[0]) <= 4.0 * rad + 12]
+    if not small or len(small) != len(runs):
+        return None
+    a0 = float(L) - 16.0 * float(b)
+    if not b:
+        return None
+    if len(runs) == 1:
+        l, r = runs[0]
+        if r - l <= 2.0 * rad + 6:
+            cs = [(l + r) / 2.0]
+        else:
+            cs = [l + rad, r - rad]
+    elif len(runs) == 2:
+        cs = [(runs[0][0] + runs[0][1]) / 2.0,
+              (runs[1][0] + runs[1][1]) / 2.0]
+    else:
+        return None
+    return [(int(round((cx - a0) / float(b))), cx) for cx in cs]
+
+
+def _row_y_near(y0, tl, th, rad, xl, xr, span=26):
+    """缓存行 y 失效时的兜底：在 y0±span 内找有白色把手团的一行。
+
+    2026-12-13 实机：抽屉被「是否应用上次的筛选条件」横条或滚动整体平移
+    （实测 348→280）。正常路径用 UIA「年龄」标签锚定；标签也读不到时才走
+    这里。把手圆饼直径 ≈2r、气泡标签在滑轨上方 ~40px，所以范围压到 ±26
+    并把白色列区间宽度卡在 [2r-6, 2r+8]（单团重合）或 [2r+8, 4r+10]
+    （两把手紧贴）—— 气泡（~35px 宽、更靠上）不会误中。
+    """
+    y0 = int(y0)
+    x1 = max(int(xl), int(tl) - 40)
+    x2 = min(int(xr), int(th) + 40)
+    for d in range(0, span + 1):
+        for y in ((y0,) if d == 0 else (y0 - d, y0 + d)):
+            if y < 40:
+                continue
+            try:
+                if not _row_track_ok(y, tl, th, need=0.80):
+                    continue
+                runs = _blob_span(y, x1, x2)
+                if not runs:
+                    continue
+                small = [r for r in runs
+                         if 10 <= (r[1] - r[0]) <= 4.0 * rad + 10]
+                if not small or len(small) != len(runs):
+                    continue
+                if len(small) == 1 and (small[0][1] - small[0][0]) >= 2.0 * rad - 6.0:
+                    return y
+                if len(small) == 2:
+                    return y
+            except Exception:
+                continue
+    return None
+
+
+def _boss_stamp():
+    """客户端版本戳：(exe 大小, exe 改时间)。BOSS 一升级就变，用来作废旧标定。
+
+    读不到返回 0 —— 退化成原来的 key，不会因为读不到 exe 就拒绝复用标定。
+    """
+    if _STAMP[0] is not None:
+        return _STAMP[0]
+    v = 0
+    try:
+        import os
+        from . import boss_greet as bg
+        exe = ''
+        fn = getattr(bg, '_resolve_boss_exe', None)
+        if callable(fn):
+            try:
+                exe = str(fn(None) or '')
+            except TypeError:
+                exe = str(fn() or '')
+        if exe and os.path.exists(exe):
+            st = os.stat(exe)
+            v = (int(st.st_size), int(st.st_mtime))
+    except Exception:
+        v = 0
+    _STAMP[0] = v
+    return v
+
+
+# ------------------------------------------------- 抓取偏移（2026-12-08 实机）
+# 实机（2560x1600@150%）原生微基准结论：
+#   · 把手位置**量化到整数岁格子**（30px 拖 5/5 次 hd 全是 +38.0 = 3.0 格）；
+#   · 落点值 = round(起点格 + 指针位移格数 + o)，o 是按下点相对真实把手中心的
+#     固定偏移，**两个把手不一样**：
+#       lo 端 o ≈ +0.7 格（+8.9px）：右拖 30/40/85/98px 四个样本联立解出
+#       hi 端 o ≈  0   格：右拖 40px→+3 岁、+13px→+1 岁、左拖 40px→-3 岁
+#   · 拖得越长残差越大（量化噪声 ±0.6 格），所以单拖永远有 ~15% 概率差 1 格，
+#     必须靠调用内的读回修正收敛（CORRECT_STEP 0.4 格，第二轮/第三轮必收敛）。
+# 落点公式：landing = round(release + o)，release = x(v) - comp。
+# 要落在 v：comp_lo = 0.7 格（瞄准点左移 0.7 格，抵消抓取偏移）；
+#           comp_hi = 0.0 格（hi 抓取点就是把手中心，不补）。
+# 端点夹死（grab=False）只留 bias 半格，反正物理顶在端子上。
+GRAB_LO_STEPS = 0.2    # 总补偿 = BIAS_STEPS + 0.2 = 0.7 格
+# 2026-12-14 实机（1396x808 窗口，DPI96，22-23 目标）：hi 总补偿 0.0 格时，
+# 指针落在 x(v) 正中，BOSS 吸附向上跳一格（23→24），且差 1 岁的修正步长
+# 0.4 格还在拖动死区里，两轮收不回来。把 hi 也瞄到格子中点左侧：总补偿
+# 0.5 格，落点 = 指针 + 0.5 格 → 正好落在 v。
+GRAB_HI_STEPS = 0.0    # 总补偿 = BIAS_STEPS + 0.0 = 0.5 格
+
+
+# ------------------------------------------------- 「把手到底动没动」的判据
+# 2026-12-06 23:13 实测（失效分析岗 年龄 26-41，整批 0 招呼、184.6s 白跑）：
+# 把手其实一点没动，但 UIA 报的把手矩形同一位置连读两次会差 0.5~3 像素。
+# 老判据是「两端都 <0.5px 才算没动」，被抖动整条绕过；紧接着
+# `not (moved_other and not moved_self)` 直接 return g2 ——
+# 代码把「什么都没发生」当成「拖到位了」，外层四轮白拖、每轮落点都是 1516.5，
+# 最后报「上限设不到 41（最后读到 40）」把整批废掉。
+# 所以判据必须比「该走多远 vs 实际走了多远」，不是比 0.5px。
+MOVE_JITTER = 3.0     # 小于这个距离的拖动不判「没动」（抖动量级）
+MOVE_RATIO = 0.35     # 实际走的不到该走的这个比例，就算没动
+
+
+def _moved_enough(want_move, self_moved, jitter=MOVE_JITTER, ratio=MOVE_RATIO):
+    """want_move=这一拖该走多远；self_moved=目标端实际走了多远。返回「算动了」。
+
+    纯函数，不碰窗口 —— 离线测试直接钉它（probe\\_test_agedrift_move.py）。
+    """
+    try:
+        want_move = float(want_move)
+        self_moved = float(self_moved)
+    except (TypeError, ValueError):
+        return True          # 量不出来就不判「没动」，让上层按别的信号处理
+    if want_move <= jitter:
+        return True          # 本来就没打算走多远
+    need = max(jitter, ratio * want_move)
+    return self_moved >= need
+
+
+
+# ---------------------------------------- 2026-12-13 分辨率/DPI/锚点体检（纯函数）
+PX_PER_YEAR_96 = 8.44     # 16~60+不限 共 45 格，96 DPI 下的每岁像素
+AGE_STEPS = 45.0
+TRACK_WHITE = 244         # 低于它的亮度算「非纯白」；纯白卡片底不参与
+
+
+def _b_dpi_for(dpi):
+    """DPI 推算的每岁像素。读不到/异常按 96；dpi 夹 72~384 防离谱缩放。"""
+    try:
+        d = float(dpi or 96)
+    except (TypeError, ValueError):
+        d = 96.0
+    return PX_PER_YEAR_96 * max(72.0, min(384.0, d)) / 96.0
+
+
+def _calib_sane(L, R, b, dpi=None, tol=0.28):
+    """标定体检：斜率为正 + 与 DPI 推算同量级 + 和两端宽度自洽。
+
+    旧 30 格口径（96 DPI 12.667）和新 45 格（8.44）差 1.5 倍，必须被 tol 挡掉。
+    只查 DPI 不查自洽的话，换过窗口尺寸的缓存（L/R 变了、b 没变）会被当成
+    好标定 —— 居中弹层被拉宽后滑杆整体右移，后面每个目标点都偏。
+
+    2026-12-14：tol 从 0.20 放到 0.28。非 100% 整数缩放 / 非最大化窗口下，
+    Chromium 的 CSS 宽度和 deviceScaleFactor 不一定正好线性；20% 会把
+    本身正确、只是和线性模型差 22~27% 的标定判死，反复重标。旧 30 格是
+    50% 级别偏差，0.28 照样拦得住；「45*b 必须等于两端宽」那条强自洽检查
+    也还在。
+    """
+    try:
+        L, R, b = float(L), float(R), float(b)
+    except (TypeError, ValueError):
+        return False
+    if b <= 0 or R <= L:
+        return False
+    want = _b_dpi_for(dpi)
+    if abs(b - want) > want * tol:
+        return False
+    return abs(b - (R - L) / AGE_STEPS) <= max(1.5, 0.10 * b)
+
+
+def _rect_drift(prev, cur):
+    """两个 (l,t,r,b) 的最大边漂移；读不到返回 None。
+
+    只看左上会漏「拉宽/拉高」：筛选弹层居中，窗口一拉宽，滑杆整体右移，
+    左上一点没动 —— 旧代码照样拿旧 x 去拖。
+    """
+    try:
+        return max(abs(float(a) - float(b)) for a, b in zip(prev, cur))
+    except (TypeError, ValueError):
+        return None
+
+
+def _geo_reanchor(geo, saved_wr, box):
+    """窗口只平移（尺寸不变）时把落盘几何整体平移；尺寸变了返回 None。
+
+    原来窗口挪 >24px 直接作废缓存，重标 50~230 秒，标定中窗口再动就整批停。
+    弹层跟着窗口平移，是等价变换。
+    """
+    try:
+        if not (geo and saved_wr and box):
+            return None
+        sw = float(saved_wr[2]) - float(saved_wr[0])
+        sh = float(saved_wr[3]) - float(saved_wr[1])
+        bw = float(box[2]) - float(box[0])
+        bh = float(box[3]) - float(box[1])
+        if abs(sw - bw) > 3.0 or abs(sh - bh) > 3.0:
+            return None
+        dx = float(box[0]) - float(saved_wr[0])
+        dy = float(box[1]) - float(saved_wr[1])
+        out = dict(geo)
+        for k in ('y', 'track_lo', 'track_hi', 'L', 'R', 'h_lo', 'h_hi'):
+            if out.get(k) is not None:
+                out[k] = float(out[k]) + (dy if k == 'y' else dx)
+        out['wr'] = [int(v) for v in box]
+        return out
+    except Exception:
+        return None
+
+
+def _track_row_ratio(w, h, raw):
+    """扫描行里「非纯白」列占比的最大值（滑轨横贯整条，接近 1；文字行很低）。"""
+    try:
+        w, h = int(w), int(h)
+        if w <= 4 or h <= 2 or len(raw) < w * h * 4:
+            return 0.0
+        best = 0.0
+        for ry in range(1, h - 1):
+            off = ry * w * 4
+            n = 0
+            for rx in range(1, w - 1):
+                i = off + rx * 4
+                if (raw[i + 2] < TRACK_WHITE or raw[i + 1] < TRACK_WHITE
+                        or raw[i] < TRACK_WHITE):
+                    n += 1
+            best = max(best, n / float(w - 2))
+        return best
+    except Exception:
+        return 0.0
+
+
+def _row_track_ok(y, track_lo, track_hi, need=0.70):
+    """缓存里的行 y 上是否真有滑轨。滚动后锚点失效 → False，不拿缓存硬读。"""
+    try:
+        span = float(track_hi) - float(track_lo)
+        if span < 80.0:
+            return True                  # 轨道太短无从判断，别误拦
+        got = _grab_pixels(int(track_lo) - 4, int(y) - 3,
+                           int(track_hi) + 4, int(y) + 4)
+        if not got:
+            return True                  # 抓图失败是环境问题，不据此判死
+        return _track_row_ratio(*got) >= float(need)
+    except Exception:
+        return True
+
+
+class _DWM_RECT(ctypes.Structure):
+    _fields_ = [('left', ctypes.c_long), ('top', ctypes.c_long),
+                ('right', ctypes.c_long), ('bottom', ctypes.c_long)]
+
+
+def _dwm_frame(hwnd):
+    """窗口**可见**边框（DWMWA_EXTENDED_FRAME_BOUNDS=9）。
+
+    GetWindowRect 会把左右各 8~12px 隐形缩放边框算进去；最大化时右边界正好是
+    缩放热区，点/拖 x=R-2 会变成拖窗口边缘。
+    """
+    try:
+        r = _DWM_RECT()
+        hr = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            ctypes.c_void_p(int(hwnd)), ctypes.c_uint(9),
+            ctypes.byref(r), ctypes.sizeof(r))
+        if hr == 0 and (r.right - r.left) > 100 and (r.bottom - r.top) > 80:
+            return (int(r.left), int(r.top), int(r.right), int(r.bottom))
+    except Exception:
+        pass
+    return None
+
+
+def _final_ok(v_lo, v_hi, want_lo, want_hi):
+    """最终复核：读不到（None）一律不算成功，绝不把「读不到」当命中。"""
+    if v_lo is None or v_hi is None:
+        return False
+    try:
+        if int(v_lo) != int(want_lo):
+            return False
+        if want_hi == '不限':
+            return int(v_hi) == 999
+        return int(v_hi) == int(want_hi)
+    except (TypeError, ValueError):
+        return False
+
+
+def _shrink_box(gwr, dwm, max_inset=32):
+    """用 DWM 可见框的每边内缩量收紧 GWR 框，结果仍留在 GWR 坐标系。
+
+    直接把 DWM 矩形当结果会混两套坐标（存 wr 用 GWR、比框用 DWM），
+    150% 缩放下左右各差 8~12px，护栏会误判「窗口被挪」。只取差值：
+    差值本身就与坐标系的原点无关，套回 GWR 只削掉隐形缩放边。
+    差值离谱（<-1 或 >max_inset）说明不是同一个窗口/坐标系不同，弃用 DWM。
+    """
+    try:
+        l, t, r, b = [float(v) for v in gwr]
+        ins = (float(dwm[0]) - l, float(dwm[1]) - t,
+               r - float(dwm[2]), b - float(dwm[3]))
+        if any(v < -1.0 or v > float(max_inset) for v in ins):
+            return (int(l), int(t), int(r), int(b))
+        nl = l + max(0.0, ins[0])
+        nt = t + max(0.0, ins[1])
+        nr = r - max(0.0, ins[2])
+        nb = b - max(0.0, ins[3])
+        if nr - nl < 120 or nb - nt < 80:
+            return (int(l), int(t), int(r), int(b))
+        return (int(nl), int(nt), int(nr), int(nb))
+    except (TypeError, ValueError, IndexError):
+        try:
+            return tuple(int(v) for v in gwr)
+        except Exception:
+            return None
+
+
+def _merge_read(v_lo, v_hi, n_lo, n_hi):
+    """收尾复读合并：某一侧读到就更新，读空的那侧保留上次非空值。
+
+    只用于「同一状态重复读」，所以合并不会掩盖把手移动；验收仍由
+    _final_ok 精确比对，None 永远不算命中。
+    """
+    return (n_lo if n_lo is not None else v_lo,
+            n_hi if n_hi is not None else v_hi)
+
+
+def _geo_in_box(geo, box, pad=2):
+    """行几何是否落在窗口里（平移换算后 / 滚动后锚点失效的兜底判定）。"""
+    try:
+        l, t, r, b = [float(v) for v in box]
+        y = float(geo['y'])
+        hl = float(geo['h_lo'])
+        hh = float(geo['h_hi'])
+        return (t + pad < y < b - pad and l + pad < hl < r - pad
+                and l + pad < hh < r - pad)
+    except Exception:
+        return True
+
+
+# ------------------------------------- 2026-12-06 实测：滑杆的五条硬规律
+# 数据来自 probe\_age_hi_probe_20261206.py + probe\_age_prim_probe_20261206.py
+# （本机 2560x1600@150%，窗口 1923x1540，抽屉开，全程只动年龄滑杆）：
+#
+#  [1] 拖动有最小距离。12px 快拖 → 目标端 0.0；12px 慢拖（40 步、按住 250ms、
+#      每步 30ms）→ 还是 0.0；60px → 走了 50px；100px → 走了 88px。
+#      也就是 50px 上下的拖动会被 BOSS 整个吃掉，快慢都一样。
+#  [2] **落点 = round(请求 + 抓取偏移)，把手吸附到整数岁的格子。** 9 个实测拖动样本：
+#      请求岁 → 落点岁：37.24→38 42.76→43 22.24→23 34.06→35 51.6→52 33.28→34
+#      40.0→40（正好在格子上就原地不动）；离群两个是 27.76→29、25.0→26。
+#      → 要落在 V 岁，请求必须落在 [V-0.5, V+0.5)，区间中点 V。
+#      → 预补偿半格（BIAS_STEPS=0.5）消掉报告坐标和真实中心的差；
+#        2026-12-08 再按把手分开补抓取偏移（lo +0.2 格、hi -0.5 格）。
+#  [3] 滚轮悬在把手上（±3 格）、点把手再按 ←/→（各 3 次）—— 全是 0.0 像素。
+#      这两个原语废的，别再试。
+#  [4] 点轨道能让「离点击点最近的把手」跳过去，而且**没有最小距离**
+#      （13px 的移动成功了）。但**有死区**：点在把手身上等于没点
+#      （离真实中心 3.7px 那次 0.0 像素，12.6px 那次成功）。
+#      → 点轨道只当**两段式拖动排不上时的兜底**。
+#  [5] 把一端拖到另一端把手的另一侧，会把整条滑杆打回 16~不限。
+#      注意不是「拖太长」—— QE 那次一把拖了 253px 没事；是**越过了另一端**。
+MIN_DRAG = 55.0      # 小于这个距离的拖动会被吃掉
+BIAS_STEPS = 0.5     # 请求往左预补偿几格（落点 = round(请求)，区间中点 V-0.5）
+CORRECT_STEP = 0.4   # 读回来差 k 岁时，下一轮请求挪 k*0.4 格：
+                     # 两段式「一退一进」在量化下净位移可能是 0，0.4 格的小步
+                     # 第二轮到第三轮必收敛（1.25 格实测会过冲一岁，别用）
+MAX_DRAG = 300.0     # 单次拖动上限，超过就分段（QE 实测 253px 一把没问题）
+CROSS_GAP = 8.0      # 落点离另一端把手至少这么多像素，绝不许越过去
+WINDUP = 30.0        # 两段式拖动时额外多走这么多，保证第二段也够最小距离
+CLICK_GAP = 12.0     # 点轨道离把手真实中心至少这么远 —— 点在把手身上等于没点
+
+
+def _plan_move(which, self_x, other_x, target_x, bias=0.0, allow_click=True,
+               track_lo=None, track_hi=None,
+               min_drag=MIN_DRAG, max_drag=MAX_DRAG, step=None):
+    """把「把 which 端从 self_x 弄到 target_x」拆成动作序列，返回 [(kind, x)]。
+
+    kind='drag'  把把手拖到 x（x 是**指针**要去的位置，不是把手要去的位置）
+    kind='click' 在轨道上 x 处点一下（离点击点最近的把手会跳过去）
+    空列表 = 已经在位，不用动。
+
+    关于 bias（2026-12-06/08 实测，9 个拖动样本 + 原生微基准）：
+      请求岁 → 落点岁：37.24→38 42.76→43 22.24→23 34.06→35 51.6→52
+      33.28→34 40.0→40（正好在格子上就原地不动）；离群 27.76→29、25.0→26。
+      **落点 = round(请求 + 抓取偏移)** —— 把手吸附到整数岁的格子，约 2/9 概率
+      多跳一格。所以要落在 V 岁，请求瞄准 V（区间 [V-0.5, V+0.5) 的中点），
+      bias = 0.5 格，指针位置 = target - bias。两个把手的抓取偏移不同
+      （lo +0.2 格、hi -0.5 格），在调用处叠进 bias，这里只认总 bias。
+      （第一版按 ceil 补偿、后来又按 floor+1 补偿，都各打低/打高一岁过。）
+
+    关于 step：落点可能比「指针 + bias」再高出一格（那 2/9 的离群样本）。
+      越界保护按最坏情况算，所以把一格的像素数传进来。
+
+    关于点轨道：2026-12-06 实测它没有最小距离（13px 的移动成功了），但**有死区**
+    —— 点在把手身上等于没点（离真实中心 3.7px 那次 0.0 像素，12.6px 那次成功）。
+    所以点轨道只当**两段式拖动排不上时的兜底**。
+
+    纯函数，不碰窗口 —— 离线测试直接钉它（probe\\_test_agedrift_plan.py）。
+    """
+    try:
+        s = float(self_x)
+        o = float(other_x)
+        t = float(target_x)
+        bias = float(bias)
+    except (TypeError, ValueError):
+        return [('drag', float(target_x))]
+    try:
+        slack = abs(float(step)) if step is not None else 0.0
+    except (TypeError, ValueError):
+        slack = 0.0
+    travel = t - s
+    if abs(travel) < 1.0:
+        return []                                 # 已经在位，别白动一下
+    if bias > 0 and abs(travel) < 0.5 * bias:
+        return []                                 # 不到半格，动了也白动
+    goal = t - bias                               # 指针要放的位置
+
+    def _ok_pos(px):
+        """px 这个指针位置落下去之后，最坏落点合不合法。"""
+        lo_land = px + bias                       # 落点最低能到哪
+        hi_land = px + bias + slack               # 落点最高能到哪（多跳一格）
+        if track_lo is not None and lo_land < float(track_lo):
+            return False
+        if track_hi is not None and hi_land > float(track_hi):
+            return False
+        if which == 'lo' and hi_land > o - CROSS_GAP:
+            return False
+        if which == 'hi' and lo_land < o + CROSS_GAP:
+            return False
+        return True
+
+    # 不许越过另一端（越过去会把整条滑杆打回 16~不限）：按最坏落点算
+    # 2026-12-08 实机：hi 在「不限」时，lo 最大就是 60，离 hi 还有 1 格多，
+    # 浏览器自己会把 lo 夹在 60 —— 不存在越界。原来照样扣「bias+slack」，
+    # target=60 的 goal 被压到 1728.5，落点只能 59，60-不限 反复打转。
+    other_unlimited = (which == 'lo' and track_hi is not None
+                       and float(o) >= float(track_hi) - 10.0)
+    # 2026-12-14 实机（30-31 / 39-40 连挂）：这里原来还扣一个 slack（多跳一格的
+    # 最坏情况）。目标与另一端只差 1 格时，扣掉 bias+slack 等于扣 2 格，long drag
+    # 的落点被压到目标下面一格，而 1 格的微调又全落在拖动/点击死区里 —— 收敛不
+    # 了，必然两轮失败。实际越界条件是「落点 > o + CROSS_GAP」，最坏多跳一格也
+    # 只是贴到另一端（单值态），下一轮能救；只有丢 2 格以上才越界。
+    if which == 'lo':
+        if not other_unlimited:
+            goal = min(goal, o - CROSS_GAP - bias)
+    else:
+        goal = max(goal, o + CROSS_GAP - bias)
+    ptravel = goal - s                            # 指针实际要走多远
+    # 2026-12-08 实机：两把手叠团（间距 ≤2 格）时，按住拖动会被 BOSS 当成
+    # 「整体区间拖动」—— 两段式一退一进净位移恒为 0，过冲拖超出轨道端点又
+    # 完全不生效。但点轨道是逐把手的跳变原语（实测：点 x(16) 只动 lo，点
+    # track_hi-2 只动 hi 并吸附到「不限」）。所以叠团时优先点击，条件：
+    # 点击点离目标把手 ≥CLICK_GAP、且明显比另一端近（+8px 余量）。
+    # 2026-12-08 调整：travel 门槛从 1.5 格降到 0.7 格 —— 60-不限 时设 lo=59
+    # 只差 13px（≈1 格），旧门槛不让点，两段式又必然净位移 0，连挂三轮。
+    # 安全性靠 CLICK_GAP(12px 死区) 和「明显更近」两条兜底，门槛不用这么高。
+    try:
+        _st = float(step) if step is not None else 0.0
+    except (TypeError, ValueError):
+        _st = 0.0
+    if (allow_click and _st > 0 and abs(s - o) <= 2.0 * _st + 2.0
+            and abs(travel) >= 0.7 * _st):
+        cx = goal
+        if which == 'hi' and track_hi is not None:
+            cx = min(cx, float(track_hi) - 2.0)   # 点超出轨道端点无效
+        if which == 'lo' and track_lo is not None:
+            cx = max(cx, float(track_lo) + 2.0)
+        if (abs(cx - (s - bias)) >= CLICK_GAP
+                and abs(cx - (s - bias)) + 8.0 < abs(cx - (o - bias))):
+            return [('click', cx)]
+    if abs(ptravel) > max_drag:                   # 太长就分段，每段都够长
+        n = int(math.ceil(abs(ptravel) / max_drag))
+        return [('drag', s + ptravel * (i + 1) / n) for i in range(n)]
+    # 2026-12-08 实机：MIN_DRAG 是「再小就被整个吃掉」的下界（实测 12px 死、
+    # 55px 也死、60px 才动）。正好等于阈值时单拖会落在死区里 —— 留 10px 余量，
+    # 不足就交给两段式。
+    if abs(ptravel) >= min_drag + 10.0:
+        return [('drag', goal)]
+    # 距离不够一次拖动 → 两段式：先反方向退一段，再一把拖到目标；
+    # 反方向没地方退（顶到端点/另一端）就顺着方向冲过头再回来。
+    W = min_drag + WINDUP
+    sgn = 1.0 if travel > 0 else -1.0
+    for w in (s - sgn * W, goal + sgn * W):
+        if _ok_pos(w) and abs(w - s) >= min_drag + 10.0:
+            return [('drag', w), ('drag', goal)]
+    # 两段式都排不上 → 点轨道兜底。要求两条：离把手真实中心 ≥ CLICK_GAP（否则是死区），
+    # 且点击点明显离自己这端更近（否则会动错把手）。
+    if (allow_click
+            and abs(goal - (s - bias)) >= CLICK_GAP
+            and abs(goal - (s - bias)) + 8.0 < abs(goal - (o - bias))):
+        return [('click', goal)]
+    # 都不行：硬拖一次，让上层如实判失败，别静默当成功
+    return [('drag', goal)]
+
+
+# ------------------------------------------------------------------ 抓图/OCR
+class _BIH(ctypes.Structure):
+    _fields_ = [("biSize", ctypes.c_uint32), ("biWidth", ctypes.c_int32),
+                ("biHeight", ctypes.c_int32), ("biPlanes", ctypes.c_uint16),
+                ("biBitCount", ctypes.c_uint16), ("biCompression", ctypes.c_uint32),
+                ("biSizeImage", ctypes.c_uint32), ("biXPelsPerMeter", ctypes.c_int32),
+                ("biYPelsPerMeter", ctypes.c_int32), ("biClrUsed", ctypes.c_uint32),
+                ("biClrImportant", ctypes.c_uint32)]
+
+
+def _grab_bmp(path, x1, y1, x2, y2, gdi32):
+    w, h = int(x2 - x1), int(y2 - y1)
+    if w <= 4 or h <= 4:
+        raise ValueError('crop too small')
+    hdc = user32.GetDC(0)
+    mem = gdi32.CreateCompatibleDC(hdc)
+    bmp = gdi32.CreateCompatibleBitmap(hdc, w, h)
+    gdi32.SelectObject(mem, bmp)
+    gdi32.BitBlt(mem, 0, 0, w, h, hdc, int(x1), int(y1), 0x00CC0020)
+    bi = _BIH(ctypes.sizeof(_BIH), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+    buf = ctypes.create_string_buffer(w * h * 4)
+    gdi32.GetDIBits(mem, bmp, 0, h, buf, ctypes.byref(bi), 0)
+    row = w * 3
+    pad = (-row) % 4
+    with open(path, 'wb') as f:
+        f.write(b'BM' + struct.pack('<IHHI', 54 + (row + pad) * h, 0, 0, 54))
+        f.write(struct.pack('<IiiHHIIiiII', 40, w, h, 1, 24, 0, (row + pad) * h,
+                            2835, 2835, 0, 0))
+        for y in reversed(range(h)):   # GetDIBits 给的是自下而上，BMP 头写的自上而下
+            line = buf.raw[y * w * 4:(y + 1) * w * 4]
+            out = bytearray()
+            for x in range(w):
+                out += bytes((line[x * 4], line[x * 4 + 1], line[x * 4 + 2]))
+            out += b'\x00' * pad
+            f.write(out)
+    gdi32.DeleteObject(bmp)
+    gdi32.DeleteDC(mem)
+    user32.ReleaseDC(0, hdc)
+
+
+_VAL = re.compile(r'(\d{1,2}|不\s*限?)')
+
+
+def _parse_row(text):
+    toks = []
+    for m in _VAL.finditer(text or ''):
+        s = m.group(1).replace(' ', '')
+        toks.append(999 if s.startswith('不') else int(s))
+    # 同一个数字被重复识别（两倍放大投票）时去重相邻
+    out = []
+    for t in toks:
+        if not out or out[-1] != t:
+            out.append(t)
+    return out
+
+
+def _best_ocr_reading(order, read_one):
+    """按倍数顺序读一行，返回 (score, vals, text, scale, last_text, calls)。
+
+    read_one(scale) -> (vals, text)，允许抛异常（异常由调用方在 read_one 里兜）。
+    选择规则与原逻辑完全一致：分数最高者胜，同分保留先读到的那个。
+
+    2026-12-11 提速：两个不同倍数读出**同一对** 16~60 内、间距 ≥2 的年龄，
+    就认定读全了立刻收工。原来 26-42 这种两端都是数字的行最高只有 2 分，
+    永远跑满 6 个倍数（实测量每个倍数 0.35~0.45s，一次行读 2.4s）；现在
+    2 个倍数 ≈0.8s。不满足就不提前退出，仍按老规则扫完：
+      · 单值 / 两个值间距 <2 一律不算读全（「59不限」合并气泡低倍就是只
+        读到 59 或读成 59/58，必须留给 10 倍去认「不限」）；
+      · 分数更高（读到 999）仍然覆盖先读到的值，和原来一样。
+    """
+    best = (0, [], '', 0)
+    first_pair = None          # (vals, scale)：第一对「读全」的值
+    last_text = ''
+    calls = 0
+    for s in order:
+        vals, text = read_one(s)
+        calls += 1
+        last_text = text
+        nums = [v for v in vals if v != 999]
+        score = 0
+        if any(16 <= v <= 60 for v in nums):
+            score += 2
+        if 999 in vals:
+            score += 2
+        if score >= 4:
+            score += 1
+        if score > best[0]:
+            best = (score, vals, text, s)
+        if (len(vals) == 2 and vals[0] != vals[1]
+                and 16 <= vals[0] <= 60 and 16 <= vals[1] <= 60
+                and abs(vals[0] - vals[1]) >= 2):
+            if first_pair is None:
+                first_pair = (list(vals), s)
+            elif s != first_pair[1] and list(vals) == first_pair[0]:
+                break
+        if score >= 5:
+            break
+        if (score >= 4 and len(nums) >= 2 and len(set(nums)) >= 2):
+            break
+    return best[0], best[1], best[2], best[3], last_text, calls
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-07 实机：闸门第四次跑，客户端已经漂到「职位」页（左树扫到
+# 「账号权益/消息/推荐/搜索/职位」，主区是「全部职位」），树里根本没有「筛选」
+# 控件，_ensure_drawer 直接判「抽屉打不开」→ 整批停掉。
+# 这就是操作者报的 P0-B「离开推荐牛人页后回不去 → 筛选设不上 → 停批」。
+# 补丁层其实有一整族「点左侧推荐」的补丁（msgnav/navback/navscan/navwait/
+# step19back/jobback/backhome/uinav/postguard），但 jobback.py 自己写着：
+# 「全都挂在动作钩子上」—— 设筛选这条路上一个都没挂。补在这里。
+#
+# 词汇表直接抄 navback 的，别另立一套（navback 的 CHAT_MARKS 本来就含
+# 「全部职位」，认得职位页）。
+# ---------------------------------------------------------------------------
+LEFT_BAND = 0.20          # 左侧导航带：窗口左边 20% 以内
+NAV_NAME = '推荐'
+NAV_ANCHOR = '消息'       # 找不到「推荐」时的锚点：点它下面一行
+BACK_WAIT = 7.0           # 点完等列表回来的上限（秒）
+# 登录/验证页：出现任何一个，一律不点 —— 登录只能人来做
+STOP_MARKS = ("APP扫码", "扫码登录", "使用招聘者身份登录", "自动登录该设备",
+              "异常访问行为", "完成以下验证", "验证码", "短信验证",
+              "安全验证", "完成验证后即可正常使用", "请完成验证")
+
+
+def _back_to_feed(main, say=None):
+    """抽屉打不开时：先点左侧「推荐」把推荐牛人页找回来。
+
+    只点左侧导航带里名字正好是「推荐」的那一行（找不到就点「消息」下面一行）。
+    登录/验证页一律不点。绝不碰筛选、关键词、阈值、打招呼按钮、会话。
+    返回 True = 点到了并且屏幕上出现了「筛选」；False = 没点/点了没回来。
+    """
+    def _say(msg):
+        if say:
+            try:
+                say(msg)
+            except Exception:
+                pass
+
+    def _has_filter():
+        try:
+            root = filter_ui.uia.find_window(main)
+        except Exception:
+            return False
+        try:
+            for e in filter_ui._walk(root, 0, 10):
+                try:
+                    nm = (e.name or '').strip()
+                except Exception:
+                    continue
+                if nm.startswith('筛选'):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    try:
+        from . import win32 as _w
+        wr = _w.window_rect(int(main))
+    except Exception:
+        wr = None
+    if not wr:
+        _say('回推荐页：拿不到窗口矩形，这次不点')
+        return False
+    wl, wt, wrt = int(wr[0]), int(wr[1]), int(wr[2])
+    ww = max(1, wrt - wl)
+    x_max = wl + max(120, int(ww * LEFT_BAND))
+
+    try:
+        root = filter_ui.uia.find_window(main)
+    except Exception:
+        _say('回推荐页：UIA 树读不到，这次不点')
+        return False
+
+    names = []
+    items = []          # (name, rect, control_type)
+    try:
+        for e in filter_ui._walk(root, 0, 10):
+            try:
+                nm = (e.name or '').strip()
+                r = e.rect
+                ct = e.control_type
+            except Exception:
+                continue
+            if nm:
+                names.append(nm)
+            items.append((nm, (int(r[0]), int(r[1]), int(r[2]), int(r[3])), ct))
+    except Exception as exc:
+        _say('回推荐页：扫树中断（%s），这次不点' % exc)
+        return False
+
+    stop = [m for m in STOP_MARKS if any(m in n for n in names)]
+    if stop:
+        _say('回推荐页：认出登录/验证页（%s），绝不点导航 —— 登录只能人来做'
+             % '、'.join(stop[:3]))
+        return False
+
+    def _in_band(r):
+        return (r[0] >= wl - 8 and r[2] <= x_max and r[1] >= wt - 8)
+
+    cands = [(nm, r) for nm, r, _ct in items
+             if nm == NAV_NAME and _in_band(r)]
+    if not cands:
+        anchor = [(nm, r) for nm, r, _ct in items
+                  if nm == NAV_ANCHOR and _in_band(r)]
+        if not anchor:
+            _say('回推荐页：左侧带里既没有「推荐」也没有「消息」锚点，这次不点')
+            return False
+        ar = min(anchor, key=lambda x: x[1][1])[1]
+        row_h = max(24, ar[3] - ar[1])
+        cx = (ar[0] + ar[2]) // 2
+        cy = ar[3] + row_h // 2
+        _say('回推荐页：没有「推荐」元素，按「消息」锚点下面一行点 (%d,%d)' % (cx, cy))
+        targets = [('锚点下面一行', cx, cy)]
+    else:
+        cands.sort(key=lambda x: x[1][1])
+        targets = []
+        for nm, r in cands[:2]:
+            targets.append((nm, (r[0] + r[2]) // 2, (r[1] + r[3]) // 2))
+
+    for label, cx, cy in targets:
+        try:
+            filter_ui._win32.set_foreground(main)
+            time.sleep(0.3)
+            filter_ui.click(int(cx), int(cy), main, delay=0.15)
+        except Exception as exc:
+            _say('回推荐页：点 (%d,%d) 失败：%s' % (cx, cy, exc))
+            continue
+        end = time.time() + BACK_WAIT
+        while time.time() < end:
+            time.sleep(0.7)
+            if _has_filter():
+                _say('回推荐页：点了左侧「%s」（%d,%d），「筛选」回来了'
+                     % (label, cx, cy))
+                return True
+        _say('回推荐页：点了左侧「%s」（%d,%d），%.0f 秒没看到「筛选」'
+             % (label, cx, cy, BACK_WAIT))
+    return False
+
+
+def _ensure_drawer(main, say=None, allow_nav=True, probe=None):
+    """打开筛选弹层。按钮字可能变成「筛选·8」，且 drawer_open 会误判——
+    这里只认「能量到年龄滑杆几何」为准。
+
+    probe：调用方自己的「滑杆真的在」探针（set_age_range 传 _geo_from_cache）。
+      2026-12-13 实机：单值 [v,v] 时冻结的 age_geometry 认不出（它要两个白团），
+      明明抽屉开着也报「滑杆几何量不到」。有 probe 就两条都试，省得白等三轮。
+
+    allow_nav=False：设到一半救急用。抽屉几何偶尔量不到（悬停气泡/动画/
+      被挡）时只许多等、只许就地重开，**绝不许点左侧「推荐」** —— 一点就
+      换页，没点「确定」的滑杆选择整条被打回 16-不限。2026-12-08 实机：
+      59-不限 设到一半就被自己这句恢复点没了，白挂 69.8 秒。
+    allow_nav=True：只在 set_age_range 开头用（客户端可能停在消息页）。
+
+    say 是 set_age_range 里的日志闭包（模块级没有 _say，别直接引用）。
+    """
+    def _uia_open():
+        try:
+            return bool(filter_ui.drawer_open(main))
+        except Exception:
+            return False
+
+    def _has(tries=2, gap=0.25, stable=0.2):
+        try:
+            if age_geometry(main, tries=tries, gap=gap,
+                            stable=stable) is not None:
+                return True
+        except Exception:
+            pass
+        if probe is not None:
+            try:
+                return bool(probe())
+            except Exception:
+                return False
+        return False
+
+    def _patience():
+        """抽屉确实开着、只是这一瞬间量不到行 —— 多等几拍再量，不点任何东西。"""
+        for _ in range(3):
+            if not _uia_open():
+                return False
+            time.sleep(0.4)
+            if _has(tries=3, gap=0.3, stable=0.15):
+                return True
+        return False
+
+    def _try_open():
+        """在「已经在推荐牛人页」这个前提下，把抽屉弄开。"""
+        if _has():
+            return True
+        if _uia_open():
+            # UIA 锚点「筛选条件」在 = 抽屉开着；量不到几何是像素那一下的事，
+            # 等它，别去点「筛选」（那一下等于把它按关）。
+            if _patience():
+                return True
+            if say:
+                say('抽屉的「筛选条件」还在，但滑杆几何量不到（被挡/渲染中）')
+            return False
+        try:
+            if filter_ui.open_drawer(main):
+                if _has():
+                    return True
+        except Exception:
+            pass
+        try:
+            root = filter_ui.uia.find_window(main)
+        except Exception:
+            return False
+        try:
+            _wr = _win32.window_normal_rect(main)
+        except Exception:
+            _wr = None
+        _top = int(_wr[1]) if _wr else 0      # 2026-12-03：窗口一挪，绝不能再认 y<200
+        for e in filter_ui._walk(root, 0, 10):
+            try:
+                nm = (e.name or '').strip()
+                r = e.rect
+            except Exception:
+                continue
+            if not nm.startswith('筛选') or r[1] > _top + 160:
+                continue
+            # 2026-12-03：Chromium 的 UIA InvokePattern 会挂死（按住 GIL，
+            # 一个 invoke 能把整轮跑死）。只发 PostMessage 点击，绝不再 invoke。
+            try:
+                if _uia_open():
+                    break             # 点之前又开了，收手，别把它按关
+                filter_ui._win32.set_foreground(main)
+                time.sleep(0.3)
+                c = e.center
+                filter_ui.click(c[0], c[1], main, delay=0.15)
+            except Exception:
+                pass
+            time.sleep(1.0)
+            if _has():
+                return True
+        return False
+
+    if _try_open():
+        return True
+    if not allow_nav:
+        if say:
+            try:
+                say('抽屉没开，但现在是设到一半 —— 就地再试一次「筛选」，不回推荐页')
+            except Exception:
+                pass
+        return _try_open()
+    # 抽屉打不开，多半是客户端压根不在推荐牛人页（消息页/职位页/搜索页）。
+    # 先点左侧「推荐」把列表页找回来，再试一次。
+    try:
+        if _back_to_feed(main, say=say):
+            return _try_open()
+    except Exception as exc:
+        if say:
+            try:
+                say('回推荐页抛异常（%s）—— 照旧判抽屉打不开' % exc)
+            except Exception:
+                pass
+    return False
+
+
+def _win_minimized(main):
+    """主窗/顶层框是否最小化。读不到按 False（绝不误判成最小化）。"""
+    try:
+        root = int(user32.GetAncestor(int(main), 2) or int(main))
+    except Exception:
+        root = int(main)
+    for h in (int(main), root):
+        try:
+            if user32.IsIconic(h):
+                return True
+        except Exception:
+            pass
+    try:
+        return bool(_win32.window_is_minimized(main))
+    except Exception:
+        return False
+
+
+def _win_zoomed(main):
+    """主窗/顶层框是否最大化。读不到按 False。"""
+    for h in (int(main),):
+        try:
+            root = int(user32.GetAncestor(int(main), 2) or int(main))
+        except Exception:
+            root = int(main)
+        for x in (h, root):
+            try:
+                if user32.IsZoomed(x):
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def _win_box(main):
+    """BOSS 主窗**当前可见**的屏幕矩形。读不到/最小化返回 None。
+
+    2026-12-02：窗口化跑的时候，OCR 裁剪/拖动都必须夹在窗口里面 ——
+    原来只按屏幕右边界夹，窗口右边露出的桌面（图标、其他窗口数字）也会被
+    OCR 读进来，年龄行就可能是错的。
+
+    2026-12-10（诊断包 批次 100038-7fa3 / 082035-6f23，两次整批 0 人）：
+    原来这里用 `window_normal_rect`（GetWindowPlacement 的**还原尺寸**）。
+    BOSS 最大化成 1936x1048@(-8,-8) 时，它仍返回窗口化的 1280x808 ——
+    最大化布局下年龄把手落在 x>1280，`_row_inside` 判「不在窗口里」，
+    滚抽屉两次仍失败 → `_fail` → 整批停。**最大化必须用 GA_ROOT 的当前框**。
+    窗口化时才用当前框（还原框只在当前框读不到时兜底）。
+    """
+    if _win_minimized(main):
+        return None
+    try:
+        root = int(user32.GetAncestor(int(main), 2) or int(main))      # GA_ROOT
+    except Exception:
+        root = int(main)
+    try:
+        r = wintypes.RECT()
+        if user32.GetWindowRect(root, ctypes.byref(r)):
+            l, t = int(r.left), int(r.top)
+            rr, b = int(r.right), int(r.bottom)
+            w, h = rr - l, b - t
+            # 最小化/离屏的假矩形：(-32000,-32000) 或 160x28 那种
+            if l > -10000 and t > -10000 and w > 100 and h > 100:
+                gwr = (l, t, rr, b)
+                vis = _dwm_frame(root)
+                # 2026-12-13：DWM 只当**内缩量**用，返回的仍是 GWR 坐标系 ——
+                # wr/LAST['win']/护栏/落盘全都同一套坐标，绝不混两套。
+                return _shrink_box(gwr, vis) if vis else gwr
+            if l <= -10000 or t <= -10000:
+                return None
+    except Exception:
+        pass
+    # 兜底：当前框读不到才用还原框（老路径，别丢）
+    try:
+        r = _win32.window_normal_rect(main)
+        if r and int(r[2]) - int(r[0]) > 100 and int(r[3]) - int(r[1]) > 100:
+            return (int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+    except Exception:
+        pass
+    return None
+
+
+def _frame_box(hwnd):
+    """顶层窗框矩形（标题栏判定专用）。
+
+    2026-12-10 诊断包（批次 225939-8ed6）：BOSS 自己最大化后，`main` 指向的是
+    内容子窗（顶边 131），子窗**没有标题栏**；年龄行落在 y=185，距子窗顶只有
+    54px，被「顶边 +60px 算标题栏」的护栏误伤 → 两次筛选失败 → 整批 0 人停批。
+    标题栏在顶层窗框上，用 GA_ROOT 的 GetWindowRect 判才准。
+    读不到返回 None（调用方退回内容窗矩形）。
+    """
+    try:
+        root = user32.GetAncestor(int(hwnd), 2) or int(hwnd)      # GA_ROOT
+        r = wintypes.RECT()
+        if user32.GetWindowRect(root, ctypes.byref(r)):
+            if int(r.right) - int(r.left) > 100 and int(r.bottom) - int(r.top) > 80:
+                return (int(r.left), int(r.top), int(r.right), int(r.bottom))
+    except Exception:
+        pass
+    return None
+
+
+def _title_blocked(y, frame_top, row=None, x=None):
+    """按下点是不是落在顶层窗框的标题栏带里。
+
+    · 解析异常按「不在标题栏」放行（只影响这道护栏，后面还有窗口内判定）；
+    · 给了年龄行几何（row 含 y/h_lo/h_hi）且按下点正好命中这一行、x 在把手
+      范围内 ±12 → 放行。这是「真把手」的正向证据，专治子窗顶误判。
+    """
+    try:
+        if y >= float(frame_top) + 60:
+            return False
+        if row and x is not None:
+            if (abs(float(y) - float(row.get('y', -999))) <= 2
+                    and float(row.get('h_lo', 1e9)) - 12 <= float(x)
+                    <= float(row.get('h_hi', -1e9)) + 12):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _row_inside(box, g):
+    """年龄行（两个把手 + 行 y）是不是都在窗口可见区里。"""
+    if not box or not g:
+        return True
+    l, t, r, b = box
+    try:
+        return (t + 2 < float(g['y']) < b - 2
+                and l + 2 < float(g['h_lo']) < r - 2
+                and l + 2 < float(g['h_hi']) < r - 2)
+    except Exception:
+        return True
+
+
+
+def set_age_range(main=None, lo=None, hi=None, log=None, rounds=4):
+    """把年龄设成 [lo, hi]。hi='不限' 表示拉到最右。"""
+    def _say(msg):
+        if log:
+            log('[筛选] 年龄：%s' % msg)
+
+    from .filter_ui import find_main, open_drawer, drawer_open
+    main = main or find_main()
+    try:
+        raw_lo = AGE_FLOOR if lo is None else int(str(lo).strip().rstrip('-'))
+    except Exception:
+        raw_lo = AGE_FLOOR
+    want_lo = max(int(AGE_FLOOR), min(60, raw_lo))
+    unlimited = (hi is None or str(hi).strip() in ('', '不限', '全部'))
+    if unlimited:
+        want_hi = 999
+    else:
+        try:
+            want_hi = int(str(hi).strip().rstrip('-'))
+        except Exception:
+            want_hi = 999
+        want_hi = max(want_lo, min(60, want_hi))
+
+    gdi32 = ctypes.windll.gdi32
+    MOVES = []
+    LAST = {}
+    PSTATE = {'dpi': None, 'bias': 0.0}
+    # 2026-12-13：同一个 page_1.png 被两个进程（产品 + 测试脚本）同时写会
+    # PermissionError(13)。临时目录按 PID 隔离，互不抢文件。
+    tmpdir = os.path.join(os.environ.get('TEMP') or '.',
+                          'boss_age10_%d' % os.getpid())
+    try:
+        os.makedirs(tmpdir, exist_ok=True)
+        for _nm in os.listdir(tmpdir):
+            if _nm.startswith('page_') and _nm.endswith('.png'):
+                try:
+                    os.remove(os.path.join(tmpdir, _nm))
+                except Exception:
+                    pass
+    except Exception:
+        tmpdir = '.'
+
+    def _dump(result, why, extra=None):
+        try:
+            appdir = os.environ.get('BOSS_APPDIR') or os.path.dirname(
+                os.path.dirname(os.path.abspath(__file__)))
+            path = os.path.join(appdir, 'logs', '年龄滑杆诊断-最新.json')
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            payload = {
+                'time': time.strftime('%Y-%m-%d %H:%M:%S'),
+                'result': result, 'why': why, 'version': TAG,
+                'want': [want_lo, '不限' if unlimited else want_hi],
+                'geom': LAST.get('g'), 'moves': MOVES,
+                'dpi': PSTATE.get('dpi'),
+                'window': LAST.get('win'),
+                'zoomed': LAST.get('zoomed'),
+                'screen': [int(user32.GetSystemMetrics(0)),
+                           int(user32.GetSystemMetrics(1))],
+            }
+            if extra:
+                payload.update(extra)
+            with open(path + '.tmp', 'w', encoding='utf-8') as f:
+                json.dump(payload, f, ensure_ascii=False, indent=1)
+            os.replace(path + '.tmp', path)
+        except Exception as exc:
+            _say('诊断落盘失败：%s' % exc)
+
+    def _fail(why, extra=None):
+        _dump('fail', why, extra)
+        raise Exception(why)
+
+    def _need(g):
+        if not g:
+            _fail('几何丢了（弹层被关/窗口在变）')
+        return g
+
+    def _geom():
+        # 2026-12-08 实机：团沿 BitBlt 测量只要 5ms，而叠团状态下 age_geometry
+        # 必挂还要 2~3s。先用团沿（只认贴右端的叠团；不贴就秒返回 None）。
+        g = _geo_from_cache(key, blob_only=True)
+        if not g:
+            g = age_geometry(main, tries=2, gap=0.25, stable=0.2)
+        if not g:
+            # 2026-12-08 实机：|hi-lo| 只 1~2 格时（58-不限/59-不限），橙段消失、
+            # 白条并条 —— 像素法一定量不到，不是暂态。用落盘的行几何 + OCR
+            # 反推把手位置；这条路径不点任何东西。
+            g = _geo_from_cache(key)
+        if not g:
+            # 2026-12-08：中途几何丢了只许就地救 —— allow_nav=False，
+            # 绝不点左侧「推荐」（会把没确定的滑杆打回 16-不限）。
+            try:
+                _ensure_drawer(main, say=_say, allow_nav=False, probe=_probe)
+                time.sleep(0.5)
+                g = age_geometry(main, tries=2, gap=0.25, stable=0.2)
+                if not g:
+                    g = _geo_from_cache(key)
+            except Exception:
+                g = None
+        # 2026-12-02 窗口化：抽屉比窗口高时，年龄行可能被挤到窗口外。
+        # UIA 还能报矩形，但 OCR/点击都落在窗口外 —— 先滚抽屉把人找回来。
+        # 2026-12-10：窗口被最小化时直接说清楚，别拿 -32000 的假矩形继续算。
+        if _win_minimized(main):
+            _fail('客户端窗口被最小化 —— 先还原窗口再设年龄；不在最小化窗口上盲点')
+        box = _win_box(main)
+        if g:
+            try:
+                LAST['win'] = list(box) if box else None
+                LAST['zoomed'] = _win_zoomed(main)
+            except Exception:
+                LAST['zoomed'] = None
+        if g and box and not _row_inside(box, g):
+            _say('年龄行不在窗口里（窗口 %dx%d@(%d,%d)，最大化=%s），先滚抽屉再量'
+                 % (box[2] - box[0], box[3] - box[1], box[0], box[1],
+                    LAST.get('zoomed')))
+            fixed = False
+            for _n in (-3, 3):
+                try:
+                    filter_ui.scroll(main, _n, 0.12)
+                except Exception:
+                    pass
+                time.sleep(0.35)
+                g2 = age_geometry(main, tries=2, gap=0.2, stable=0.2)
+                if not g2:
+                    continue
+                g = g2
+                if _row_inside(box, g2):
+                    fixed = True
+                    break
+            if not fixed:
+                _fail('年龄行还是不在窗口里（窗口 %dx%d）——把 BOSS 窗口拉大一点，'
+                      '或者关掉窗口化跑' % (box[2] - box[0], box[3] - box[1]))
+        if g:
+            LAST['g'] = {k: (round(v, 1) if isinstance(v, float) else v)
+                         for k, v in g.items()}
+        return g
+
+    def _fg():
+        try:
+            try:
+                root = int(user32.GetAncestor(int(main), 2) or int(main))
+            except Exception:
+                root = int(main)
+            fg = int(user32.GetForegroundWindow() or 0)
+            if fg in (int(main), root):
+                return True
+            _win32.set_foreground(root)      # 子窗抢不到前台，必须抢根窗
+            time.sleep(0.35)
+            fg = int(user32.GetForegroundWindow() or 0)
+            return fg in (int(main), root)
+        except Exception:
+            return False
+
+    def _hit_ok(x, y):
+        """按下去那个点是不是真落在 BOSS 自己的窗口上。
+        12-01 实测：操作者开着「显示设置」，弹层被挡，拖把手没反应，
+        夹端逻辑却把「没动」当成「到端点」，标定直接错。（返回 False = 被挡）"""
+        try:
+            hwnd = user32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
+            if not hwnd:
+                return True
+            root = user32.GetAncestor(hwnd, 2) or hwnd          # GA_ROOT
+            if root == main:
+                return True
+            pid_root = wintypes.DWORD()
+            pid_main = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(root, ctypes.byref(pid_root))
+            user32.GetWindowThreadProcessId(main, ctypes.byref(pid_main))
+            return bool(pid_root.value) and pid_root.value == pid_main.value
+        except Exception:
+            return True
+
+    def _guard_point(x, y, what):
+        """真拖/真点之前的两道护栏（2026-12-07 实机故障）。
+
+        1) 坐标是 _geom() 量的，窗口之后被挪过 → 整张坐标作废；继续拖会把
+           标题栏当年龄把手，直接把整个 BOSS 窗口拖到屏幕外。
+        2) 就算窗口没挪，y 落在**顶层窗框**的标题栏带（顶边 +60px 内）也一律拒绝。
+           2026-12-10：判定基准从内容子窗改成 GA_ROOT 窗框 —— 最大化后 main 是
+           内容子窗（顶 131、无标题栏），原来把 y=185 的合法年龄行误判成标题栏，
+           整批 0 人停批（诊断包 批次 225939-8ed6）。
+           再加一道正向确认：按下点确实命中已量到的年龄行 + 落在 BOSS 窗口上 → 放行。
+        """
+        box = _win_box(main)
+        if not box:
+            if _win_minimized(main):
+                _fail('%s：客户端窗口被最小化 —— 先还原窗口，不碰鼠标' % what)
+            _fail('%s：窗口矩形读不到，不碰鼠标' % what)
+        prev = LAST.get('win')
+        drift = _rect_drift(prev, box) if prev else None
+        if drift is not None and drift > 6.0:
+            _fail('%s：窗口在量完几何后被挪/被缩放（边漂移 %.0fpx），'
+                  '坐标作废，重新量' % (what, drift))
+        frame = _frame_box(main) or box
+        if _title_blocked(y, frame[1], LAST.get('g'), x):
+            # 只有「命中已量到的年龄行 + 点在 BOSS 窗口上」才翻案
+            hit = False
+            if LAST.get('g') is not None:
+                try:
+                    hit = bool(_hit_ok(x, y))
+                except Exception:
+                    hit = False
+            if not hit:
+                _fail('%s：y=%.0f 在标题栏带（窗框顶 %d）→ 会拖走整个窗口，拒绝'
+                      % (what, y, frame[1]))
+        if not (box[0] + 2 < x < box[2] - 2 and box[1] + 2 < y < box[3] - 2):
+            _fail('%s：(%.0f,%.0f) 不在窗口 %s 里' % (what, x, y, box))
+
+    def _drag(handle, target, y, slow=False):
+        if not _fg():
+            _fail('客户端不在前台，真实拖动不敢做')
+        _guard_point(handle, y, '拖滑杆')
+        pt = wintypes.POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        saved = (pt.x, pt.y)
+        user32.SetCursorPos(int(handle), int(y))
+        time.sleep(0.12)
+        user32.mouse_event(2, 0, 0, 0, 0)          # LEFTDOWN
+        time.sleep(0.08)
+        # 2026-12-13 实机：Chromium 新窗口架构（2K/150%）上，12 步 × 20ms 的快速
+        # 拖动会被合成器合并事件，203px 只生效 63px（实测 51→46），随后读回不一致
+        # 直接判「滑杆不动」。步数按距离给足、每步 35ms、松手前再停 0.2s，
+        # 让最后一次 SetCursorPos 真正被渲染器处理；距离只影响这一步耗时
+        # （每步 ≈35ms，200px ≈ 30 步 ≈1.1s）。
+        dist = abs(float(target) - float(handle))
+        steps = max(12, int(dist / 6.0) + 1)
+        for i in range(1, steps + 1):
+            user32.SetCursorPos(int(round(handle + (target - handle) * i / steps)),
+                                int(y))
+            time.sleep(0.035)
+        time.sleep(0.2)
+        user32.mouse_event(4, 0, 0, 0, 0)          # LEFTUP
+        time.sleep(0.3)
+        user32.SetCursorPos(saved[0], saved[1])
+        time.sleep(0.1)
+        MOVES.append({'from': round(handle, 1), 'to': round(target, 1),
+                      'y': int(y), 'slow': slow})
+        for _ in range(5):
+            time.sleep(0.1)
+            g = _geom()
+            if g:
+                break
+        return g or _geom()
+
+    def _ocr_row(y, x1, x2):
+        """把年龄行 y-50..y-2 这一条裁出来 OCR，返回 (vals, text)。
+
+        2026-12-08：从 _read 里抽出来，两把手贴近时的救急路径（_geo_from_cache）
+        也要用同一套裁剪/缩放规则。
+        """
+        # 2026-12-08 实机（截图量像素）：两个气泡标签实际画在 y-60..y-40，
+        # 原来只裁 y-50..y-2，标签上半截被切掉 —— 「60」靠下半截还能认，
+        # 「19」就整只漏读（点轨道跳变后读回 None 的根因）。上沿放到 -64。
+        y1, y2 = y - 64, y - 2
+        # 窗口化：只截窗口里面的那一块，桌面上的数字不进 OCR
+        box = _win_box(main)
+        if box:
+            x1 = max(x1, box[0] + 1)
+            x2 = min(x2, box[2] - 1)
+            y1 = max(y1, box[1] + 1)
+            y2 = min(y2, box[3] - 1)
+        if x2 - x1 < 60 or y2 - y1 < 8:
+            _say('年龄行裁到窗口外了（窗口太窄/行被裁切），不硬读')
+            return [], ''
+        p = os.path.join(tmpdir, 'page_1.png')
+        # 分辨率/DPI 变了字会变大变小：先试上次成功的放大倍数，再换别的
+        try:
+            dpi = int(user32.GetDpiForWindow(main))
+        except Exception:
+            dpi = 96
+        key = (int(round((x2 - x1) / 50.0)), dpi // 24)
+        text = ''
+        vals = []
+        # 2026-12-08 实机：数字是跟着把手走的小气泡，偶尔整行只认出一个数
+        # （24-41 那次 hi 的 41 在 4 个 scale 下全漏）。只读出一个非「不限」数时
+        # 重截一张再 OCR 一次 —— 多数是那一下渲染/缩放没配合，不是永久读不到。
+        def _one(s):
+            try:
+                pages, _st = ocr.ocr_dir(tmpdir, 'page_*.png', scale=s)
+            except Exception as exc:
+                # 2026-12-08：大图 scale 超 WinRT MaxImageDimension 会抛
+                # OcrError —— 单个倍数失败不许把整个 set_age_range 炸掉。
+                _say('OCR %d 倍失败（%s），换下一个倍数' % (s, str(exc)[:50]))
+                return [], ''
+            text = ocr.merge(pages)
+            return _parse_row(text), text
+
+        for _pass in (0, 1):
+            _grab_bmp(p, x1, y1, x2, y2, gdi32)
+            order = []
+            last = _SCALE.get(key)
+            # 2026-12-08 实机：两把手贴近时合并气泡「59不限」在 3/4/6/8 倍下会把
+            # 「9不」认成「吓」，**10 倍才对**。整行太宽放不到 10 倍（>9000 跳过），
+            # 但窄条裁剪能到 10/12 倍 —— 所以列表带上，宽度自己会筛。
+            # 2026-12-11：顺序保持原样（同分选先读到的，不能因为提速改变读数）；
+            # 提前收工只认「两个倍数同一对、间距≥2」的读全结果，间距<2 的合并
+            # 气泡读数不会提前退出，仍会走到 10 倍。
+            for s in ((last,) if last else ()) + (6, 4, 8, 10, 12, 3):
+                if s in order:
+                    continue
+                if (x2 - x1) * s > 9000:      # WinRT OCR 对大图不稳
+                    continue
+                order.append(s)
+            # 2026-12-08 窗口化实测：同一张裁剪 6 倍只认出「不」（右端），
+            # 10 倍才认出「16 / 不限」两个。旧逻辑只要见到 999 就收工，
+            # 左值永远漏读 → 夹左端时读回 None → 标定失败、整批停掉。
+            # 现在按「认全」打分：有 16~60 的左值 +2，有「不限」+2，两者都有 +1，
+            # 取最高分的那个倍数，全都不行才退回旧行为。
+            _score, vals, text, _best_s, _last_txt, _calls = _best_ocr_reading(
+                order, _one)
+            if _score > 0:
+                _SCALE[key] = _best_s
+            else:
+                # 全部倍数都没读出有效值：和旧逻辑一样，用最后一张的原文再解析
+                vals = _parse_row(_last_txt)
+                text = _last_txt
+            if len(vals) >= 2 or (vals and vals[-1] == 999):
+                break
+            if _pass == 0:
+                time.sleep(0.18)
+        return vals, text
+
+    def _scan_tight(y, x1, x2):
+        """整行读不出两个数时，在行内滑窗裁窄条放大读。
+
+        2026-12-08 实机：|hi-lo| ≤ 2 格时 BOSS 只画一个合并气泡（「59不限」），
+        整行窄条的 3~8 倍 OCR 会把「9不」认成「吓」，10 倍才认得；而整行宽
+        900px 放不到 10 倍。滑窗 300px 一条、步长 220，命中合并气泡的那条会
+        读出 [lo, hi]。返回读出的值最多的那条 (vals, text)。
+        """
+        win = 300
+        step = 220
+        best = ([], '')
+        a = x1
+        while a < x2 - 60:
+            b = min(x2, a + win)
+            v, t = _ocr_row(y, a, b)
+            if len(v) >= 2 and len(v) > len(best[0]):
+                best = (v, t)
+            if len(best[0]) == 2 or len(best[0]) > 2:
+                break
+            a += step
+        return best
+
+    def _read_blob(g):
+        """按白色把手团位置反推 [lo, hi]；量不到/不合法返回 None。
+
+        2026-12-13：不再只看轨道右端 —— 用整行白团（`_blob_values`），两把手
+        分开在任何位置都能读。OCR 整行读错（[17,18] → 「17 8」）时靠它兜底。
+        """
+        try:
+            L0 = float(g.get('L') or PSTATE.get('L') or 0)
+            b0 = float(g.get('b') or PSTATE.get('step') or 0)
+        except (TypeError, ValueError):
+            return None
+        if not (L0 and b0):
+            return None
+        y = int(g['y'])
+        _bx = _win_box(main)
+        _xl = (_bx[0] + 1) if _bx else 0
+        _xr = (_bx[2] - 1) if _bx else int(user32.GetSystemMetrics(0)) - 2
+        # 2026-12-14 实机：track_lo/track_hi 是整行白底的两端（849/1683），
+        # 比真实滑轨（L=972.5、R=1352.5）宽出一大截；拿它 ±80 去扫，会把
+        # 抽屉边缘的两块白（769-815、1741-1762）也当把手团，_blob_values
+        # 直接判「团宽不合法」→ None → 每拖一次都去重开抽屉量 UIA，单目标
+        # 246 秒还失败。只扫标定出来的真实滑轨 ±60，把手圆饼、单值/紧贴团
+        # 都在里面。
+        try:
+            _R0 = float(g.get('Rr') or 0) or (L0 + 45.0 * b0)
+        except (TypeError, ValueError):
+            _R0 = L0 + 45.0 * b0
+        x1 = max(_xl, int(L0) - 60)
+        x2 = min(_xr, int(_R0) + 60)
+        got = _blob_values(y, L0, b0, float(g.get('radius') or 17.0), x1, x2)
+        if not got:
+            return None
+        if len(got) == 1:
+            v_lo = v_hi = got[0][0]
+        else:
+            v_lo, v_hi = got[0][0], got[-1][0]
+        if v_hi >= 61:
+            v_hi = 999
+        if not (16 <= v_lo <= 60 and
+                (v_hi == 999 or (16 <= v_hi <= 60 and v_hi >= v_lo))):
+            return None
+        _say('按白团位置反推 [%r,%r]（%s）'
+             % (v_lo, v_hi, '单团' if len(got) == 1 else '两团'))
+        return v_lo, v_hi, '|blob'
+
+    def _read0(g, settle=0.2):
+        """把整行 OCR 成 [lo, hi]（hi=999 表示不限）。"""
+        time.sleep(settle)
+        if not g:
+            g = _geom()
+        if not g:
+            return None, None, ''
+        y = int(g['y'])
+        # 2026-12-08：左界从「lo 把手 -70」改成轨道左端 -20 —— 两把手贴近时
+        # lo 的位置是标定反推的（可能偏半格），气泡可能落在它左边，裁窄会漏读。
+        _bx = _win_box(main)
+        _xl = (_bx[0] + 1) if _bx else 0
+        _xr = (_bx[2] - 1) if _bx else int(user32.GetSystemMetrics(0)) - 2
+        x1 = max(_xl, int(g.get('track_lo') or (g['h_lo'] - 70)) - 20)
+        x2 = min(_xr, int(g['track_hi'] + 90))
+        # 几何本来就是贴近救急来的（src=cache/synth）→ 气泡八成压字，
+        # 先量团沿（~50ms），别浪费 2 秒等 OCR 白读。
+        if g.get('src') in ('cache', 'synth'):
+            got = _read_blob(g)
+            if got:
+                return got
+        vals, text = _ocr_row(y, x1, x2)
+        if len(vals) < 2 or (len(vals) >= 2 and vals[0] > vals[-1]):
+            # 读空或读反（[17,18] 被读成「17 8」）→ 白团位置兜底
+            got = _read_blob(g)
+            if got:
+                return got
+        if len(vals) < 2:
+            # 团量不到（不在右端窗内）—— 窄条滑窗放大兜底。
+            v2, t2 = _scan_tight(y, x1, x2)
+            if len(v2) > len(vals):
+                vals, text = v2, t2
+        if len(vals) >= 2:
+            return vals[0], vals[-1], text
+        if (len(vals) == 1 and AGE_FLOOR <= vals[0] <= 60
+                and '不限' not in (text or '')):
+            # 2026-12-13 实机：单值 [v,v] 时标签只剩一个数，没有「不限」。
+            # 只有几何也确认两把手重合（≤2.5px）才认单值 —— 24-不限 那种
+            # 「不限」漏读、lo 单数字的情况几何是分开的，照样走下面的左右复核。
+            try:
+                _hl = float(g['h_lo'])
+                _hh = float(g['h_hi'])
+            except (KeyError, TypeError, ValueError):
+                _hl = _hh = None
+            if _hl is not None and abs(_hl - _hh) <= 2.5:
+                # 2026-12-13 实机补：几何说重合不算数，必须独立复核整行白团
+                # 只有一个且宽≈2r。track_hi 被裁时 [35,60] 曾误判成 [35,35]，
+                # 不复核就把「单值成功」报出去，收尾复读立刻翻车。
+                _rad = float(g.get('radius') or 17.0)
+                _Lx = float(g.get('L') or g.get('track_lo') or 0)
+                _Rx = float(g.get('Rr') or g.get('track_hi') or 0)
+                _one = False
+                if _Lx and _Rx:
+                    _rr = _blob_span(y, int(_Lx) - 80, int(_Rx) + 80)
+                    if _rr and len(_rr) == 1:
+                        _wd = _rr[0][1] - _rr[0][0]
+                        _one = 2.0 * _rad - 8.0 <= _wd <= 2.0 * _rad + 10.0
+                if _one:
+                    _say('整行只有一个数 %d，白团也只有一个（宽≈2r）→ '
+                         '按单值 [%d,%d]' % (vals[0], vals[0], vals[0]))
+                    return int(vals[0]), int(vals[0]), text
+                _say('几何说两把手重合但白团复核不过（不是单值），'
+                     '按左右半复核走')
+        if len(vals) <= 1:
+            # 2026-12-08 实机：整行只认出一个数（或一个都没有）时，唯一数字到底
+            # 是 lo 还是 hi 不能瞎猜 —— 24-不限 那次 hi 的「不限」没认出来，
+            # 单数字 24 被当成 hi，lo 成了 None，白挂一轮。
+            # 数字气泡跟着把手走，所以按两把手中点把行切成左右两次 OCR 定侧。
+            # 2026-12-08 追加（离线裁图实验，生产同款 System.Drawing+WinRT 管线）：
+            # 左气泡「19」**只在 scale 4 认得出**，6/8/10/12 全空；右气泡「60」
+            # 所有倍数都能读。所以「整行只读到不限」时**不能跳过左右复核** ——
+            # 跳过就等于永远读不到 lo（60→17/59 连挂的根因）。
+            mid = int((float(g['h_lo']) + float(g['h_hi'])) / 2.0)
+            mid = min(max(mid, x1 + 30), x2 - 30)
+
+            def _half(a, b, tag):
+                vv, tx = _ocr_row(y, a, b)
+                return tx, vv
+
+            lt, lv = _half(x1, mid, 'L')
+            rt, rv = _half(mid, x2, 'R')
+            lnum = [v for v in lv if v != 999]
+            rnum = [v for v in rv if v != 999]
+            i_lo = lnum[-1] if lnum else None
+            # hi 端确认是「不限」的两种来源：右半读出「不限」，或整行本来就读到 999
+            i_hi = 999 if (999 in rv or (vals and vals[-1] == 999)) else (
+                rnum[0] if rnum else None)
+            _say('年龄行只读出 %r，按中点 %d 切左右复核：L=%r R=%r → [%r,%r]'
+                 % (vals, mid, lv, rv, i_lo, i_hi))
+            if i_lo is not None or i_hi is not None:
+                return i_lo, i_hi, lt + '|' + rt
+        if len(vals) == 1:
+            return None, vals[0], text
+        return None, None, text
+
+    def _read(g, settle=0.2):
+        """_read0 + 记「这次读到的白团位置签名」。
+
+        2026-12-13：产品/测试模块换完年龄会回头调 filter_ui.age_range 做回读，
+        而冻结版只认 age_geometry（两个白团），35-不限 / 单值状态下必返回 None，
+        测试模块就显示回读=UNREADABLE。这里把最后一次真读的 (y, 白团签名, lo, hi)
+        记下来；read_age() 只有在**当前像素签名一模一样**时才拿它回话 ——
+        谁动了滑杆签名就变，宁可返回 None 也不报旧值。"""
+        r = _read0(g, settle)
+        try:
+            if r and r[0] is not None and g:
+                _y = int(g['y'])
+                _L = int(g.get('L') or g.get('track_lo') or 0)
+                _R = int(g.get('Rr') or g.get('track_hi') or 0)
+                if _L and _R:
+                    _x1 = min(_L, int(g.get('track_lo') or _L)) - 80
+                    _x2 = max(_R, int(g.get('track_hi') or _R)) + 80
+                    _sg = _blob_span(_y, _x1, _x2)
+                    if _sg:
+                        _LAST_AGE.update({'y': _y, 'x1': _x1, 'x2': _x2,
+                                          'sig': tuple((int(_a0), int(_b0))
+                                                       for _a0, _b0 in _sg),
+                                          'lo': r[0], 'hi': r[1],
+                                          'ts': time.time()})
+        except Exception:
+            pass
+        return r
+
+    def _geo_from_cache(key, blob_only=False):
+        """像素几何量不到时的救急：用落盘的行几何 + 标定，量团沿/OCR 反推把手。
+
+        2026-12-08 实机：|hi-lo| 只 1~2 格时（58-不限/59-不限），BOSS 只画一个
+        合并气泡「59不限」、深橙段消失、两条白把手并成一块 —— age_geometry
+        一定返回 None。行 y 和轨道两端不会动，用落盘值裁行 OCR 读真值，
+        再按 x = a + b*v 反推把手位置。
+
+        blob_only=True：只做 5ms 的团沿测量（_geom 的快速通道），不跑 OCR。
+        只在抽屉确实开着（UIA「筛选条件」）时用；两个值读不出/不合法就返回
+        None —— 绝不猜。
+        """
+        # 2026-12-14 实机：blob_only 是 _geom/_drag 的高频快通道，绝不能碰
+        # UIA —— drawer_open / _age_label 每次都要遍历整棵可访问性树，几秒
+        # 起步；一次拖动后 _geom 轮询 5 次，单目标实测 246 秒还失败。
+        # 这里纯 BitBlt 扫 y±44：找到白团就返回，找不到就返回 None，交给
+        # 非 blob_only 慢通道（那里才做 UIA 锚行/OCR）。
+        if blob_only:
+            geo = _geo_entry(key, main)
+            if not geo:
+                return None
+            try:
+                L = float(geo['L'])
+                R = float(geo['R'])
+                b = float(geo['b'])
+                rad = float(geo.get('radius') or 17.0)
+                y0 = int(round(float(geo['y'])))
+                tl = float(geo['track_lo'])
+                th = float(geo['track_hi'])
+            except Exception:
+                return None
+            if not b or b <= 0:
+                return None
+            _bx = _win_box(main)
+            _xl = (_bx[0] + 1) if _bx else 0
+            _xr = (_bx[2] - 1) if _bx else int(user32.GetSystemMetrics(0)) - 2
+            xs1 = max(_xl, int(L) - 60)
+            xs2 = min(_xr, int(R) + 60)
+            # 2026-12-14：抽屉会因「是否应用上次的筛选条件」横条/滚动整体
+            # 平移（实测缓存 y=356，真实滑轨 y≈300，差 56px），±44 扫不到；
+            # 放宽到 ±90。宽度先过滤：白团宽必须在 [2r-6, 4r+12]，否则
+            # 下方 10px 的白点会被当成单值把手。
+            wmin = max(8.0, 2.0 * rad - 6.0)
+            wmax = 4.0 * rad + 12.0
+            for _dy in range(0, 91):
+                for yy in ((y0,) if _dy == 0 else (y0 - _dy, y0 + _dy)):
+                    if yy < 1:
+                        continue
+                    runs = _blob_span(yy, xs1, xs2)
+                    if not runs or len(runs) > 2:
+                        continue
+                    if any((r[1] - r[0]) < wmin or (r[1] - r[0]) > wmax
+                           for r in runs):
+                        continue
+                    got = _blob_values(yy, L, b, rad, xs1, xs2)
+                    if not got:
+                        continue
+                    _vs = [v for v, _cx in got]
+                    if len(_vs) == 1:
+                        if not (AGE_FLOOR <= _vs[0] <= 60):
+                            continue
+                        h_lo = h_hi = got[0][1]
+                        src = 'single'
+                    elif len(_vs) == 2:
+                        v1, v2 = _vs
+                        if v2 >= 61:
+                            v2 = 999
+                        if not (AGE_FLOOR <= v1 <= 60 and
+                                (v2 == 999 or (AGE_FLOOR <= v2 <= 60 and v2 >= v1))):
+                            continue
+                        h_lo, h_hi = got[0][1], got[1][1]
+                        src = 'cache'
+                    else:
+                        continue
+                    if yy != y0:
+                        try:
+                            _geo_save(key, {'y': float(yy), 'track_lo': tl,
+                                            'track_hi': th, 'radius': rad},
+                                      L, R, b, geo.get('wr'))
+                        except Exception:
+                            pass
+                    return {'y': float(yy), 'track_lo': tl, 'track_hi': th,
+                            'radius': rad, 'h_lo': h_lo, 'h_hi': h_hi,
+                            'src': src, 'orange': None, 'L': L, 'Rr': R, 'b': b}
+            return None
+        try:
+            if not filter_ui.drawer_open(main):
+                return None
+        except Exception:
+            return None
+        geo = _geo_entry(key, main)
+        if not geo:
+            return None
+        try:
+            y = int(round(float(geo['y'])))
+            tl = float(geo['track_lo'])
+            th = float(geo['track_hi'])
+            L = float(geo['L'])
+            R = float(geo['R'])
+            b = float(geo['b'])
+        except Exception:
+            return None
+        if not b or b <= 0:
+            return None
+        _bx = _win_box(main)
+        _xl = (_bx[0] + 1) if _bx else 0
+        _xr = (_bx[2] - 1) if _bx else int(user32.GetSystemMetrics(0)) - 2
+        x1 = max(_xl, int(tl) - 20)
+        x2 = min(_xr, int(th) + 90)
+        # 2026-12-13 实机：抽屉内容会因为「是否应用上次的筛选条件」横条或滚动
+        # 整体上下平移（实测 348→280，差 68px）。缓存 key 不含滚动/横条，落盘
+        # 的 y 一失效就全挂。先用 UIA「年龄」标签矩形重新锚定 —— 标签中心就是
+        # 滑轨那一行（实测 (268+292)//2=280，与像素行 1:1）。
+        _anchored = False
+        try:
+            _lr = filter_ui._age_label(main)
+        except Exception:
+            _lr = None
+        if _lr:
+            try:
+                _y2 = int((int(_lr[1]) + int(_lr[3])) // 2)
+            except Exception:
+                _y2 = None
+            if _y2 and abs(_y2 - y) >= 3 and _row_track_ok(_y2, tl, th):
+                _say('落盘行 y=%d 失效（抽屉被横条/滚动平移），按 UIA「年龄」'
+                     '标签锚到 y=%d' % (y, _y2))
+                y = _y2
+                _anchored = True
+        if not _row_track_ok(y, tl, th):
+            _y3 = _row_y_near(y, tl, th, float(geo.get('radius') or 17.0),
+                              _xl, _xr)
+            if _y3 is not None and _y3 != y:
+                _say('落盘行 y=%d 处量不到滑轨，按把手团在 %+d px 处找回 y=%d'
+                     % (y, _y3 - y, _y3))
+                y = _y3
+                _anchored = True
+            if not _row_track_ok(y, tl, th):
+                _say('落盘行 y=%d 处量不到滑轨（滚动后锚点失效），不拿缓存硬读' % y)
+                return None
+        if _anchored:
+            # 把新行 y 写回落盘（key 不变），下次直接命中，不再每次搜。
+            try:
+                _geo_save(key, {'y': float(y), 'track_lo': tl,
+                                'track_hi': th,
+                                'radius': float(geo.get('radius') or 17.0)},
+                          L, R, b, geo.get('wr'))
+            except Exception:
+                pass
+        # 2026-12-13 实机：整行白团直接反推几何。单值（两把手重合，一个宽
+        # ≈2r 的团）、正常两端（两个团）、紧贴（一个更宽的团）三类都覆盖。
+        # OCR 只做最终复核 —— 小字号整行读错（[17,18]→「17 8」）不再让几何层
+        # 失明（旧代码在这里返回 None，直接把整轮卡进「抽屉打不开」）。
+        _rad = float(geo.get('radius') or 17.0)
+        # 扫描窗不能用缓存的 track_lo/track_hi —— 它们比真实滑轨宽出一大截，
+        # 2026-12-14 实机把抽屉边缘的两块白也扫进来，_blob_values 判非法直接
+        # None。只用标定 L/R ±60，两端把手（含「不限」）都收得全。
+        _sx1 = max(_xl, int(L) - 60)
+        _sx2 = min(_xr, int(R) + 60)
+        _bv = _blob_values(y, L, b, _rad, _sx1, _sx2)
+        if _bv:
+            _vs = [v for v, _cx in _bv]
+            if len(_vs) == 1 and AGE_FLOOR <= _vs[0] <= 60:
+                g = {'y': float(y), 'track_lo': tl, 'track_hi': th,
+                     'radius': _rad, 'h_lo': _bv[0][1],
+                     'h_hi': _bv[0][1], 'src': 'single', 'orange': None,
+                     'L': L, 'Rr': R, 'b': b}
+                _say('滑杆是单值状态（一个白团中心 %.1f → %r），按两把手重合处理'
+                     % (_bv[0][1], _vs[0]))
+                return g
+            if len(_vs) == 2:
+                _v1, _v2 = _vs
+                if _v2 >= 61:
+                    _v2 = 999
+                if (AGE_FLOOR <= _v1 <= 60 and (_v2 == 999 or
+                        (AGE_FLOOR <= _v2 <= 60 and _v2 >= _v1))):
+                    g = {'y': float(y), 'track_lo': tl, 'track_hi': th,
+                         'radius': _rad, 'h_lo': _bv[0][1],
+                         'h_hi': _bv[1][1], 'src': 'cache', 'orange': None,
+                         'L': L, 'Rr': R, 'b': b}
+                    _say('按白团位置反推 [%r,%r]（%.1f/%.1f）'
+                         % (_v1, _v2, _bv[0][1], _bv[1][1]))
+                    return g
+        # 2026-12-08：两把手叠团时气泡互相压字（「60不限」里 0 和 不 叠死），
+        # 任何倍数都认不出，还可能被误读成 [60,60]。**先量白色把手团**
+        # （左沿+radius=h_lo、右沿-radius=h_hi，实测 ±1px）—— 又准又快，
+        # 量不到（团不在右端窗内）才去 OCR。
+        a0 = L - 16.0 * b
+        edges = _blob_handle_edges(y, th, float(geo.get('radius') or 17.0))
+        if edges:
+            hl, hh = edges
+            b_lo = int(round((hl - a0) / b))
+            b_hi = int(round((hh - a0) / b))
+            if b_hi >= 61:
+                b_hi = 999
+            if 16 <= b_lo <= 60 and (b_hi == 999 or
+                                     (16 <= b_hi <= 60 and b_hi >= b_lo)):
+                g = {'y': float(y), 'track_lo': tl, 'track_hi': th,
+                     'radius': float(geo.get('radius') or 17.0),
+                     'h_lo': a0 + b_lo * b,
+                     'h_hi': R if b_hi == 999 else a0 + b_hi * b,
+                     'src': 'cache', 'orange': None,
+                     'L': L, 'Rr': R, 'b': b}
+                _say('像素几何量不到（把手贴近/橙段消失），按把手团沿 %.1f/%.1f '
+                     '反推 [%r,%r]' % (hl, hh, b_lo, b_hi))
+                return g
+        if blob_only:
+            return None
+        vals, _text = _ocr_row(y, x1, x2)
+        if len(vals) < 2:
+            # 气泡认不出、团也量不到（团不在右端窗内）—— 窄条滑窗放大兜底。
+            v2, _t2 = _scan_tight(y, x1, x2)
+            if len(v2) > len(vals):
+                vals = v2
+        if len(vals) < 2:
+            # 单值兜底：OCR 只读出一个数时，用「单团宽度≈2r 且中心落在
+            # x=a+b*v」交叉验证。24-不限 那种「不限」漏读是两个团，中心/宽度
+            # 都对不上，不会误判成单值。
+            _rad0 = float(geo.get('radius') or 17.0)
+            if len(vals) == 1 and AGE_FLOOR <= vals[0] <= 60:
+                _v = int(vals[0])
+                _cx = L + (_v - 16.0) * b
+                _r2 = _blob_span(y, max(_xl, int(min(L, tl)) - 80),
+                                 min(_xr, int(max(R, th)) + 80))
+                if (_r2 and len(_r2) == 1
+                        and 2.0 * _rad0 - 6.0 <= (_r2[0][1] - _r2[0][0])
+                        <= 2.0 * _rad0 + 8.0
+                        and abs(((_r2[0][0] + _r2[0][1]) / 2.0) - _cx)
+                        <= 2.5 * b):
+                    g = {'y': float(y), 'track_lo': tl, 'track_hi': th,
+                         'radius': _rad0, 'h_lo': _cx, 'h_hi': _cx,
+                         'src': 'single', 'orange': None,
+                         'L': L, 'Rr': R, 'b': b}
+                    _say('OCR 只读出 %d，单团中心与 x=%d 吻合 → 按单值 [%d,%d]'
+                         % (_v, int(round(_cx)), _v, _v))
+                    return g
+            return None
+        v_lo, v_hi = vals[0], vals[-1]
+        if v_lo == 999 or not (AGE_FLOOR <= v_lo <= 60):
+            return None
+        if v_hi != 999 and not (AGE_FLOOR <= v_hi <= 60 and v_hi >= v_lo):
+            return None
+        a = L - 16.0 * b
+        g = {'y': float(y), 'track_lo': tl, 'track_hi': th,
+             'radius': float(geo.get('radius') or 17.0),
+             'h_lo': a + float(v_lo) * b,
+             'h_hi': R if v_hi == 999 else a + float(v_hi) * b,
+             'src': 'cache', 'orange': None,
+             # 标定也带上：本次进程还没标定时，_read 的团沿反推要用它换算岁数
+             'L': L, 'Rr': R, 'b': b}
+        _say('像素几何量不到（把手贴近/橙段消失），用落盘行几何 + OCR %r 反推 '
+             'lo %.1f / hi %.1f' % (vals, g['h_lo'], g['h_hi']))
+        return g
+
+    def _probe():
+        """给 _ensure_drawer 用：冻结的 age_geometry 认不出单值（要两个白团），
+        但同一份像素/OCR 几何能认。只要 _geo_from_cache 能量到，抽屉就是开着
+        且滑杆在，别白等三轮再报「抽屉打不开」。"""
+        try:
+            return bool(_geo_from_cache(key, blob_only=True)
+                        or _geo_from_cache(key))
+        except Exception:
+            return False
+
+    def _click(x, y):
+        """在轨道上点一下。BOSS 会让「离点击点最近的把手」跳过去，
+        而且没有最小距离 —— 2026-12-06 实测这是唯一能细调的原语
+        （滚轮和方向键都是 0.0 像素）。"""
+        if not _fg():
+            _fail('客户端不在前台，真实点击不敢做')
+        _guard_point(x, y, '点轨道')
+        pt = wintypes.POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        saved = (pt.x, pt.y)
+        user32.SetCursorPos(int(x), int(y))
+        time.sleep(0.15)
+        user32.mouse_event(2, 0, 0, 0, 0)          # LEFTDOWN
+        time.sleep(0.08)
+        user32.mouse_event(4, 0, 0, 0, 0)          # LEFTUP
+        time.sleep(0.25)
+        user32.SetCursorPos(saved[0], saved[1])
+        time.sleep(0.1)
+        MOVES.append({'click': round(float(x), 1), 'y': int(y)})
+        for _ in range(5):
+            time.sleep(0.1)
+            g = _geom()
+            if g:
+                break
+        return g or _geom()
+
+    def _land_pos(g0, which, x):
+        """拖/点之后像素几何量不到（两把手贴近、橙段消失）时，按原语落点推。
+
+        拖动落点 = 指针目标 ± 半格（补偿已含在 goal 里），误差远小于把手
+        半径（17px），按落点按下一次还能抓住把手；行 y / 轨道两端沿用 g0。
+        读数永远以 OCR 真值为准 —— 推错的话修正轮会把值拉回来。
+        """
+        gg = dict(g0)
+        gg[('h_lo' if which == 'lo' else 'h_hi')] = float(x)
+        gg['src'] = 'synth'
+        return gg
+
+    def _quick_side(g, which):
+        """只用白团位置快速读某一端（约 5ms）。读不全/不合法返回 None。
+
+        2026-12-14 提速：`_set_handle` 每次动手前都要 OCR 确认「是不是已经
+        等于目标」，一次 1~2 秒。白团位置本来就和移动/标定同源，先读它：
+        明确不等于目标就一定不用拖，直接跳过 OCR；只有「可能相等」才走
+        完整 `_read` 复核。最终验收仍然只认 OCR/白团合并后的精确相等。
+        """
+        try:
+            L0 = float(g.get('L') or 0)
+            b0 = float(g.get('b') or 0)
+            if not (L0 and b0):
+                return None
+            y = int(g['y'])
+            bx = _win_box(main)
+            xl = (bx[0] + 1) if bx else 0
+            xr = (bx[2] - 1) if bx else int(user32.GetSystemMetrics(0)) - 2
+            x1 = max(xl, int(min(L0, g.get('track_lo') or L0)) - 80)
+            x2 = min(xr, int(max(float(g.get('Rr') or L0),
+                                 float(g.get('track_hi') or 0))) + 80)
+            got = _blob_values(y, L0, b0, float(g.get('radius') or 17.0), x1, x2)
+            # 只有两个团/一个被拆开的宽团才可信；单个窄团可能只是丢了一个
+            # 把手，不能拿它冒充两端。
+            if not got or len(got) < 2:
+                return None
+            v = got[0][0] if which == 'lo' else got[-1][0]
+            if v >= 61:
+                v = 999
+            return int(v)
+        except Exception:
+            return None
+
+    def _set_handle(which, target_x, g, expect_move=True, want=None, grab=True):
+        """把某端弄到 target_x，返回新几何。
+
+        2026-12-06 之前这里只有「拖」一条路，实测撞了三条硬规律（见模块顶部
+        MIN_DRAG / BIAS_STEPS 注释）：
+          * 拖动有最小距离（12px 快拖慢拖都 0.0，60px 才动）；
+          * 落点 = ceil(请求)，把手吸附到整数岁格子 —— 请求要落在 (V-1, V]；
+          * 滚轮和方向键全废，只有「点轨道」能细调，而且点把手身上是死区。
+        所以现在按 _plan_move 选原语：够长就拖，不够长就两段式（退一段再拖到位），
+        两段式排不上才点轨道。请求统一往左预补偿半格。
+
+        expect_move=False 只给「夹端」用：夹端本来就指望把手撞到端点后不动，
+        那时候「没动」是成功信号，不是故障。
+        """
+        # 换显示器/改缩放时窗口像素会整体变，旧坐标不能再用
+        try:
+            dpi_now = int(user32.GetDpiForWindow(main))
+        except Exception:
+            dpi_now = 0
+        if dpi_now and dpi_now != PSTATE.get('dpi'):
+            if PSTATE.get('dpi'):
+                _say('DPI %s→%s 变了，按新窗口重量几何' % (PSTATE['dpi'], dpi_now))
+                g = _geom() or g
+            PSTATE['dpi'] = dpi_now
+        bias = float(PSTATE.get('bias') or 0.0)
+        step = PSTATE.get('step')
+        # 2026-12-07 实机（2560x1600@150%，lo 16..37 逐格扫）：目标值已经等于
+        # 当前值时**别拖** —— 12px 的拖动会被 BOSS 整个吃掉，然后「没动」被
+        # 判成故障（恢复原区间 16-不限 就是这么炸的）。读一次确认，相等直接返回。
+        if want is not None:
+            _q = _quick_side(g, which)
+            # 白团明确不等于目标 → 这次一定要动，省掉 1~2 秒 OCR 预读。
+            # 只有可能已经相等时才做完整读回复核（相等就不动，避免死区拖动）。
+            if _q is None or _q == int(want):
+                try:
+                    _vl, _vh, _vt = _read(g, settle=0.12)
+                    _cur = _vl if which == 'lo' else _vh
+                    if _cur is not None and _cur == want:
+                        _say('%s 端已经是 %s，不用拖' % (which, want))
+                        return g
+                except Exception:
+                    pass
+        for _attempt in (0, 1):
+            lo0, hi0 = float(g['h_lo']), float(g['h_hi'])
+            h0 = lo0 if which == 'lo' else hi0
+            other0 = hi0 if which == 'lo' else lo0
+            want_move = abs(float(target_x) - h0)
+            # 2026-12-08 实机：落点固定比指针多 11~18px（抓取偏移），端点夹死除外。
+            # 只补这一处，方向、把手都不再另加补偿（旧的「lo 往左多补一格」已删）。
+            b_use = bias
+            if grab:
+                # 2026-12-08 实机：lo/hi 抓取偏移不同（lo≈+0.7 格、hi≈0），
+                # 总补偿分开给；端点夹死用 grab=False 只留半格。
+                b_use = bias + float(PSTATE.get(
+                    'grab_lo' if which == 'lo' else 'grab_hi') or 0.0)
+            # 第二次重试不许再用点轨道（上次就是点歪了）
+            # 2026-12-14 实机（24-25 两段式失败）：越界判断必须用**标定滑轨**
+            # L/R，不能用抽屉行白底 track_lo/track_hi（实测 849/1683，比真实
+            # 轨道 972.5/1352.5 宽出一大截）。否则两段式的反向腿被放行到
+            # x=945.5（轨道左侧），净位移 0，lo 永远卡在 23。
+            # 同时「hi 在不限」判断也才对得上（hi=1352.5 vs R=1352.5）。
+            _tl = g.get('L') if g.get('L') is not None else g.get('track_lo')
+            _th = g.get('Rr') if g.get('Rr') is not None else g.get('track_hi')
+            plan = _plan_move(which, h0, other0, target_x, b_use,
+                              allow_click=(_attempt == 0),
+                              track_lo=_tl,
+                              track_hi=_th,
+                              step=step)
+            if not plan:
+                return g
+            g2 = g
+            for kind, x in plan:
+                if kind == 'click':
+                    g2 = _click(x, g2['y'])
+                else:
+                    cur = float(g2['h_lo'] if which == 'lo' else g2['h_hi'])
+                    g2 = _drag(cur, x, g2['y'])
+                if not g2:
+                    # 两把手贴近时像素法一定量不到（橙段消失/白条并条），
+                    # 按落点推一个；下一轮 _read 会用 OCR 真值校验。
+                    g2 = _land_pos(g, which, x)
+            lo1, hi1 = float(g2['h_lo']), float(g2['h_hi'])
+            self_now = lo1 if which == 'lo' else hi1
+            self_moved = abs(self_now - h0)
+            other_now = hi1 if which == 'lo' else lo1
+            other_moved = abs(other_now - other0)
+            if g2.get('src') == 'synth' and want is not None:
+                # 落点是按请求推的、不是量到的：必须用 OCR 真值复核，
+                # 读数缺失或对不上就交回读回修正，不拿推算坐标当「动过」。
+                _vl, _vh, _vt = _read(g2, settle=0.1)
+                _rv = _vl if which == 'lo' else _vh
+                if _rv is None or int(round(float(_rv))) != int(round(float(want))):
+                    _say('%s 端落点按推算出，复核读到 %r（目标 %r）→ 不当成功'
+                         % (which, _rv, want))
+                    return g2
+            need = max(MOVE_JITTER, MOVE_RATIO * want_move)
+            if not _moved_enough(want_move, self_moved):
+                # 目标端基本没动：先怀疑被别的窗口挡住/失焦
+                if not _hit_ok(h0, g2['y']):
+                    _say('把手那块被别的窗口挡住（要动 %.0f 像素只动了 %.1f），'
+                         '抢前台重试' % (want_move, self_moved))
+                    if _fg() and _hit_ok(h0, g2['y']):
+                        _cx = float(g2['h_lo'] if which == 'lo'
+                                    else g2['h_hi']) - bias
+                        g2 = _click(_cx, g2['y'])
+                        if not g2:
+                            g2 = _land_pos(g, which, _cx)
+                        lo1, hi1 = float(g2['h_lo']), float(g2['h_hi'])
+                        self_now = lo1 if which == 'lo' else hi1
+                        self_moved = abs(self_now - h0)
+                        other_now = hi1 if which == 'lo' else lo1
+                        other_moved = abs(other_now - other0)
+                if not _moved_enough(want_move, self_moved):
+                    if not expect_move:
+                        # 夹端：撞到端点不动就是我们要的
+                        return g2
+                    # 2026-12-08 实机：两段式「先退再进」在格子量化下净位移可能是 0
+                    # （hi 42→41 实测：退 6 格、进 7 格，又回到 42）。这不是把手
+                    # 卡死，上层读回会按 0.4 格小步修正 —— 静默返回让修正轮干活，
+                    # 别在这里判死。真卡死时修正轮跑完会报「设不到 X」。
+                    if sum(1 for k, _ in plan if k == 'drag') >= 2:
+                        _say('两段式一退一进净位移 %.1f（量化抵消），交给读回修正'
+                             % self_moved)
+                        return g2
+                    # 走到这儿就是真不动。**绝不能静默 return g2** ——
+                    # 静默 return 就是 23:13 那次四轮白拖的根因。
+                    _fail('滑杆不动：要动 %.0f 像素、%s 端只动了 %.1f 像素'
+                          '（lo %.1f→%.1f hi %.1f→%.1f；原语 %s）。可能是：客户端被挡/'
+                          '失焦、点轨道没命中、这一端已经顶到端点、或者请求距离小于最小'
+                          '拖动距离 %.0f。宁可失败也不瞎设'
+                          % (want_move, which, self_moved, lo0, lo1, hi0, hi1,
+                             '+'.join(k for k, _ in plan), MIN_DRAG))
+            # 抓错把手：另一端被弄走了、目标端反而没动 → 放回去再换原语重来
+            if not (other_moved > MOVE_JITTER and self_moved < need):
+                return g2
+            _say('动错把手了（要动 %s 却动了另一端：lo %.0f→%.0f hi %.0f→%.0f），'
+                 '先放回去再换原语重来' % (which, lo0, lo1, hi0, hi1))
+            g3 = _drag(other_now, other0, g2['y'])
+            if not g3:
+                g3 = _land_pos(g2, ('hi' if which == 'lo' else 'lo'), other0)
+            g = g3
+        return g
+
+    # ---------------------------------------------------------------- 主流程
+    # 2026-12-08：缓存键提前算 —— 像素几何量不到（两把手贴近，见 _GEO 注释）
+    # 时，_geom 要用它查落盘的行几何。键和标定/几何缓存共用。
+    try:
+        PSTATE['dpi'] = int(user32.GetDpiForWindow(main))
+    except Exception:
+        pass
+    _wr = wintypes.RECT()
+    try:
+        user32.GetWindowRect(main, ctypes.byref(_wr))
+    except Exception:
+        pass
+    # 2026-12-07：key 里加**客户端版本戳**（exe 大小+改时间）。原来只有
+    # 屏幕/DPI/窗口桶，BOSS 改版（16~46 三十格 → 16~60 四十五格）后桶没变，
+    # 会继续复用旧斜率，年龄系统性偏大。
+    key = (int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1)),
+           PSTATE.get('dpi'), (_wr.right - _wr.left) // 16,
+           (_wr.bottom - _wr.top) // 16, _boss_stamp())
+    g = _geom()
+    if not g:
+        if not _ensure_drawer(main, say=_say, probe=_probe):
+            _fail('抽屉打不开')
+        time.sleep(0.5)
+        g = _geom()
+    if not g:
+        _fail('量不到滑杆几何')
+    _say('窗口 %dx%d，DPI %s' % (user32.GetSystemMetrics(0),
+                                 user32.GetSystemMetrics(1),
+                                 PSTATE['dpi']))
+
+    # 2026-12-06 23:5x 实测：ZCode 自己的窗口盖在 BOSS 上时，年龄那一行 OCR 读到
+    # 空串 —— 几何照样量得到（UIA 不受遮挡影响），但那一行像素是别人的。
+    # 旧代码只会报「弹层被别的窗口挡着」然后整批停掉，**从不先把 BOSS 抢到前台**。
+    if not _fg():
+        _say('BOSS 不在前台，先抢到前台再读年龄行')
+    for _tag, _px in (('lo', g['h_lo']), ('hi', g['h_hi'])):
+        if not _hit_ok(_px, g['y']):
+            _say('年龄行 %s 把手 (%.0f,%s) 被别的窗口占着，抢前台后重量几何'
+                 % (_tag, _px, g['y']))
+            _fg()
+            time.sleep(0.4)
+            g = _geom() or g
+            break
+
+    # 读不到数就别动把手：整行 OCR 空/乱码说明弹层被别的窗口挡着
+    # （12-01 实测：操作者的「请选择专业」窗口压在年龄行上，旧逻辑照样拖把手，
+    #   右端停在 1643.5 读到 52 被当成「不限」，标定和后面每一步都跟着错）
+    _p_lo, _p_hi, _p_txt = _read(g, settle=0.15)
+    if _p_lo is None and _p_hi is None:
+        time.sleep(0.35)
+        _p_lo, _p_hi, _p_txt = _read(g, settle=0.15)
+    if _p_lo is None and _p_hi is None:
+        _occ = '（年龄行被别的窗口挡着：%s）' % (
+            '是' if not _hit_ok(g['h_lo'], g['y']) or not _hit_ok(g['h_hi'], g['y'])
+            else '否')
+        _fail('年龄那一行 OCR 读不到（%r）%s——弹层被别的窗口挡着或页面没刷新好，'
+              '先不动把手' % (_p_txt[:40], _occ))
+
+    # 2026-12-13：当前读数已经是目标值时直接收工。单值 [v,v] 重设一遍要拖
+    # ~100 秒，而「已经是 35」时再拖只会引入新的不确定。只认精确相等 ——
+    # 读不到 / 读残（None）永远不算命中。
+    _want_hi_cmp0 = 999 if unlimited else want_hi
+    if _p_lo == want_lo and _p_hi == _want_hi_cmp0:
+        _say('当前已经是 %d-%s，滑杆不动'
+             % (want_lo, '不限' if unlimited else want_hi))
+        _dump('ok', '已是目标', {'got': [_p_lo, _p_hi],
+                                 'want': [want_lo, _want_hi_cmp0]})
+        return (want_lo, '不限' if unlimited else want_hi)
+
+    _b_dpi = _b_dpi_for(PSTATE.get('dpi'))
+    cached = _CALIB.get(key)
+    if not cached:
+        # 2026-12-08：新进程先试**落盘标定**（同 key = 同屏/DPI/窗口尺寸档/客户端
+        # 版本戳，且窗口位置校验过）。以前每次重启/扫描块都要重新夹端标定，
+        # 实测 50~230 秒；落盘这份就是上次标定成功后写的，等价可复用。
+        _e = _geo_entry(key, main)
+        if _e and _e.get('L') and _e.get('R') and _e.get('b'):
+            cached = (float(_e['L']), float(_e['R']), float(_e['b']))
+    if cached:
+        if not _calib_sane(cached[0], cached[1], cached[2],
+                           PSTATE.get('dpi')):
+            _CALIB.pop(key, None)
+            _say('缓存标定 %r 体检不过（本版推算 %.2f px/岁、两端宽 %.1f），'
+                 '丢掉重标' % (cached, _b_dpi_for(PSTATE.get('dpi')),
+                              (float(cached[1]) - float(cached[0])) / AGE_STEPS
+                              if len(cached) > 1 else 0.0))
+            cached = None
+    if cached:
+        L, R, b = cached
+        a = L - 16.0 * b
+        _say('复用本窗口标定：%.2f px/岁（%.0f~%.0f）' % (b, L, R))
+    else:
+        # 本屏 DPI 推算的斜率（16~60 每岁宽度按 DPI 线性缩放：96->8.44，144->12.67）
+        _b_dpi = _b_dpi_for(PSTATE.get('dpi'))
+
+        # 1) 两端夹死：一步一步往端点拖，把手不动了就是端（1K/2K 都适用）
+        def _clamp(which, g):
+            for _round in range(3):
+                _fg()
+                time.sleep(0.3)
+                g = _geom() or g
+                for _ in range(8):
+                    h = g['h_lo'] if which == 'lo' else g['h_hi']
+                    tgt = h - 80 if which == 'lo' else h + 80
+                    # expect_move=False：夹端就是指望它撞到端点后不动
+                    g2 = _set_handle(which, tgt, g, expect_move=False, grab=False)
+                    if not g2:
+                        _fail('夹%s端时几何丢了' % which)
+                    h2 = g2['h_lo'] if which == 'lo' else g2['h_hi']
+                    g = g2
+                    if abs(h2 - h) < 1.5:
+                        break
+                # 不动了还得看数值对不对：左端必须 16，右端必须「不限」。
+                # 12-01 实测：右端夹到 1643.5 读到的是 52（窗口被挡，把手没走），
+                # 旧逻辑把它当右端点，斜率全靠单点凑，后面设 lo 一路读空。
+                v_lo, v_hi, _t = _read(g, settle=0.2)
+                got = v_lo if which == 'lo' else v_hi
+                ok_end = (got == 16) if which == 'lo' else (got == 999)
+                if ok_end:
+                    break
+                _say('%s端停在 %.1f 但读到 %r，不像端点（被挡/失焦？）重来一次'
+                     % ('左' if which == 'lo' else '右',
+                        g['h_lo'] if which == 'lo' else g['h_hi'], got))
+            else:
+                # 2026-12-06 实测教训：三轮都没夹到端点时，旧代码打一句
+                # 「左端读到的不是 16（28），按 16 处理」就拿错的 L 继续算斜率 ——
+                # 斜率从 12.667 变成 9.30，后面每一个目标点全错，最后报「滑杆不动」。
+                # **端点不对就没有斜率，必须停。**
+                _fail('%s端三轮都没夹到端点（停在 %.1f，读到 %r）—— 没有端点就没有斜率，'
+                      '整批停掉。可能是客户端被别的窗口挡着、或者滑杆被打回了别的状态。'
+                      % ('左' if which == 'lo' else '右',
+                         g['h_lo'] if which == 'lo' else g['h_hi'], got))
+            return g
+
+        g = _clamp('lo', g)
+        L = float(g['h_lo'])
+        g = _clamp('hi', g)
+        R = float(g['h_hi'])
+        lo_now, hi_now, txt = _read(g)
+        _say('两端：左 %.1f（读到 %s）右 %.1f（读到 %s）'
+             % (L, lo_now, R, '不限' if hi_now == 999 else hi_now))
+        if lo_now is None:
+            time.sleep(0.35)
+            lo_now, _h2, _t2 = _read(g)
+        if lo_now is None:
+            _fail('左端夹到最左但整行 OCR 读不到——不拿 16 硬套')
+        if lo_now != 16:
+            _fail('左端夹到 %.1f 但读到 %r 不是 16 —— 不拿错的端点算斜率' % (L, lo_now))
+        if hi_now is None:
+            time.sleep(0.35)
+            _l2, hi_now, txt = _read(g)
+            if hi_now is None:
+                _fail('右端夹到最右但整行 OCR 读不到（中途被挡？）——不猜「不限」')
+            _say('右端第二次读到了：%s'
+                 % ('不限' if hi_now == 999 else hi_now))
+        if hi_now != 999:
+            # 右端没走到「不限」：L 已经验过是对的，右端点按 DPI 推算补
+            R_dpi = L + 45.0 * _b_dpi
+            _say('右端只到 %.1f（读到 %d，不是不限），右端点按 DPI %.0f 推算 %.1f'
+                 % (R, hi_now, PSTATE.get('dpi') or 96, R_dpi))
+            R = R_dpi
+
+        # 2) 斜率：先一个点算，偏了再补第二个点
+        pts = []
+        g = _set_handle('hi', R - 120, g)
+        _lo, v, _t = _read(g, settle=0.25)
+        if v and v != 999 and v > 16:
+            pts.append((float(g['h_hi']), float(v)))
+            _say('标定：x=%.1f → %d 岁' % (g['h_hi'], v))
+        b1 = (g['h_hi'] - L) / (v - 16.0) if pts else None
+        if b1 is None or not (4.0 <= b1 <= 16.0):
+            g = _set_handle('hi', R - 60, g)
+            _lo2, v2, _t2 = _read(g, settle=0.25)
+            if v2 and v2 != 999 and v2 != v:
+                pts.append((float(g['h_hi']), float(v2)))
+                _say('标定：x=%.1f → %d 岁' % (g['h_hi'], v2))
+        b = None
+        if len(pts) >= 2:
+            # 最小二乘 x = a + b*v
+            n = float(len(pts))
+            sx = sum(p[0] for p in pts)
+            sv = sum(p[1] for p in pts)
+            sxx = sum(p[0] * p[0] for p in pts)
+            sxv = sum(p[0] * p[1] for p in pts)
+            den = n * sxx - sx * sx
+            if abs(den) > 1e-6:
+                b = (n * sxv - sx * sv) / den
+        elif len(pts) == 1:
+            b = b1
+        if b is None or not (4.0 <= b <= 16.0):
+            # 兜底：16~60 再加一个「不限」= 45 格
+            b = (R - L) / 45.0
+            _say('斜率没量准，按 16~60+不限 45 格估：%.2f px/岁' % b)
+        elif abs(b - _b_dpi) > 0.12 * _b_dpi:
+            b_end = (R - L) / 45.0
+            _say('两点斜率 %.2f 和 DPI 推算 %.2f 差 %.0f%%，改用两端 %.2f'
+                 % (b, _b_dpi, abs(b - _b_dpi) / _b_dpi * 100.0, b_end))
+            b = b_end
+        a = L - 16.0 * b
+        _CALIB[key] = (L, R, b)
+    # 2026-12-08：行几何 + 标定落盘 —— 下次进程（或重启后）遇到两把手贴近
+    # 量不到像素时，靠这份行几何裁行 OCR 反推把手（见 _GEO / _geo_from_cache）。
+    _wr2 = wintypes.RECT()
+    try:
+        user32.GetWindowRect(int(main), ctypes.byref(_wr2))
+        _wr_now = (_wr2.left, _wr2.top, _wr2.right, _wr2.bottom)
+    except Exception:
+        _wr_now = None
+    _geo_save(key, g, L, R, b, wr=_wr_now)
+    _say('斜率 %.3f px/岁，16 岁在 x=%.1f' % (b, a))
+    # 2026-12-08 实测：落点 = round(起点 + 位移 + 抓取偏移)；lo 端偏移 0.7 格、
+    # hi 端 0 格，补偿分开算。修正步长 0.4 格（1.25 格实测过冲，别用）。
+    PSTATE['bias'] = BIAS_STEPS * b
+    PSTATE['grab_lo'] = GRAB_LO_STEPS * b
+    PSTATE['grab_hi'] = GRAB_HI_STEPS * b
+    PSTATE['step'] = b
+    # 2026-12-08：_read 的把手团反推（气泡压字认不出时）要 L 和 R。
+    PSTATE['L'] = L
+    PSTATE['R'] = R
+    _say('落点 = round(请求)，补偿 lo %.2f 格 / hi %.2f 格（修正步长 %.2f 格）'
+         % (BIAS_STEPS + GRAB_LO_STEPS, BIAS_STEPS + GRAB_HI_STEPS,
+            CORRECT_STEP))
+
+    def _x_of(v):
+        return a + float(v) * b
+
+    def _to_max(g):
+        # 2026-12-08：hi 已贴近右端（[60,60]/[58,60] 叠团贴边）时离最大只有
+        # 十几像素：单拖落进 <55px 的死区，两段式的回退段又被 lo 挡住。目标
+        # 取当前把手 +70px（一定越过死区、越过轨道端点），浏览器会把把手夹在
+        # 「不限」。hi 真在 999 时上层已经提前返回，走不到这里。
+        try:
+            h = float(g['h_hi'])
+        except Exception:
+            h = float(R)
+        return max(float(R) + 24.0, h + 70.0)
+
+    # 3) 设两端。默认先 hi 后 lo；但**目标 hi 低于当前 lo** 时（例如从 52-不限
+    #    设 26-41，或 hi 全扫的 16-17），先设 hi 会被「不许越过另一端」夹在
+    #    lo 上 —— 修正轮每轮都被夹回同一个落点，永远收敛不了。这种情况先设
+    #    lo 给 hi 腾地方，再设 hi。
+    #    2026-12-08 实机补：不限也必须先设 hi —— 否则 hi 还停在 41、lo 却要设
+    #    57~60（下限越过上限），浏览器会把整条滑杆打回 16-不限（两把手同时到
+    #    两端）。之前 60/58 连挂两次就是这么来的。
+    #
+    #    2026-12-13 实机（Chromium 新窗口架构）：单值 [v,v] 是特例。鼠标原语
+    #    实测规律（3 组以上重复验证）：
+    #    ① 「不限」把手中心在 R；从它长拖到 R+40 会把 hi 夹到「不限」；
+    #    ② 拖动落点 ≈ 指针所在格（±1 格），点击落点 ≈ 指针格 +1 格；
+    #    ③ 把手中心 7~20px 内的点击全死；<55px 的拖动被吞；
+    #    ④ 1~2 格微调只有「摆拖」（先越过再回到目标）能生效；
+    #    ⑤ 拖过另一端不会重置，只会交换 lo/hi 角色（实测 [17,40] 拖到 60 → [40,60]）。
+    #    所以单值用「端点长拖 + 摆拖」，**不再用像素几何当拖动起点** —— 几何
+    #    一旦是假的（单团误判/缓存行偏移），mousedown 会抓到 lo 或空处，实测把
+    #    [35,35] 拖成 [32,39]。lo/hi 分两段设，每次都以 OCR 读回为准收敛。
+    def _set_single(v, g):
+        _say('单值 %d：hi 顶「不限」→ 摆拖设 lo → 从「不限」拖 hi' % v)
+
+        def _rd(settle=0.2):
+            _l, _h, _t = _read(g, settle=settle)
+            return _l, _h
+
+        def _swing(x0, xvia, xend, y):
+            """长路径拖动：先到 xvia 再回到 xend（总位移大，落点按最后一格算）。"""
+            if not _fg():
+                _fail('客户端不在前台，真实拖动不敢做')
+            _guard_point(x0, y, '摆拖滑杆')
+            pt = wintypes.POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            saved = (pt.x, pt.y)
+            user32.SetCursorPos(int(x0), int(y))
+            time.sleep(0.12)
+            user32.mouse_event(2, 0, 0, 0, 0)
+            time.sleep(0.08)
+            for _a, _b2 in ((x0, xvia), (xvia, xend)):
+                _n = max(12, int(abs(_b2 - _a) / 6.0) + 1)
+                for _i2 in range(1, _n + 1):
+                    user32.SetCursorPos(
+                        int(round(_a + (_b2 - _a) * _i2 / _n)), int(y))
+                    time.sleep(0.03)
+            time.sleep(0.08)
+            user32.SetCursorPos(int(xend) + 3, int(y))
+            time.sleep(0.06)
+            user32.SetCursorPos(int(xend), int(y))
+            time.sleep(0.22)
+            user32.mouse_event(4, 0, 0, 0, 0)
+            time.sleep(0.35)
+            user32.SetCursorPos(saved[0], saved[1])
+            time.sleep(0.1)
+            MOVES.append({'swing': [round(x0, 1), round(xvia, 1),
+                                    round(xend, 1)], 'y': int(y)})
+            for _ in range(4):
+                time.sleep(0.1)
+                gg = _geom()
+                if gg:
+                    return gg
+            return _geom()
+
+        def _park_hi():
+            nonlocal g
+            for _k in range(3):
+                _l, _h = _rd()
+                if _h == 999:
+                    return True
+                start = _x_of(_h) if _h is not None else float(R)
+                if start > float(R) - 25.0:
+                    start = float(R)
+                _say('单值：hi 读 %r，从 x=%.0f 拖到右端' % (_h, start))
+                gx = _drag(start, float(R) + 45.0, g['y'])
+                if gx:
+                    g = gx
+                g = _need(g or _geom())
+            _l, _h = _rd(0.25)
+            return _h == 999
+
+        def _lo_to(v):
+            """lo → v。端点长拖；v-16≤4 或落点离左端 <55px 时改摆拖。"""
+            nonlocal g
+            end = _x_of(v) - b          # 点/拖落点 = 指针格 +1 → 指针取 v-1
+            for _i in range(4):
+                _l, _h = _rd()
+                if _l == v:
+                    return True
+                if _l is None:
+                    g = _geom() or g
+                    continue
+                if _i:
+                    end += (v - _l) * b
+                end = min(max(end, L - 14.0), float(R) + 24.0)
+                via = min(max(_x_of(v) + 6.0 * b, end + 90.0),
+                          float(R) + 20.0)
+                # 2026-12-13 实测：从 L-8（lo 把手左侧 21px 的空白轨道）长拖，
+                # 松手点离 hi 更近 → 浏览器把 **hi** 拖到 59，lo 纹丝不动
+                # （[17,999] → [17,59]，三次都一样）。必须从 lo 自己的把手中心
+                # 起拖；_l 是像素/OCR 读回的值，_x_of(_l) 就是把手位置。
+                _st = _x_of(_l) if _l is not None and _l < 999 else float(R)
+                _st = min(max(_st, L - 14.0), float(R) + 24.0)
+                if abs(end - _st) >= 55.0:
+                    _say('单值：从 lo 把手 x=%.1f 长拖到 x=%.1f（目标 %d，当前读 %r）'
+                         % (_st, end, v, _l))
+                    gx = _drag(_st, end, g['y'])
+                else:
+                    _say('单值：摆拖 lo 经 x=%.1f 到 x=%.1f（目标 %d，当前读 %r）'
+                         % (via, end, v, _l))
+                    gx = _swing(_x_of(_l), via, end, g['y'])
+                if gx:
+                    g = gx
+                g = _need(g or _geom())
+            _l, _h = _rd(0.25)
+            return _l == v
+
+        def _hi_to(v):
+            """hi → v（lo 必须远低于 v）。从「不限」长拖；离右端 <60px 时摆拖。"""
+            nonlocal g
+            end = _x_of(v)
+            for _i in range(4):
+                _l, _h = _rd()
+                if _h == v:
+                    return True
+                if _h is None:
+                    g = _geom() or g
+                    continue
+                if _i and _h != 999:
+                    end += (v - _h) * b
+                elif _i and _h == 999:
+                    end -= 2.0 * b          # 过头落到「不限」，往左收两格
+                end = min(max(end, L + 2.0), float(R) + 20.0)
+                # hi 不是「不限」时不能从 R 起拖（那儿没把手，松手点判给谁看运气）；
+                # 从 hi 自己的把手中心起拖。
+                _st = float(R) if _h == 999 else min(
+                    max(_x_of(_h), L + 2.0), float(R) + 20.0)
+                if abs(_st - end) >= 60.0:
+                    _say('单值：从 hi 把手 x=%.1f 拖到 x=%.1f（目标 %d，当前读 %r）'
+                         % (_st, end, v, _h))
+                    gx = _drag(_st, end, g['y'])
+                else:
+                    via = _x_of(max(AGE_FLOOR, v - 5))
+                    _say('单值：摆拖 hi 经 x=%.1f 到 x=%.1f（目标 %d，当前读 %r）'
+                         % (via, end, v, _h))
+                    gx = _swing(_st, via, end, g['y'])
+                if gx:
+                    g = gx
+                g = _need(g or _geom())
+            _l, _h = _rd(0.25)
+            return _h == v
+
+        def _pin_hi(v):
+            """[v, v+k] 收成 [v, v]：lo 已经在 v，把 hi 摆拖压过 lo 一格。
+            2026-12-13 实测（_manual_adj.py，[17,18]）：从 hi 中心摆拖、终点取
+            x(v)-1.2b（比 lo 再左一格），浏览器把 hi 夹回 lo 上 → 两把手重合。
+            1 格过冲不触发角色互换（互换要过冲 ~20 格）。若真互换了，返回
+            False，外层循环重设 lo。"""
+            nonlocal g
+            for _k2 in range(3):
+                _l, _h = _rd()
+                if _l == v and _h == v:
+                    return True
+                if _l != v or _h is None or not (v < _h <= v + 4):
+                    return False
+                _say('单值：压 hi %r 贴 lo %d（摆拖过冲一格）' % (_h, v))
+                gx = _swing(_x_of(_h), _x_of(_h) + 4.0 * b,
+                            _x_of(v) - 1.2 * b, g['y'])
+                if gx:
+                    g = gx
+                g = _need(g or _geom())
+            _l, _h = _rd(0.3)
+            return _l == v and _h == v
+
+        for _try in range(3):
+            if not _park_hi():
+                _fail('单值：hi 顶不到「不限」')
+            if not _lo_to(v):
+                _fail('单值：lo 设不到 %d（读到 %r）'
+                      % (v, _rd(0.25)[0]))
+            if not _park_hi():
+                _fail('单值：设 lo 后 hi 回不到「不限」')
+            if _hi_to(v):
+                break
+            if _pin_hi(v):
+                break
+            _say('单值：第 %d 轮没收住，重来' % (_try + 1))
+        _l, _h, _t = _read(g, settle=0.35)
+        _say('单值收尾：读到 %r / %r' % (_l, _h))
+        if _l != v or _h != v:
+            _fail('单值：滑杆最后读到 %r / %r，不是 %d / %d'
+                  % (_l, _h, v, v))
+        return g
+
+    def _apply_lo(g):
+        # 修正量**跨轮累积**。原来每轮开头都把 target 重置成 _x_of(want_lo)，
+        # 上一轮末尾算出来的修正下一轮就被丢掉 —— 2026-12-06 23:13 实测四轮目标
+        # 全是同一个值，等于反复把把手拖回原位，永远收敛不了。
+        # 步长按 CORRECT_STEP（0.4 格）而不是 1 格：落点是 ceil(请求)，读回来差 k 岁
+        # 说明请求落在格子外 0.x 格，挪 0.4 格就能回到 (V-1, V] 区间里，一次收敛。
+        target = _x_of(want_lo)
+        v_lo = None
+        seen = {}
+        reset_done = False
+        _left = int(rounds)
+        while _left > 0:
+            _left -= 1
+            g = _set_handle('lo', target, g, want=want_lo)
+            g = _need(g or _geom())
+            v_lo, v_hi, txt = _read(g, settle=0.3)
+            _say('设 lo：把手 %.1f → 读到 %r（行 OCR：%r）'
+                 % (g['h_lo'], v_lo, txt))
+            if v_lo == want_lo:
+                break
+            if v_lo is None:
+                g = _geom() or g          # 读空先补几何，别拿同一目标空转
+                continue
+            # 2026-12-13：1 岁 ≈ 12px，比把手半径/最小拖动距离还小，读回差 1~3 岁时
+            # 修正量落在点击死区里，把手坐标纹丝不动（12-06 23:13 四轮全是
+            # 1516.5 → 读到 42），或者 40/42 来回跳。同一个读数第二次出现就改走
+            # 「先拖回 16 端点，再从端点长拖到目标」—— 两段都是大位移，越过死区；
+            # 最终仍按精确相等复核。
+            seen[v_lo] = seen.get(v_lo, 0) + 1
+            if seen[v_lo] >= 2 and not reset_done:
+                reset_done = True
+                _say('lo 读数 %r 重复出现（目标 %d），小步落点卡在死区 → '
+                     '先拖回 %d 再长拖' % (v_lo, want_lo, AGE_FLOOR))
+                try:
+                    gx = _set_handle('lo', _x_of(AGE_FLOOR), g,
+                                     expect_move=False, want=AGE_FLOOR)
+                    if gx:
+                        g = gx
+                except Exception as exc:
+                    _say('lo 复位到 %d 失败（%s），继续读回修正'
+                         % (AGE_FLOOR, str(exc)[:60]))
+                g = _need(g or _geom())
+                v_lo, v_hi, txt = _read(g, settle=0.3)
+                _say('lo 复位后读到 %r（行 OCR：%r）' % (v_lo, txt))
+                if v_lo == want_lo:
+                    break
+                target = _x_of(want_lo)
+                seen = {}
+                # 2026-12-14：复位（拖回 16）只是给长拖腾地方，不算一次「调岁」。
+                # 不给补轮次的话，rounds=2 时复位正好吃掉最后一轮 —— 30-31 /
+                # 39-40 实测复位到 17 后直接判失败。补两轮做长拖 + 修正。
+                _left += 2
+                continue
+            d = (want_lo - v_lo) * CORRECT_STEP
+            target += d * b
+            target = min(max(target, L - 60.0), R + 60.0)
+            _say('lo 修正：读 %r 差 %d 岁 → 请求挪 %+.2f 格 → 新目标 x=%.1f'
+                 % (v_lo, want_lo - v_lo, d, target))
+        if v_lo != want_lo:
+            _fail('下限设不到 %d（最后读到 %r）' % (want_lo, v_lo))
+        return g
+
+    def _apply_hi(g):
+        # 同 lo：修正量跨轮累积，别每轮重置
+        target = _x_of(want_hi)
+        v_hi = None
+        seen = {}
+        reset_done = False
+        _left = int(rounds)
+        while _left > 0:
+            _left -= 1
+            g = _set_handle('hi', target, g, want=want_hi)
+            g = _need(g or _geom())
+            v_lo, v_hi, txt = _read(g, settle=0.3)
+            _say('设 hi：把手 %.1f → 读到 %r（行 OCR：%r）'
+                 % (g['h_hi'], v_hi, txt))
+            if v_hi == want_hi:
+                break
+            if v_hi is None:
+                g = _geom() or g          # 读空先补几何，别拿同一目标空转
+                continue
+            # 同 lo：读数重复/来回跳说明修正量落在死区，复位到「不限」右端点，
+            # 再从右往左长拖到目标。最终仍按精确相等复核。
+            seen[v_hi] = seen.get(v_hi, 0) + 1
+            if seen[v_hi] >= 2 and not reset_done:
+                reset_done = True
+                _say('hi 读数 %r 重复出现（目标 %d），小步落点卡在死区 → '
+                     '先顶到「不限」再长拖回来' % (v_hi, want_hi))
+                try:
+                    gx = _set_handle('hi', _to_max(g), g,
+                                     expect_move=False, want=999, grab=False)
+                    if gx:
+                        g = gx
+                except Exception as exc:
+                    _say('hi 复位到「不限」失败（%s），继续读回修正'
+                         % (str(exc)[:60]))
+                g = _need(g or _geom())
+                v_lo, v_hi, txt = _read(g, settle=0.3)
+                _say('hi 复位后读到 %r（行 OCR：%r）' % (v_hi, txt))
+                if v_hi == want_hi:
+                    break
+                target = _x_of(want_hi)
+                seen = {}
+                # 同 lo：复位到「不限」是给长拖腾地方，不算一次调岁，补两轮。
+                _left += 2
+                continue
+            d = (want_hi - v_hi) * CORRECT_STEP
+            target += d * b
+            target = min(max(target, L - 60.0), R + 60.0)
+            _say('hi 修正：读 %r 差 %d 岁 → 请求挪 %+.2f 格 → 新目标 x=%.1f'
+                 % (v_hi, want_hi - v_hi, d, target))
+        if v_hi != want_hi:
+            _fail('上限设不到 %d（最后读到 %r）' % (want_hi, v_hi))
+        return g
+
+    _pre_lo = False
+    if not unlimited:
+        try:
+            _pl, _ph, _pt = _read(g, settle=0.15)
+        except Exception:
+            _pl = None
+        if _pl is not None and want_hi < _pl:
+            _say('目标 hi %d 低于当前 lo %r：先设 lo 给 hi 腾地方' % (want_hi, _pl))
+            _pre_lo = True
+
+    if unlimited:
+        try:
+            g = _set_handle('hi', _to_max(g), g, want=999, grab=False)
+        except Exception as exc:
+            _say('hi 顶到最右失败（%s），先设 lo，最后再补' % (str(exc)[:60],))
+        g = _need(g or _geom())
+        g = _apply_lo(g)
+        # hi 已在上面先顶到「不限」，这里只复核。但 2026-12-08 实机发现：
+        # 起点是 60-不限（两把手叠团）时，往左设 lo 的拖动会把叠团整体带走，
+        # hi 跟着掉到 60（读回 '17\n60'），所以「只复核」不够，要给两级补救。
+        v_lo, v_hi, txt = _read(g, settle=0.3)
+        _say('设 hi=不限：把手 %.1f，读到 %r' % (g['h_hi'], v_hi))
+        if v_hi not in (999, None):
+            _say('hi 被 lo 的拖动带下来了（读到 %r），补一次右端过冲拖' % (v_hi,))
+            try:
+                g = _set_handle('hi', _to_max(g), g, want=999,
+                                grab=False) or g
+            except Exception as exc:
+                _say('补拖失败（%s），直接走点轨道' % (str(exc)[:60],))
+            v_lo, v_hi, txt = _read(g, settle=0.3)
+            _say('补拖后 hi：把手 %.1f，读到 %r' % (g['h_hi'], v_hi))
+        if v_hi not in (999, None):
+            # 兜底：点轨道右端内侧 —— 离 hi 近、离 lo 远，hi 会吸附到最大（不限）。
+            # 注意两点：①点击死区，点必须离把手中心 ≥CLICK_GAP(12px)；
+            # ②落点要过「不限」阈值（a0+61*b≈track_hi 附近），所以取 track_hi-2。
+            try:
+                _cx = float(g['track_hi']) - 2.0
+                g2 = _click(_cx, g['y'])
+                if g2:
+                    g = g2
+            except Exception:
+                pass
+            v_lo, v_hi, txt = _read(g, settle=0.3)
+            _say('点右端后 hi：把手 %.1f，读到 %r' % (g['h_hi'], v_hi))
+        if v_hi not in (999, None):
+            _fail('上限拉到最右了，但读到 %r 不是不限' % (v_hi,))
+    else:
+        if want_lo == want_hi:
+            # 单值 [v,v]：见 _set_single 注释 —— 最后 1 岁的小步修正落在
+            # 拖动死区/重合把手的夹子之间，必须走「端点 + 点轨道 + 长拖」。
+            g = _set_single(int(want_lo), g)
+        elif _pre_lo:
+            g = _apply_lo(g)
+            g = _apply_hi(g)
+        else:
+            g = _set_handle('hi', _x_of(want_hi), g, want=want_hi)
+            g = _need(g or _geom())
+            g = _apply_lo(g)
+            g = _apply_hi(g)
+
+    v_lo, v_hi, txt = _read(g, settle=0.25)
+    want_hi_cmp = '不限' if unlimited else want_hi
+    # 2026-12-13：收尾只读一次，一次读空/读残就整批失败太脆。重测几何再读
+    # 两次、按侧合并；验收条件不放松 —— 仍只认精确相等，None 永不算命中。
+    for _try in range(2):
+        if _final_ok(v_lo, v_hi, want_lo, want_hi_cmp):
+            break
+        time.sleep(0.35)
+        g = _geom() or g
+        _nl, _nh, _nt = _read(g, settle=0.25)
+        v_lo, v_hi = _merge_read(v_lo, v_hi, _nl, _nh)
+        if _nl is not None or _nh is not None:
+            txt = _nt
+        _say('收尾复读 %d：%r / %r' % (_try + 1, v_lo, v_hi))
+    ok = _final_ok(v_lo, v_hi, want_lo, want_hi_cmp)
+    _dump('ok' if ok else 'fail', '最终 %r / %r' % (v_lo, v_hi),
+          {'slope': round(b, 3), 'L': round(L, 1), 'R': round(R, 1)})
+    if not ok:
+        if cached:
+            _CALIB.pop(key, None)
+            _geo_drop(key)      # 落盘那条也要删，否则下次进程又读回坏标定
+        _fail('复核没过：要 [%d,%s] 读到 [%r,%r]'
+              % (want_lo, '不限' if unlimited else want_hi, v_lo, v_hi))
+    _say('完成：%d-%s（行 OCR：%r）'
+         % (want_lo, '不限' if unlimited else want_hi, txt))
+    return (want_lo, '不限' if unlimited else want_hi)
+
+
+def read_age(main=None):
+    """只读：用最后一次真读的白团位置签名回话。
+
+    冻结 filter_ui.age_range 只认 age_geometry（两个白团），单值 / 35-不限 这类
+    状态必返回 None —— 测试模块、对账都把它当「读不到」。这里拿最后一次 _read
+    的 (y, 签名, lo, hi)，**只有当前像素签名一模一样**才返回；滑杆被动过就返回
+    None（宁可读不到，不报旧值）。
+    """
+    a = _LAST_AGE
+    if not a.get('sig'):
+        return None
+    try:
+        now = _blob_span(int(a['y']), int(a['x1']), int(a['x2']))
+    except Exception:
+        return None
+    if not now or tuple((int(_a0), int(_b0)) for _a0, _b0 in now) != a['sig']:
+        return None
+    return (a.get('lo'), a.get('hi'))
+
+
+def install(log=print):
+    """把 filter_ui.set_age_range 换成整行 OCR 版。幂等；BOSS_AGEDRIFT=0 可关。"""
+    global _ORIG, _ORIG_READ
+    if str(os.environ.get("BOSS_AGEDRIFT", "1")).strip().lower() in (
+            "0", "off", "no", "false"):
+        try:
+            log("[agedrift] BOSS_AGEDRIFT=0，跳过")
+        except Exception:
+            pass
+        return False
+    if getattr(filter_ui, "_agedrift_installed", False):
+        return False
+    if _ORIG is None:
+        _ORIG = filter_ui.set_age_range
+    filter_ui.set_age_range = set_age_range
+    # 2026-12-13：age_range 兜底（只在冻结版读不到时用 read_age 的签名缓存）
+    try:
+        if _ORIG_READ is None:
+            _ORIG_READ = getattr(filter_ui, 'age_range', None)
+
+        if _ORIG_READ is not None:
+            def _age_range_read(main=None, *a, **k):
+                r = None
+                try:
+                    r = _ORIG_READ(main, *a, **k)
+                except Exception:
+                    r = None
+                if isinstance(r, (tuple, list)) and len(r) >= 2 \
+                        and r[0] is not None and r[1] is not None:
+                    return r
+                q = read_age(main)
+                return q if q else r
+
+            filter_ui.age_range = _age_range_read
+            filter_ui._agerange_patched = True
+    except Exception:
+        pass
+    try:
+        filter_ui._agedrift_installed = True
+        log("[agedrift] 装上 %s：整行 OCR 读两端真值 + 现场斜率" % TAG)
+    except Exception:
+        pass
+    return True
+
+
+def uninstall():
+    global _ORIG, _ORIG_READ
+    if _ORIG is not None:
+        filter_ui.set_age_range = _ORIG
+        _ORIG = None
+    if _ORIG_READ is not None and getattr(filter_ui, '_agerange_patched', False):
+        filter_ui.age_range = _ORIG_READ
+        _ORIG_READ = None
+        try:
+            del filter_ui._agerange_patched
+        except Exception:
+            pass

@@ -1,0 +1,510 @@
+﻿# -*- coding: utf-8 -*-
+"""majorsearch.py —— 专业弹层优先走「搜索框」：清空 → 直接搜 → 点结果 → 核芯片。
+（2026-12-14，第 154 个补丁）
+
+为什么要它
+----------
+操作者明确要求：「把之前专业全删掉，后面在搜索框里面直接搜索」。现在的
+`profpick._add_one` 只有一条路——14 个门类挨个点、每类滚 3 格去网格里找，
+一个冷门专业动辄 20~40 秒；门类栏滚动位置脏了还会整条加不上。弹层里自带
+搜索框，输入专业名一步就到，快一个数量级，也不受门类滚动影响。
+
+做法（只加一条更快的路，不动原逻辑）
+------------------------------------
+包 `profpick._add_one(main, name, log, nodes=None, budget=40.0)`：
+  ① 弹层开着时，在弹层内容区里找输入控件（Edit/ComboBox，或名字带「搜索」
+     的控件；Chromium 里一般是 Edit）；
+  ② 找到就：读当前值 → 非空先 set_value('') 清空 → 写入 name →
+     读回核对（ValuePattern 不行就 set_focus + WM_CHAR 逐字投递）→
+     等网格换屏 → 点中候选 → `_added` 核对芯片；
+  ③ 任何一步不成：把搜索框清回空、**原封不动**调原来的 `_add_one`（门类扫描）；
+  ④ 原来那条路一行不改，搜索框找不到 = 行为与旧版完全一致。
+
+不做什么
+--------
+· 不点「确定」、不关弹层（保存仍由 apply_majors/_save_picker 负责）；
+· 不改 MAX_MAJORS、别名表、门类表、缓存；不吞异常（异常时回退旧路）。
+
+开关 / 回滚
+-----------
+BOSS_MAJORSEARCH=0              整条不装
+BOSS_MAJORSEARCH_BUDGET=<秒>    搜索这条路最多花多久（默认 12）
+删 bootstrap.PATCHES 里的 "majorsearch" 亦可。
+"""
+import os
+import re
+import time
+
+from . import patchutil as pu
+
+MARK = "[专业搜索]"
+STATE = {"installed": False, "tried": 0, "hit": 0, "fail": 0, "fallback": 0,
+         "cleared": 0, "errors": 0}
+
+
+def _on():
+    return pu.env_on("BOSS_MAJORSEARCH", True)
+
+
+def _budget():
+    try:
+        return max(4.0, min(40.0, float(os.environ.get(
+            "BOSS_MAJORSEARCH_BUDGET", "12"))))
+    except (TypeError, ValueError):
+        return 12.0
+
+
+def _say(log, msg):
+    fn = getattr(log, "info", None) if log is not None else None
+    if not callable(fn):
+        fn = getattr(log, "warning", None) if log is not None else None
+    if callable(fn):
+        try:
+            fn(msg)
+            return
+        except Exception:
+            pass
+    try:
+        print(msg)
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------------ 找搜索框
+def _in_popup(r, box):
+    """r 是否落在弹层内容区附近（box = (left, top, right, bottom) 宽口径）。"""
+    left, top, right, bottom = box
+    cx = (r[0] + r[2]) / 2.0
+    cy = (r[1] + r[3]) / 2.0
+    return left <= cx <= right and top <= cy <= bottom
+
+
+def _popup_area(nodes, pp):
+    """弹层大致范围：门类列左沿往左 60、顶往上 140（给搜索框留位），
+    右到按钮右沿，底到按钮上沿。认不出返回 None。"""
+    cats = pp._cats(nodes) or []
+    pair = pp._btn_pair(nodes)
+    if not cats or not pair:
+        return None
+    left = min(r[0] for _n, r in cats) - 60
+    top = min(r[1] for _n, r in cats) - 140
+    right = max(pair[1][2], pair[0][2], max(r[2] for _n, r in cats))
+    bottom = min(pair[0][1], pair[1][1]) - 4
+    return (left, top, right, bottom)
+
+
+def _find_in(nodes, pp):
+    """从一次树快照里找搜索框。"""
+    area = _popup_area(nodes, pp)
+    if area is None:
+        return None
+    for n, r, e in nodes:
+        try:
+            ct = getattr(e, "control_type", None)
+        except Exception:
+            ct = None
+        if r[2] - r[0] < 60 or r[3] - r[1] < 12:
+            continue
+        if not _in_popup(r, area):
+            continue
+        if ct in ("Edit", "ComboBox") or (n and ("搜索" in n or "请输入" in n)):
+            return e, r, "ct=%s name=%r" % (ct, (n or "")[:30])
+    return None
+
+
+def _find_search(main, pp):
+    """弹层里的搜索输入框。返回 (el, rect, how) 或 None。
+
+    快的路先走：UIA 服务端条件 `find_all("Edit")` 只回 1~2 个输入框
+    （实测弹层里叫「请输入专业名称」），比整树 walk（~2.7s）快一个数量级；
+    认不到再退到缓存快照 / 整树快照 / 全量捞。
+    """
+    try:
+        root = pp.fu.uia.find_window(main)
+        for el in (root.find_all("Edit", scope="descendants") or []):
+            try:
+                nm = (el.name or "").strip()
+                r = tuple(el.rect)
+            except Exception:
+                continue
+            if r[2] - r[0] < 60 or r[3] - r[1] < 12:
+                continue
+            if "专业" in nm or "搜索" in nm or "请输入" in nm:
+                return el, r, "find_all Edit name=%r" % nm[:30]
+    except Exception:
+        STATE["errors"] += 1
+    try:
+        hit = _find_in(pp._all(main), pp)
+        if hit is not None:
+            return hit
+    except Exception:
+        pass
+    try:
+        nodes = pp._nodes(main, limit=14, keep_empty=True)
+    except Exception:
+        STATE["errors"] += 1
+        return None
+    hit = _find_in(nodes, pp)
+    if hit is not None:
+        return hit
+    # 全量按控件类型捞
+    try:
+        area = _popup_area(nodes, pp)
+        root = pp.fu.uia.find_window(main)
+        for ct in ("Edit", "ComboBox"):
+            for el in (root.find_all(ct, scope="descendants") or []):
+                try:
+                    r = tuple(el.rect)
+                    nm = (el.name or "").strip()
+                except Exception:
+                    continue
+                if r[2] - r[0] < 60 or r[3] - r[1] < 12:
+                    continue
+                if area is not None and not _in_popup(r, area):
+                    continue
+                return el, r, "find_all ct=%s name=%r" % (ct, nm[:30])
+    except Exception:
+        STATE["errors"] += 1
+    return None
+
+
+# ------------------------------------------------------------------ 写/清/读
+def _read_val(el):
+    try:
+        return str(el.get_value() or "")
+    except Exception:
+        return None
+
+
+def _clear_box(main, el, log):
+    """把搜索框清空。先 ValuePattern，清不掉再 Ctrl+A + Backspace。"""
+    if not _read_val(el):
+        return True
+    try:
+        el.set_value("")
+        time.sleep(0.25)
+        if not _read_val(el):
+            STATE["cleared"] += 1
+            return True
+    except Exception:
+        pass
+    try:
+        from . import quietinput as qi
+        el.set_focus()
+        time.sleep(0.1)
+        qi.post_hotkey(main, ("ctrl", "a"))
+        time.sleep(0.05)
+        qi.post_key(main, "back")
+        time.sleep(0.25)
+        if not _read_val(el):
+            STATE["cleared"] += 1
+            return True
+    except Exception:
+        STATE["errors"] += 1
+    return _read_val(el) == ""
+
+
+def _type_box(main, el, text, log):
+    """往搜索框写词并读回核对。"""
+    try:
+        el.set_value(text)
+        time.sleep(0.3)
+        got = _read_val(el)
+        if got is not None and _norm(got) == _norm(text):
+            return True
+    except Exception:
+        pass
+    try:
+        from . import quietinput as qi
+        el.set_focus()
+        time.sleep(0.1)
+        _clear_box(main, el, log)
+        qi.post_text(main, text)
+        time.sleep(0.35)
+        got = _read_val(el)
+        if got is not None and _norm(got) == _norm(text):
+            return True
+    except Exception:
+        STATE["errors"] += 1
+    return False
+
+
+def _norm(s):
+    return re.sub(r"\s+", "", str(s or "")).casefold()
+
+
+# ------------------------------------------------------------------ 下拉结果
+def _rows_from(nodes, box_rect):
+    """从一次树快照里解析搜索下拉的结果行 [(整名, 行 rect)]。
+
+    2026-12-14 实机：输入后下拉是 List/ListItem，rect 紧贴搜索框下沿
+    （搜索框 225..259 → 下拉 260..299）。**条目名被高亮拆成多段 Text**
+    （搜「材料」→ Text '材料' + Text '类'），所以按「行内文字按 x 拼回去」
+    还原整名；拼不出来、行里只有提示语的都丢掉。
+    """
+    top = box_rect[3] - 2
+    bot = box_rect[3] + 260
+    x0 = box_rect[0] - 40
+    x1 = box_rect[2] + 40
+    rows = []
+    for n, r, e in nodes:
+        try:
+            ct = getattr(e, "control_type", None)
+        except Exception:
+            continue
+        if ct not in ("ListItem", "List"):
+            continue
+        # 下拉行和搜索框同宽（±60）；候选人卡/侧栏 ListItem 宽得多，直接挡掉
+        if abs(r[0] - box_rect[0]) > 60 or abs(r[2] - box_rect[2]) > 60:
+            continue
+        if not (top <= r[1] <= bot):
+            continue
+        if r[2] < x0 or r[0] > x1:
+            continue
+        parts = [(rr[0], nn) for nn, rr, ee in nodes
+                 if nn and r[0] - 4 <= (rr[0] + rr[2]) / 2.0 <= r[2] + 4
+                 and r[1] - 2 <= (rr[1] + rr[3]) / 2.0 <= r[3] + 2]
+        parts.sort()
+        name = "".join(x for _x, x in parts).strip()
+        if not name or "暂无匹配" in name or "请自行" in name:
+            continue
+        rows.append((name, tuple(r)))
+    return rows
+
+
+def _rows_fast(main, pp, box_rect):
+    """服务端条件快路：找 ListItem 行（下拉和搜索框同宽），行内 Text 拼名。
+
+    实测下拉 ListItem 的 rect 与搜索框左右边对齐（1329..1580），别的 ListItem
+    （左侧栏、候选人卡）宽度对不上，按 ±60 卡掉，避免把候选人文字拼成假行。
+    """
+    root = pp.fu.uia.find_window(main)
+    out = []
+    for el in (root.find_all("ListItem", scope="descendants") or []):
+        try:
+            r = tuple(el.rect)
+        except Exception:
+            continue
+        if abs(r[0] - box_rect[0]) > 60 or abs(r[2] - box_rect[2]) > 60:
+            continue
+        if not (box_rect[3] - 2 <= r[1] <= box_rect[3] + 260):
+            continue
+        parts = []
+        for t in (el.find_all("Text", scope="descendants") or []):
+            try:
+                nm = (t.name or "").strip()
+                tr = tuple(t.rect)
+            except Exception:
+                continue
+            if nm:
+                parts.append((tr[0], nm))
+        parts.sort()
+        name = "".join(x for _x, x in parts).strip()
+        if not name or "暂无匹配" in name or "请自行" in name:
+            continue
+        out.append((name, r))
+    return out
+
+
+def _rows_now(main, pp, box_rect):
+    """先快路；快路没结果再整树扫（慢，~2.7s）。返回 (rows, nodes|None)。"""
+    try:
+        rows = _rows_fast(main, pp, box_rect)
+        if rows:
+            return rows, None
+    except Exception:
+        STATE["errors"] += 1
+    nodes = pp._nodes(main, limit=14, keep_empty=True)
+    return _rows_from(nodes, box_rect), nodes
+
+
+def _hit_row(rows, cand):
+    """从下拉行里挑和 cand 对得上的那一条（归一后完全相等优先，其次包含）。"""
+    cn = _norm(cand)
+    for name, r in rows:
+        if _norm(name) == cn:
+            return name, r
+    for name, r in rows:
+        if cn and cn in _norm(name):
+            return name, r
+    return None
+
+
+def _chip_has_fast(main, pp, names):
+    """服务端条件查芯片（不整树 walk）：找「取消」按钮定芯片行，再看同名 Text
+    是否落在那一行、按钮左边。返回 True/False；查不了返回 None（调用方退回慢路）。"""
+    try:
+        root = pp.fu.uia.find_window(main)
+        btns = [b for b in (root.find_all("Button", name="取消",
+                                         scope="descendants") or [])]
+        if not btns:
+            return None
+        br = max((tuple(b.rect) for b in btns), key=lambda r: r[1])
+        band_lo = br[1] - 45
+        band_hi = br[1] + 28
+        for nm in names:
+            if not nm:
+                continue
+            els = root.find_all("Text", name=nm, scope="descendants") or []
+            for el in els:
+                r = tuple(el.rect)
+                cy = (r[1] + r[3]) / 2.0
+                if band_lo <= cy <= band_hi and r[2] <= br[0] - 6:
+                    return True
+        return False
+    except Exception:
+        return None
+
+
+def _chip_has(nodes, name, pp):
+    """这次树快照里，「已选」芯片有没有 name（用 profpick 的归一规则）。"""
+    try:
+        cur = pp._chips(nodes) or []
+    except Exception:
+        return False
+    want = pp._norm(name) if hasattr(pp, "_norm") else _norm(name)
+    for n, _r in cur:
+        if (pp._norm(n) if hasattr(pp, "_norm") else _norm(n)) == want:
+            return True
+        if _norm(n) == _norm(name):
+            return True
+    return False
+
+
+def _verify(main, pp, names, log=None):
+    """芯片核验：先走服务端条件快路；查不了再退回整树（慢）。"""
+    names = [x for x in names if x]
+    t0 = time.time()
+    v = _chip_has_fast(main, pp, names)
+    how = "fast" if v is not None else "slow"
+    if v is not None:
+        if log is not None:
+            _say(log, "%s 核芯片(%s %.1fs)=%r" % (MARK, how,
+                                                  time.time() - t0, v))
+        return bool(v)
+    try:
+        nodes = pp._all(main)
+    except Exception:
+        return False
+    out = any(_chip_has(nodes, x, pp) for x in names)
+    if log is not None:
+        _say(log, "%s 核芯片(%s %.1fs)=%r" % (MARK, how,
+                                              time.time() - t0, out))
+    return out
+
+
+# ------------------------------------------------------------------ 搜索一条
+def _try_search(main, name, log, pp, budget):
+    t0 = time.time()
+    STATE["tried"] += 1
+    got = _find_search(main, pp)
+    if got is None:
+        return None                      # 没有搜索框 → 走原路，不刷日志
+    el, rect, how = got
+    t_find = time.time() - t0
+    cands = pp._alias_group(name) or [name]
+    _say(log, "%s 用搜索框加「%s」（%s，找框 %.1fs）"
+         % (MARK, name, how, t_find))
+    try:
+        _clear_box(main, el, log)
+        ok = False
+        for cand in cands:
+            if time.time() - t0 > budget:
+                break
+            if not _type_box(main, el, cand, log):
+                _say(log, "%s 搜索框写不进「%s」，回退门类扫描" % (MARK, cand))
+                break
+            # 等下拉出来（去抖；最多两读，别把 UIA 慢路读爆）
+            rows = []
+            nodes = None
+            for _sl in (0.55, 0.75):
+                time.sleep(_sl)
+                rows, nodes = _rows_now(main, pp, rect)
+                if rows:
+                    break
+            if not rows:
+                _say(log, "%s 搜「%s」没有下拉结果" % (MARK, cand))
+                continue
+            hit = _hit_row(rows, cand)
+            if hit is None:
+                hit = _hit_row(rows, name)
+            if hit is None:
+                _say(log, "%s 搜「%s」下拉里没有对得上的：%s"
+                     % (MARK, cand, "/".join(x[0] for x in rows[:6])))
+                continue
+            hname, hr = hit
+            t_rows = time.time() - t0
+            pp._click_rect(main, hr)
+            time.sleep(0.45)
+            if _verify(main, pp, [hname, cand, name], log):
+                ok = True
+                t_click = time.time() - t0
+                break
+            # 点下去没进芯片：再点一次（行 rect 可能被下拉刷新挪了）
+            t_click = time.time() - t0
+            rows2, _n2 = _rows_now(main, pp, rect)
+            hit2 = _hit_row(rows2, cand) or _hit_row(rows2, name)
+            if hit2 is not None:
+                pp._click_rect(main, hit2[1])
+                time.sleep(0.5)
+                if _verify(main, pp, [hit2[0], cand, name], log):
+                    ok = True
+                    break
+            _say(log, "%s 下拉点「%s」没进芯片" % (MARK, hname))
+        if ok:
+            STATE["hit"] += 1
+            _say(log, "%s 「%s」加上了（%.1fs：下拉 %.1fs / 点击核芯片 %.1fs）"
+                 % (MARK, name, time.time() - t0, t_rows, t_click - t_rows))
+            try:
+                _clear_box(main, el, log)
+            except Exception:
+                pass
+            return True
+    except Exception as exc:
+        STATE["errors"] += 1
+        _say(log, "%s 出错，回退门类扫描：%r" % (MARK, exc))
+    finally:
+        try:
+            _clear_box(main, el, log)
+        except Exception:
+            pass
+    STATE["fallback"] += 1
+    return None                          # 失败 → 原路
+
+
+# ------------------------------------------------------------------ 安装
+def install(log=print):
+    if not _on():
+        pu.say(log, "%s BOSS_MAJORSEARCH=0，不装", MARK)
+        return False
+    try:
+        from . import profpick as pp
+    except Exception as exc:
+        pu.say(log, "%s 导入 profpick 失败，不装：%r", MARK, exc)
+        return False
+    orig = getattr(pp, "_add_one", None)
+    if not callable(orig):
+        pu.say(log, "%s 找不到 _add_one（版本对不上？），不装", MARK)
+        return False
+    if getattr(orig, "_majorsearch", False):
+        return True
+
+    def _add_one(main, name, log=print, nodes=None, budget=40.0):
+        try:
+            r = _try_search(main, name, log, pp, min(_budget(), budget))
+            if r is not None:
+                return r
+        except Exception as exc:
+            STATE["errors"] += 1
+            _say(log, "%s 包装层异常，走原路：%r" % (MARK, exc))
+        return orig(main, name, log, nodes=nodes, budget=budget)
+
+    _add_one.__name__ = getattr(orig, "__name__", "_add_one")
+    _add_one.__doc__ = getattr(orig, "__doc__", None)
+    _add_one._majorsearch = True
+    _add_one._inner = orig
+    pp._add_one = _add_one
+    STATE["installed"] = True
+    pu.say(log, "%s 已装：弹层里有搜索框就直达，没有/失败自动回退门类扫描；"
+               "不改别名表/上限/缓存。", MARK)
+    return True

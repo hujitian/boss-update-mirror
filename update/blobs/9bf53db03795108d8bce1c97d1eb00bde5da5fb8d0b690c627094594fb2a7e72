@@ -1,0 +1,259 @@
+# -*- coding: utf-8 -*-
+"""steptrace.py —— 每岗筛选「步骤账」：计划的小节、实际做的小节、结果与耗时。
+（2026-12-14，第 152 个补丁）
+
+为什么要它
+----------
+操作者：「记不记得最开始的原始文件，每一步都是按步骤来的，然后也是根据岗位的
+设置去自由组合 —— 这个步骤一定要做，现在很多时候我们就没有做这个步骤。」
+
+现在能查到的只有两类日志：
+  · `filter_ui.apply_spec` 自己的「本岗筛选耗时：抽屉 / 勾选 / 年龄 / 确定」 ——
+    只有四个粗桶，**看不出这一岗按方案该做哪几节、实际做成了哪几节**；
+  · `filtergate` 的「确定后条数 0 / 跳过本岗」 —— 只有结论，没有对照。
+
+这个补丁只加一本账，不改任何一行筛选行为：
+  ① 包 `GreetRunner._resolve_filter_spec`：把「这一岗的方案从哪来」写清楚
+     （岗位方案 / 岗位库 / 全局模板 / 空）。**方案为空 = 这一岗一步都不做**，
+     这正是「没按步骤来」最常见的形态，单独打一行 WARNING。
+  ② 包 `filter_ui.apply_spec`：进函数前按 `APPLY_ORDER` 把 spec 排一遍，记下
+     「计划：小节=值 → …」（滑杆小节固定最后，和冻结代码一致）；出函数后记
+     「实做：picked / missing / slider / slider_fail / 耗时」。
+  ③ 每条记录同时追加到 `logs/步骤账.jsonl`，跑完直接比对，不用翻大日志。
+
+不做什么
+--------
+· 不改 spec、不改顺序、不改勾选/年龄/确定，原函数原样调用、原样返回；
+· 不读 UIA、不点界面、不动窗口、不碰词表/阈值/次数/登录态；
+· 任何记账异常都吞掉（记一笔 errors 计数），绝不因为账本把筛选搞崩。
+
+开关 / 回滚
+-----------
+BOSS_STEPTRACE=0            整条不装
+BOSS_STEPTRACE_FILE=<路径>  改 JSONL 落盘位置（默认 app/logs/步骤账.jsonl）
+BOSS_STEPTRACE_TAIL=0       不在主日志里打「计划/实做」两行（只写 JSONL）
+删 bootstrap.PATCHES 里的 "steptrace" 亦可。
+"""
+import io
+import json
+import os
+import time
+
+from . import patchutil as pu
+
+MARK = "[步骤账]"
+STATE = {"installed": False, "specs": 0, "applied": 0, "empty": 0,
+         "errors": 0, "jsonl": 0}
+
+
+def _on():
+    return pu.env_on("BOSS_STEPTRACE", True)
+
+
+def _tail_log():
+    return pu.env_on("BOSS_STEPTRACE_TAIL", True)
+
+
+def _file():
+    p = str(os.environ.get("BOSS_STEPTRACE_FILE", "") or "").strip()
+    if p:
+        return p
+    try:
+        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    except Exception:
+        return ""
+    return os.path.join(base, "logs", "步骤账.jsonl")
+
+
+def _fmt_values(v):
+    """值列表 → 人能看的一行。None / 空值 / 非列表都按原样折成字符串。"""
+    try:
+        if isinstance(v, (list, tuple, set)):
+            items = [str(x).strip() for x in v if str(x).strip()]
+            return "、".join(items) if items else "（空）"
+        if v is None:
+            return "（空）"
+        return str(v).strip() or "（空）"
+    except Exception:
+        return "（读不出）"
+
+
+def _fmt_plan(pairs):
+    try:
+        return " → ".join("%s=%s" % (k, _fmt_values(v)) for k, v in pairs)
+    except Exception:
+        return "（计划读不出）"
+
+
+def _say(log, level, text):
+    if not _tail_log():
+        return
+    fn = getattr(log, level, None) if log is not None else None
+    if not callable(fn):
+        fn = getattr(log, "info", None) if log is not None else None
+    if callable(fn):
+        try:
+            fn(text)
+            return
+        except Exception:
+            pass
+    try:
+        print(text)
+    except Exception:
+        pass
+
+
+def _append(rec):
+    path = _file()
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with io.open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        STATE["jsonl"] += 1
+    except Exception:
+        STATE["errors"] += 1
+
+
+def _wrap_spec(orig, log):
+    def _resolve_filter_spec(self, post, *a, **kw):
+        try:
+            out = orig(self, post, *a, **kw)
+        except BaseException:
+            raise
+        try:
+            spec, how = (out if isinstance(out, tuple) and len(out) == 2
+                         else (out, ""))
+            spec = spec or {}
+            name = ""
+            try:
+                name = str(getattr(post, "post_name", post) or "")
+            except Exception:
+                name = ""
+            STATE["specs"] += 1
+            if not spec:
+                STATE["empty"] += 1
+                _say(log, "warning",
+                     "%s 岗位「%s」没有筛选方案（来源：%s）—— 这一岗**一步筛选都不做**，"
+                     "按当前界面开跑。检查岗位名是否和方案键对得上。"
+                     % (MARK, name or "?", how or "空"))
+            else:
+                _say(log, "info",
+                     "%s 岗位「%s」方案来源：%s；%d 个小节：%s"
+                     % (MARK, name or "?", how or "?", len(spec),
+                        _fmt_plan(list(spec.items()))))
+            _append({"t": time.strftime("%F %T"), "post": name,
+                     "how": str(how or ""), "sections": list(spec.keys()),
+                     "spec": {str(k): list(v) if isinstance(v, (list, tuple))
+                              else v for k, v in spec.items()}})
+        except Exception:
+            STATE["errors"] += 1
+        return out
+    _resolve_filter_spec.__name__ = getattr(orig, "__name__",
+                                            "_resolve_filter_spec")
+    _resolve_filter_spec.__doc__ = getattr(orig, "__doc__", None)
+    _resolve_filter_spec._steptrace = True
+    _resolve_filter_spec._inner = orig
+    return _resolve_filter_spec
+
+
+def _wrap_apply(fu, orig, log):
+    order = getattr(fu, "_ordered_spec", None)
+
+    def apply_spec(spec, *a, **kw):
+        plan = None
+        try:
+            plan = list((order(spec) if callable(order) else list(
+                (spec or {}).items())))
+        except Exception:
+            plan = None
+        log_arg = a[1] if len(a) >= 2 else kw.get("log")
+        lg = log_arg if callable(getattr(log_arg, "info", None)) else log
+        t0 = time.perf_counter()
+        out = None
+        err = ""
+        try:
+            out = orig(spec, *a, **kw)
+            return out
+        except BaseException as exc:
+            err = "%s: %s" % (type(exc).__name__, exc)
+            raise
+        finally:
+            try:
+                dt = time.perf_counter() - t0
+                STATE["applied"] += 1
+                if plan is not None and not spec:
+                    pass
+                elif plan is not None:
+                    _say(lg, "info", "%s 计划顺序（%d 节）：%s"
+                         % (MARK, len(plan), _fmt_plan(plan)))
+                rep = out if isinstance(out, dict) else {}
+                picked = rep.get("picked") or []
+                missing = rep.get("missing") or []
+                slider = rep.get("slider") or []
+                sfail = rep.get("slider_fail") or []
+                okflag = rep.get("ok")
+                _say(lg, "info" if (okflag is not False and not missing
+                                    and not sfail) else "warning",
+                     "%s 实做：ok=%r 勾成 %d 项 %s；缺 %s；年龄 %s%s；合计 %.2fs%s"
+                     % (MARK, okflag, len(picked),
+                        ("[%s]" % "、".join(str(x) for x in picked))
+                        if picked else "",
+                        ("[%s]" % "、".join(str(x) for x in missing))
+                        if missing else "无",
+                        ("[%s]" % "、".join(str(x) for x in slider))
+                        if slider else "未设",
+                        ("；失败 %s" % ("、".join(str(x) for x in sfail)))
+                        if sfail else "",
+                        dt, ("；异常 " + err) if err else ""))
+                _append({
+                    "t": time.strftime("%F %T"), "kind": "apply",
+                    "plan": [[str(k), _fmt_values(v)] for k, v in (plan or [])],
+                    "ok": okflag, "picked": [str(x) for x in picked],
+                    "missing": [str(x) for x in missing],
+                    "slider": [str(x) for x in slider],
+                    "slider_fail": [str(x) for x in sfail],
+                    "sec": round(dt, 2), "err": err})
+            except Exception:
+                STATE["errors"] += 1
+    apply_spec.__name__ = getattr(orig, "__name__", "apply_spec")
+    apply_spec.__doc__ = getattr(orig, "__doc__", None)
+    apply_spec._steptrace = True
+    apply_spec._inner = orig
+    return apply_spec
+
+
+def install(log=print):
+    if not _on():
+        pu.say(log, "%s BOSS_STEPTRACE=0，不装", MARK)
+        return False
+    try:
+        from . import boss_greet as bg
+        from . import filter_ui as fu
+    except Exception as exc:
+        pu.say(log, "%s 导入失败，不装：%r", MARK, exc)
+        return False
+    done = []
+    try:
+        cls = getattr(bg, "GreetRunner", None)
+        orig = getattr(cls, "_resolve_filter_spec", None) if cls else None
+        if callable(orig) and not getattr(orig, "_steptrace", False):
+            cls._resolve_filter_spec = _wrap_spec(orig, log)
+            done.append("_resolve_filter_spec")
+    except Exception as exc:
+        pu.say(log, "%s 包 _resolve_filter_spec 失败（不影响筛选）：%r", MARK, exc)
+    try:
+        orig = getattr(fu, "apply_spec", None)
+        if callable(orig) and not getattr(orig, "_steptrace", False):
+            fu.apply_spec = _wrap_apply(fu, orig, log)
+            done.append("apply_spec")
+    except Exception as exc:
+        pu.say(log, "%s 包 apply_spec 失败（不影响筛选）：%r", MARK, exc)
+    STATE["installed"] = bool(done)
+    if done:
+        pu.say(log, "%s 已装：%s —— 每岗一行「计划/实做」，另写 %s；只记账不改行为。",
+               MARK, "、".join(done), _file())
+    else:
+        pu.say(log, "%s 没装上（版本对不上？）", MARK)
+    return bool(done)

@@ -1,0 +1,101 @@
+# -*- coding: utf-8 -*-
+"""plan_audit.py —— 只读：当前账号舱里，每个岗位到底解析到哪个方案。
+
+为什么
+------
+运行时的岗位方案匹配是 `GreetConfig.profile_for(name)`（完全一致 → casefold
+→ 真岗位名不包含匹配 → postmatch.raw_title → 前缀 → 包含，多候选不猜）。
+客户端岗位名一改版，方案键就可能对不上：有的岗位**一格筛选都不做**，
+有的方案成了孤儿。这个脚本直接把「岗位 → 方案 / 无方案」摊开，跑批前一眼看完，
+不用等实跑日志里那句「方案键和客户端岗位名对不上」。
+
+用法
+----
+    <运行时python> tools\\plan_audit.py
+    <运行时python> tools\\plan_audit.py --cabin logs\\accounts\\<uid>\\postcfg.json
+    <运行时python> tools\\plan_audit.py --app C:\\path\\to\\app   （默认本机安装目录）
+
+只读：不改任何文件，不点界面。
+"""
+import argparse
+import io
+import json
+import os
+import sys
+
+DEFAULT_APP = r"C:\Users\Administrator\AppData\Local\BOSS招聘助手\app"
+CABIN_GLOB = os.path.join("logs", "accounts")
+
+
+def _find_cabin(app):
+    root = os.path.join(app, CABIN_GLOB)
+    cands = []
+    if os.path.isdir(root):
+        for sub in os.listdir(root):
+            p = os.path.join(root, sub, "postcfg.json")
+            if os.path.isfile(p):
+                cands.append((os.path.getmtime(p), p))
+    if not cands:
+        return None
+    return max(cands)[1]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--app", default=DEFAULT_APP)
+    ap.add_argument("--cabin", default="")
+    a = ap.parse_args()
+    cabin = a.cabin or _find_cabin(a.app)
+    if not cabin or not os.path.isfile(cabin):
+        print("找不到账号舱 postcfg.json（--app/--cabin 指一下）")
+        return 2
+    sys.path.insert(0, a.app)
+    from rpa_replica import boss_greet as bg
+
+    doc = json.load(io.open(cabin, encoding="utf-8"))
+    names = [str(x) for x in (doc.get("post_names") or [])]
+    prof = doc.get("post_profiles") or {}
+    cfg = bg.GreetConfig.from_dict(doc)
+    print("账号舱：%s" % cabin)
+    print("名单 %d 个 / 方案 %d 个\n" % (len(names), len(prof)))
+    matched = set()
+    missing = []
+    print("%-3s %-52s %s" % ("#", "客户端岗位名", "解析结果"))
+    print("-" * 100)
+    for i, n in enumerate(names, 1):
+        try:
+            key = cfg.profile_key(n, allow_default=False)
+        except Exception as exc:
+            print("%-3d %-52s 匹配出错：%r" % (i, n[:52], exc))
+            missing.append(n)
+            continue
+        entry = None
+        if key is not None:
+            try:
+                entry = cfg._profile_entry(key)
+            except Exception:
+                entry = prof.get(key)
+        if not entry:
+            print("%-3d %-52s 【无方案 → 一格筛选都不做】" % (i, n[:52]))
+            missing.append(n)
+            continue
+        matched.add(key)
+        filt = entry.get("filter") if isinstance(entry, dict) else None
+        secs = len(filt) if isinstance(filt, dict) else 0
+        how = "精确" if key == n else ("casefold" if key.casefold() == n.casefold()
+                                       else "近似")
+        print("%-3d %-52s %s ＜%s＞  %d 节"
+              % (i, n[:52], how, key[:40], secs))
+    orphans = [k for k in prof if k not in matched]
+    print("\n无方案岗位 %d 个：" % len(missing))
+    for n in missing:
+        print("  - %s" % n)
+    print("\n孤儿方案 %d 个（客户端名单里没有能对上的岗位）：" % len(orphans))
+    for k in orphans:
+        filt = prof.get(k, {}).get("filter") or {}
+        print("  - %s（%d 节）" % (k, len(filt)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

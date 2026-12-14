@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.50",
- "build": 202612141002,
- "patch_stamp": "f0d529fe",
- "patches": 146,
- "created_at": "2026-12-14 10:03:12",
+ "version": "2.16.51",
+ "build": 202612141948,
+ "patch_stamp": "1d18aa13",
+ "patches": 149,
+ "created_at": "2026-12-14 19:48:08",
  "host": "Win10-2026JPCXK",
- "notes": "2.16.50 plaintext mirror + source union + LAN fix",
+ "notes": "年龄：滑杆越界判据改标定滑轨、相邻1岁的 clamp 去掉多扣、复位计入轮次预算；22-40 全矩阵 171/171 通过（每对最多2轮，平均5.8秒）。专业：弹层有搜索框就「清空→搜索→点结果→核芯片」，失败自动回退门类扫描。新增步骤账（每岗计划/实做 logs/步骤账.jsonl）与重启取证（客户端真换新时记调用栈 logs/重启取证.jsonl）。词表/阈值/判定/筛选条件未改。",
  "files": [
   {
    "path": "boot.pyw",
@@ -53,9 +53,9 @@
   },
   {
    "path": "rpa_replica/agedrift.py",
-   "sha256": "ad20a32fcfcbc51966c7807e4b60f2b9dab6c6c58460aa305db250abb83605fe",
-   "size": 137247,
-   "mtime": 1797188268
+   "sha256": "1d0a2d4da40f6e2e2cc7c70f10bcb9cefb108b8d94f0819b696a024f50ff53f3",
+   "size": 143407,
+   "mtime": 1797246601
   },
   {
    "path": "rpa_replica/ageinput.py",
@@ -107,9 +107,9 @@
   },
   {
    "path": "rpa_replica/bootstrap.py",
-   "sha256": "216fcaf511408c593362565a5cbc9ea1b9b0ed5983771ed76bee2a8c6e66691c",
-   "size": 156256,
-   "mtime": 1797186059
+   "sha256": "af2e50cb5fbfdc9e9e544fb1885204a9fb0d851344efb91e4f67b083497b6d70",
+   "size": 159300,
+   "mtime": 1797247317
   },
   {
    "path": "rpa_replica/brandicon.py",
@@ -466,6 +466,12 @@
    "mtime": 1797173140
   },
   {
+   "path": "rpa_replica/majorsearch.py",
+   "sha256": "3741ccc0bc7213ec98370c4551ed848edc816da8d78a80291e63355d3f543387",
+   "size": 18145,
+   "mtime": 1797248663
+  },
+  {
    "path": "rpa_replica/monitorfix.py",
    "sha256": "ef409231a3de3596be3c2aa40873dca53cc83b73a9a56e2d83f46a0999feb865",
    "size": 2908,
@@ -748,6 +754,12 @@
    "mtime": 1797165969
   },
   {
+   "path": "rpa_replica/restarttrace.py",
+   "sha256": "cb089a0d46b7f125559e70d6dd6ab4969736b544dc6a826b18c5f4508bffdfe2",
+   "size": 8143,
+   "mtime": 1797247020
+  },
+  {
    "path": "rpa_replica/restartwait.py",
    "sha256": "579e56b804de2cd8a53aa31c5dc5621cc301be31cb9fd1e096d2e7d6c537d7f5",
    "size": 4972,
@@ -872,6 +884,12 @@
    "sha256": "96055c620f53e7e8d5e84c249ae00e08a254701e92b81842f47e41453a5c9702",
    "size": 7325,
    "mtime": 1796397102
+  },
+  {
+   "path": "rpa_replica/steptrace.py",
+   "sha256": "9bf53db03795108d8bce1c97d1eb00bde5da5fb8d0b690c627094594fb2a7e72",
+   "size": 10280,
+   "mtime": 1797246940
   },
   {
    "path": "rpa_replica/stoplock.py",
@@ -1064,6 +1082,12 @@
    "sha256": "a5a5123cd31b0b25cc38f4e8648977c11870401e1363a5e09992bfa6c3390c9c",
    "size": 8601,
    "mtime": 1795072786
+  },
+  {
+   "path": "tools/plan_audit.py",
+   "sha256": "25d95801cbdecce1ff4277f850cafa59fe0ae87048985e99ec4be9e22246545b",
+   "size": 3764,
+   "mtime": 1797248877
   },
   {
    "path": "tools/release_check.py",
@@ -1859,7 +1883,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612141002,
+ "min_build": 202612141948,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1874,12 +1898,12 @@
  ],
  "expires": "2027-03-14",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.50.exe",
-  "sha256": "2a13b5cad58e88cf4fe1bc2eac64e021d588b71f33396dfbfab9cf70dda985cc",
-  "size": 55748867,
-  "version": "2.16.50",
-  "build": 202612141002
+  "path": "setup/BOSS-Setup-v2.16.51.exe",
+  "sha256": "72fbd61a031dac7f47097474afc62ca4cdedaab1201068bed90f664997a2a47f",
+  "size": 55764797,
+  "version": "2.16.51",
+  "build": 202612141948
  },
- "sig_ed": "8fa837913644b38448cada7a042fbdca4c565b9f6396576249dfae5a3913a56f0c33202eb313f8c6ae7e5b36438af7bb429c4163be410290de8d2f26bc532d0a",
- "sig": "22f7ae49d2a17482cd53078e6e23d33660555a7776e40b76e806ebabf6e2d6b0"
+ "sig_ed": "21bad60ac649d5efb6f2be27c008398c483fcc1074d19c48019352bbe347c9f23c6a5a46170558178a0ad18b8d376f2fcbbca33aa89f63c88fe25191b0627605",
+ "sig": "a83f3363651a8f04b50a157b53da4c06e76cdf5ab96857e9395cb5d49a99c1a1"
 }

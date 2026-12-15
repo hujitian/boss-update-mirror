@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.55",
- "build": 202612151635,
- "patch_stamp": "ddd90780",
+ "version": "2.16.56",
+ "build": 202612152010,
+ "patch_stamp": "6a07945d",
  "patches": 149,
- "created_at": "2026-12-15 19:21:33",
+ "created_at": "2026-12-15 20:10:15",
  "host": "Win10-2026JPCXK",
- "notes": "修复详情页右切稳定性：右切以面板标题为准、读不到只跳过本人不中止整批、dup无证据只跳过、右切点击/面板空读重试；真机4/4验证3次右切连续成功。",
+ "notes": "修复右切详情页打招呼失败仍停批的残留口子：右切时 _greet_in_panel 返回 fail 只跳过本人继续右切，不回列表重发、不 Aborted；非右切保持严格停批。真机 2.16.55 4/4 已验证，13 项右切单测全过。",
  "files": [
   {
    "path": "boot.pyw",
@@ -641,9 +641,9 @@
   },
   {
    "path": "rpa_replica/postguard.py",
-   "sha256": "9dbab500f2b33566a6f39f13d73780cef9d5ec591aaaaf4fabfe603cded207f5",
-   "size": 96746,
-   "mtime": 1797323688
+   "sha256": "4d3966272e469eb78e82a99d8c933c6b6ac00565f244ae56612bcddeb417e76b",
+   "size": 97247,
+   "mtime": 1797336468
   },
   {
    "path": "rpa_replica/postpick.py",
@@ -1907,7 +1907,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612151635,
+ "min_build": 202612152010,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1922,12 +1922,12 @@
  ],
  "expires": "2027-03-15",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.55.exe",
-  "sha256": "3e4b6ea63afc014cb821caba65f097a40c97fb5f2b6b5756d7f8e6dcd93d6e68",
-  "size": 55795077,
-  "version": "2.16.55",
-  "build": 202612151635
+  "path": "setup/BOSS-Setup-v2.16.56.exe",
+  "sha256": "9c24f63198dbc9953bea9f89462c11d55805ad675d988eaf28ffa86eae343f52",
+  "size": 55795201,
+  "version": "2.16.56",
+  "build": 202612152010
  },
- "sig_ed": "e316e3830200e0ec0a8883595d924afadc8ee4832ad0f2b766e2af1064769991e9efafa6f51c2e7b7e71f9659bd36b138ebb128867783b1d43746dcfb2155202",
- "sig": "7f898d0a9338be95165c873eca4e6052304ffde935de6b80f2f92a935e817669"
+ "sig_ed": "06a90a4bea8cd128e5053097205636fe0e8d2894213d24351ab3e069044c9d485af4006f6629d1c46bf853f3e59cad37fe69241c2de4d444d164e0971cdf7f09",
+ "sig": "ea4334f0f868b2bb9dc19f8181ab9b43bdcfd9daa4f8634fe364fe348b9f8038"
 }

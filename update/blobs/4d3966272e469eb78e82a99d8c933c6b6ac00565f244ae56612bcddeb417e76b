@@ -1,0 +1,2182 @@
+# -*- coding: utf-8 -*-
+"""postguard.py —— 切岗位加固（2026-11-23 23:5x）。
+
+现场问题（run5 真机，22:53）
+---------------------------
+    下拉里可见 5 个岗位：失效分析…；品质工程师（IQC/PCBA板卡方向）…；
+                        IQC品质工程师-板卡方向…；销售经理…；区域销售经理…
+    整名和 3 档前缀都过滤不到岗位「采购项目代表（电子与结构物料） _ 深圳 15-17K」，
+    改为逐屏滚动查找
+    岗位列表连滚 2 次都没动，共翻 2 屏
+    WARNING 放宽规则读到的名单里没有当前岗位「失效分析工程师…」—— 这不是岗位下拉
+    ERROR   岗位下拉里找不到 '采购项目代表…'。该账号下现有 0 个岗位：无
+    岗位 采购项目代表… 切换失败，跳过本岗位
+
+7 分钟前（22:46）同一个岗位明明切成功过（下拉里就在第 3 个）。所以不是岗位被
+删了，是**这一次下拉只渲染出 5 条、搜索框过滤不生效、滚也滚不动**，程序据此
+得出「该账号下 0 个岗位」的错误结论，然后整岗跳过 —— 多岗位串跑时最要命：
+一个岗位静默 0 个，后面全乱。
+
+怎么修
+------
+包 `GreetRunner.select_post`：原来的两次尝试都失败后，不直接放弃，先
+**换一套现场**再试一次（一次性的、有上限的）：
+
+1. 窗口还原 / 最大化 / 拉到前台（下拉只渲染半截多半是窗口状态问题）；
+2. 关掉下拉、清掉搜索框里的残留过滤（实测 ctrl+a/delete 有时清不掉，
+   要连清两次）；
+3. 回「推荐」页 + F5 重载，等页面读得出字；
+4. 再走一遍原版 select_post；
+5. 还不行 → 写清楚诊断（下拉读到几条、当前岗位是什么、窗口状态），
+   返回 False。**不改判定、不动数据**，只是把「静默 0 个」变成「明确失败」。
+
+注意：本补丁不会自己重启客户端 —— 重开客户端会丢登录态/丢页面，属于人的决定。
+"""
+import os
+import time
+
+STATE = {"tries": 0, "absent": {}}
+
+# ---------------------------------------------- 切岗墙钟上限（2026-11-29）
+# 现场：客户端页面挂死（掉线横幅挡着）时，一次切岗能在「点开顶部岗位选择器」
+# 这一步耗掉 90 秒以上，整批看着像卡住。原版内部每一小步都有超时，但没有
+# 「整次切岗最多多久」的墙钟；超时之后也没有动作去把没收起的下拉关掉。
+# 这里补两件事（不碰判定、不碰点击坐标）：
+#   ① 单次切岗超过 BOSS_SWITCH_MAX（默认 90 秒）→ 给客户端发一次 ESC，
+#      把没收起的下拉/浮层关掉，让它内部循环尽快返回 False；
+#   ② 两次尝试都超时/失败 → 照原版语义返回 False（= 跳过本岗、继续下一岗，
+#      不会停整批），并在日志里写清楚「跳过本岗，整批继续」。
+_SWITCH = {"max": 90.0, "esc": 0, "timeout": 0}
+
+
+def _switch_max():
+    try:
+        import os
+        v = float(os.environ.get("BOSS_SWITCH_MAX") or 90.0)
+        return v if v > 0 else 90.0
+    except Exception:
+        return 90.0
+
+
+def _client_hwnd():
+    """BOSS 客户端主窗（boss-zhipin.exe，面积最大的可见窗）。只读。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        try:
+            from rpa_replica import w32u
+        except Exception:
+            from . import w32u
+        u = w32u.u32()
+        k = w32u.k32()
+        out = []
+
+        @w32u.WNDENUMPROC
+        def _cb(hwnd, _l):
+            try:
+                if not u.IsWindowVisible(hwnd):
+                    return True
+                pid = wintypes.DWORD()
+                u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                h = k.OpenProcess(0x1000, False, pid.value)   # QUERY_LIMITED_INFORMATION
+                if not h:
+                    return True
+                try:
+                    buf = ctypes.create_unicode_buffer(600)
+                    size = wintypes.DWORD(600)
+                    if not k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                        return True
+                    exe = (buf.value or "").lower()
+                finally:
+                    k.CloseHandle(h)
+                if "boss-zhipin" not in exe:
+                    return True
+                r = wintypes.RECT()
+                if not u.GetWindowRect(hwnd, ctypes.byref(r)):
+                    return True
+                area = max(0, r.right - r.left) * max(0, r.bottom - r.top)
+                if area > 200000:
+                    out.append((area, int(hwnd)))
+            except Exception:
+                pass
+            return True
+
+        w32u.enum(_cb)
+        out.sort(reverse=True)
+        return out[0][1] if out else 0
+    except Exception:
+        return 0
+
+
+def _esc_client(log=None):
+    """给客户端发一次 ESC：关掉没收起的下拉/浮层。不点任何按钮、不确认任何东西。"""
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        hwnd = _client_hwnd()
+        if not hwnd:
+            return 0
+        # 注意：绝不 ShowWindow(SW_RESTORE) —— 那会把最大化的窗口还原成普通尺寸，
+        # 坐标点击就全偏了（winfix 专门处理最小化，这里只借前台发键）。
+        try:
+            u.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+        time.sleep(0.15)
+        VK_ESC = 0x1B
+        u.keybd_event(VK_ESC, 0, 0, 0)
+        time.sleep(0.03)
+        u.keybd_event(VK_ESC, 0, 2, 0)     # KEYEVENTF_KEYUP
+        _SWITCH["esc"] += 1
+        if callable(log):
+            try:
+                log("[切岗] 已给客户端发 ESC，收掉没收起的下拉/浮层（累计 %d 次）"
+                    % _SWITCH["esc"])
+            except Exception:
+                pass
+        return 1
+    except Exception:
+        return 0
+
+
+def _arm_switch_watch(seconds, flag, log=None, name=""):
+    """后台看门狗：单次切岗超过 seconds 还没回来 → ESC 收下拉。"""
+    def _run():
+        try:
+            end = time.time() + max(1.0, float(seconds))
+            while time.time() < end:
+                if flag.get("done"):
+                    return
+                time.sleep(0.5)
+            if flag.get("done"):
+                return
+            flag["hit"] = True
+            _SWITCH["timeout"] += 1
+            # 先发 ESC（真正的动作），日志怎么调都行 —— 日志签名不对绝不能
+            # 把 ESC 一起吞掉（离线回归 6.3 就是这么抓出来的）。
+            _esc_client(log)
+            msg = ("[切岗] 「%s」单次切岗超过 %.0f 秒还没回来 —— 已按 ESC 收下拉，"
+                   "让它尽快返回（本次超时累计 %d 次）"
+                   % (name, seconds, _SWITCH["timeout"]))
+            for fn in ((lambda: log(msg)) if callable(log) else None,
+                       (lambda: log("warning", msg)) if callable(log) else None):
+                try:
+                    if fn is not None:
+                        fn()
+                        break
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+    try:
+        import threading
+        t = threading.Thread(target=_run, name="switch-watch", daemon=True)
+        t.start()
+        return t
+    except Exception:
+        return None
+
+# ---------------------------------------------- 消息页 → 推荐页（2026-11-28 21:2x）
+# 现场（用户截图，21:04）：客户端停在「消息」页，跑批卡在阶段 5/12 第 19 步
+# 「点开顶部岗位选择器」，日志每 12 秒刷一遍：
+#   导航兜底不点：当前页面状态是 unknown（登录/验证页只能人来做）
+#   没点到「推荐」导航（元素和左边缘 Hyperlink 都没找到，页面可能还在加载）
+#   → 找不到顶部岗位选择器，无法切换岗位 → 整批跳过这一岗
+#
+# 真因（只读实测，窗口 1923×1215）：
+#   · 消息页的无障碍树里**没有**「推荐」这个 Hyperlink，只有「消息」「全部职位」
+#     「更多」「未选中联系人」这些字；所以 login_state() 既没有 Hyperlink 可认、
+#     也没有岗位名里的 " _ " 可认 → 返回 "unknown"；
+#   · _click_nav_by_coords() 见到 unknown 就拒点（这是防验证页的闸门，必须留）；
+#   · 于是「要回推荐页 → 得先点导航 → 但状态 unknown 不许点」死循环。
+#   · 即使放行，老兜底点也算错：NAV_RECOMMEND_POINT=(61,292) 按 1280×800 参考、
+#     缩放上限 1.35，这窗口算出来 (82,443) —— 实测「消息」中心 y=300、「更多」
+#     y=852，9 项等距行距 69，「推荐」应在 (96,368)，(82,443) 落在「搜索」上。
+#
+# 修法（三处，都包在现有补丁里，不加补丁编号）：
+#   ① login_state：unknown 且窗口是消息页特征（≥2 个标记 + 文本 ≥40 条）→ logged_in；
+#   ② _nav_recommend_point：有「消息/更多」锚点就按行距插值算「推荐」；
+#   ③ _goto_recommend：在消息页上先按锚点点「推荐」，核对到「筛选」再返回 True。
+# 登录页/验证页一律不碰：出现登录或验证字样直接不点，交回原生流程。
+_CHAT_MARKS = ("新招呼", "沟通中", "已约面", "全部职位", "未选中联系人", "列表只展示近30天")
+# 2026-12-15（操作者截图：消息页空态「未选中联系人」卡在「第1步 读岗位」90 秒）：
+# 旧判据要 ≥2 个标记 + ≥40 条文字，窗口小 / 树只读一半就漏判成 other，
+# msgnav 的 _nav_from_chat 直接不动手。现在：有强特征（消息页空态/底部说明）即可认；
+# 但必须先排除「推荐页」（有工具栏筛选入口 / 页面身份 Document 是列表页），
+# 免得在正常推荐页上误判成消息页、把列表点走。
+_CHAT_STRONG = ("未选中联系人", "列表只展示近30天")
+_STOP_MARKS = ("APP扫码", "扫码登录", "使用招聘者身份登录", "自动登录该设备",
+               "异常访问行为", "完成以下验证", "安全验证", "完成验证后即可正常使用")
+_NAV = {"loc": None}
+_NAV_SEEN = {"chat": False}
+
+
+def _prod_cfg():
+    """生产那只 locator 用的 cfg —— `AppConfig.load().greet`（一个 GreetConfig）。
+
+    2026-12-06 查出来的坑：原来这里传的是 `AppConfig.load()` 本身。AppConfig 只有
+    beisen/greet/job_codes/notify/recruitment_hr/runtime/score 七个字段，**没有 elements**；
+    而冻结的 BossLocator.spec / _post_view / _post_items_relaxed 读的都是 `self.cfg.elements`
+    （boss_greet.py:5511）。也就是说这只「只读 locator」一旦被谁拿去调 element()/post_items()/
+    spec()，就抛 AttributeError —— 跟探针里 BossLocator(None, hwnd) 抛的是同一条
+    `'NoneType' object has no attribute 'elements'` 的兄弟错误。
+    现在只有 _texts 用它（读文字不碰 cfg.elements），所以线上没炸；但这是个随时会踩的雷，
+    改成跟生产一致：拿 .greet。拿不到（老配置结构）就退回 AppConfig 本体，至少别在
+    读文字的路上炸。
+    """
+    from . import config as cfgmod
+    app = cfgmod.AppConfig.load()
+    g = getattr(app, "greet", None)
+    return g if g is not None else app
+
+
+def _loc_for(hwnd):
+    """只读用的 locator（自己一份，不碰跑批那只）。"""
+    from . import boss_greet as bg
+    loc = _NAV.get("loc")
+    if loc is None:
+        loc = bg.BossLocator(_prod_cfg())
+        _NAV["loc"] = loc
+    loc.hwnd = int(hwnd)
+    return loc
+
+
+# 2026-12-06 实机（2560x1600，已加载 130 张卡 / 树 4711 节点）：_texts 走的是冻结的
+# loc._text_pairs() —— 整窗读**全部**文字 + 矩形，一遍 7.8 秒；而 login_state（登录态判
+# 「消息页」）、_goto_recommend、回推荐、导航锚点这几处要的都是卡片列表**外面**的字
+# （左导航、工具栏、弹窗）。现在先只读容器外面：认得出卡片列表容器就走这条（约 0.2 秒），
+# 认不出（消息页 / 登录页 / 验证页 / 详情页）照旧整窗。
+# 页面判定带自检：头 3 次 + 之后每 100 次，拿整窗（连卡片里的字一起）再判一遍，
+# 判出来不一样就按整窗算。BOSS_POSTGUARD_OUTSIDE=0 退回整窗。
+_OUT = {"fast": 0, "full": 0, "diff": 0, "checks": 0, "n": 0, "off": False, "t": 0.0}
+_LOG = [None]
+
+
+def _outside_on():
+    return os.environ.get("BOSS_POSTGUARD_OUTSIDE", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def _say(msg):
+    try:
+        if _LOG[0] is not None:
+            _LOG[0](msg)
+    except Exception:
+        pass
+
+
+def _texts_outside(loc):
+    """窗口里、卡片列表容器**之外**的全部非空文字 [(名字, 矩形)]（树的先序，跟 _text_pairs 同序）。
+
+    认不出卡片容器 / 读不完整 → None（调用方走整窗原路）。
+    """
+    from . import uiafast as uf
+    box = uf._fast_list_box(loc)
+    if box is None:
+        return None
+    try:
+        b_r = box.rect
+    except Exception:
+        return None
+    out = []
+    seen = [False]
+    stack = [loc.window()]
+    while stack:
+        el = stack.pop()
+        try:
+            ct = el.control_type
+            if not seen[0] and ct == "List" and el.rect == b_r:
+                seen[0] = True
+                continue                       # 卡片子树整块不进
+            if ct == "Text":
+                nm = (el.name or "").strip()
+                if nm:
+                    out.append((nm, el.rect))
+            kids = el.children
+        except Exception:
+            return None
+        stack.extend(reversed(kids))
+    return out if seen[0] else None
+
+
+def _full_texts(loc):
+    return [(str(nm or "").strip(), el.rect)
+            for el, nm in loc._text_pairs() if str(nm or "").strip()]
+
+
+def _texts(hwnd):
+    """[(名字, 矩形)]；读不到就空。"""
+    try:
+        loc = _loc_for(hwnd)
+        loc._pg_outside = False
+        if _outside_on() and not _OUT["off"]:
+            out = _texts_outside(loc)
+            if out is not None:
+                loc._pg_outside = True
+                _OUT["fast"] += 1
+                if _OUT["fast"] == 1:
+                    _say("[导航] 页面文字改读「卡片列表外面」（%d 条，约 0.2 秒；整窗读全部文字要 7~8 秒）"
+                         "—— 页面判定头 3 次跟整窗对一遍；BOSS_POSTGUARD_OUTSIDE=0 退回整窗" % len(out))
+                return loc, out
+        out = _full_texts(loc)
+        _OUT["full"] += 1
+        return loc, out
+    except Exception:
+        return None, []
+
+
+def _kind_of(names, hwnd=None):
+    """页面身份：stop（登录/验证）/ feed（推荐页）/ chat（消息页）/ other。
+
+    2026-12-15：新增 feed 与强消息标记，并把页面身份（pagename 的 Document 名）
+    作为 feed 的第二判据。顺序必须先 stop，再 feed，再 chat，最后 other ——
+    推荐页上永远优先认成 feed，绝不把打招呼页误判成消息页再点走。
+    """
+    if not names:
+        return "other", [], 0
+    stop = [m for m in _STOP_MARKS if any(m in n for n in names)]
+    if stop:
+        return "stop", stop, len(names)
+    feed = False
+    try:
+        from . import navmatch as _nm
+        feed = any(_nm.is_filter_entry(x) for x in names)
+    except Exception:
+        feed = False
+    if not feed and hwnd:
+        try:
+            from . import pagename as pn
+            info = pn.page_id(int(hwnd)) or {}
+            if str(info.get("kind") or "") in ("list", "list_nofilter"):
+                feed = True
+        except Exception:
+            pass
+    if feed:
+        return "feed", ["筛选"], len(names)
+    chat = [m for m in _CHAT_MARKS if any(m in n for n in names)]
+    strong = [m for m in _CHAT_STRONG if any(m in n for n in names)]
+    if strong or len(chat) >= 2:
+        hits = strong + [m for m in chat if m not in strong]
+        return "chat", hits, len(names)
+    return "other", chat, len(names)
+
+
+def page_kind(hwnd):
+    """返回 (kind, 命中标记, 文本条数)：kind ∈ chat / feed / stop / other。"""
+    _loc, items = _texts(hwnd)
+    names = [n for n, _r in items]
+    kind, hits, n = _kind_of(names, hwnd)
+    if _loc is not None and getattr(_loc, "_pg_outside", False):
+        _OUT["n"] += 1
+        if _OUT["n"] <= 3 or _OUT["n"] % 100 == 0:
+            # 自检：只看卡片外面的字判出来的页面，跟整窗（连卡片里的字一起算）是不是同一个。
+            # 不一样（多半是某个候选人的卡里带了「沟通中」之类的词）就按整窗算。
+            _OUT["checks"] += 1
+            try:
+                fk = _kind_of([nm for nm, _r in _full_texts(_loc)], hwnd)
+            except Exception:
+                fk = None
+            if fk is not None and fk[0] != kind:
+                _OUT["diff"] += 1
+                now = time.time()
+                if now - _OUT["t"] >= 60.0:
+                    _OUT["t"] = now
+                    _say("[导航] 页面判定：只看卡片外面的字是「%s」，连卡片里的字一起算是「%s」—— 按整窗算"
+                         % (kind, fk[0]))
+                return fk
+    return kind, hits, n
+
+
+def _point_from_items(hwnd, items):
+    """用已经读到的 items 算「推荐」屏幕坐标（不重复读树）。"""
+    from . import win32 as w
+    if not items:
+        return None, "读不到窗口文本"
+    try:
+        wr = w.window_rect(int(hwnd))
+    except Exception as exc:
+        return None, "读窗口矩形失败：%s" % exc
+    ww = max(1, wr[2] - wr[0])
+
+    def pick(name, last=False):
+        cand = []
+        for nm, r in items:
+            if nm == name and (r[0] - wr[0]) < ww * 0.15:
+                cand.append(r)
+        if not cand:
+            return None
+        return max(cand, key=lambda x: x[1]) if last else min(cand, key=lambda x: x[1])
+
+    a = pick("消息")
+    if a is None:
+        return None, "树里没有「消息」锚点"
+    x = int(round((a[0] + a[2]) / 2.0))
+    y_msg = (a[1] + a[3]) / 2.0
+    b = pick("更多", last=True)
+    if b is None:
+        pitch, why = 69.0, "只有「消息」锚点，按默认行距 69"
+    else:
+        y_more = (b[1] + b[3]) / 2.0
+        pitch = (y_more - y_msg) / 8.0
+        why = "消息 y=%.0f / 更多 y=%.0f，行距 %.1f" % (y_msg, y_more, pitch)
+        if not (30.0 <= pitch <= 120.0):
+            return None, "行距不合理（%.1f），不敢点" % pitch
+    return (x, int(round(y_msg + pitch))), why
+
+
+def recommend_point(hwnd):
+    """按「消息/更多」两个锚点插值算左侧导航「推荐」的**屏幕坐标**。
+
+    2026-12-06 实机（窗口化 1920×1212 @(320,164)）：clickxy 上线之后
+    filter_ui.click 收的是屏幕坐标，这里原来减掉窗口原点返回窗口相对坐标 ——
+    窗口不在 (0,0) 时每一下都点在窗口外面（消息页回推荐要白等 8 秒再走兜底）。
+    最大化 (-11,-11) 只偏 11px 还在控件里，所以这个错一直没暴露。
+    """
+    _loc, items = _texts(hwnd)
+    return _point_from_items(hwnd, items)
+
+
+def page_probe(hwnd):
+    """一次读树拿全：页面身份 + 推荐坐标（避免旧路径连读三遍整窗 20 多秒）。
+
+    返回 dict：hwnd / kind(chat|feed|stop|other) / hits / n / pt / why / ms。
+    pt 优先用本次读到的 items 算（省一次整窗读）；没有「消息」锚点才回退
+    recommend_point()（navslot 的槽位兜底挂在那里）。
+    """
+    t0 = time.time()
+    hwnd = int(hwnd)
+    _loc, items = _texts(hwnd)
+    names = [n for n, _r in items]
+    if not names:
+        # postguard 自己的 _texts 读不到（根塌/换根中）时，换 scene 的懒读再试一次：
+        # 只要名字能读出「消息页/推荐页/登录页」特征，就至少能判对页面，不用干等。
+        try:
+            from . import scene
+            names = [str(x or "").strip() for x in
+                     (scene._short_texts(hwnd, limit=120) or [])
+                     if str(x or "").strip()]
+        except Exception:
+            names = []
+    kind, hits, n = _kind_of(names, hwnd)
+    pt, why = None, ""
+    if items:
+        try:
+            pt, why = _point_from_items(hwnd, items)
+        except Exception as exc:
+            pt, why = None, "算「推荐」坐标失败：%s" % exc
+    if pt is None and kind in ("chat", "other"):
+        try:
+            pt2, why2 = recommend_point(hwnd)
+            if pt2:
+                pt, why = pt2, why2
+        except Exception:
+            pass
+    return {"hwnd": hwnd, "kind": kind, "hits": list(hits or []), "n": n,
+            "pt": pt, "why": why or "", "ms": int((time.time() - t0) * 1000)}
+
+
+def nav_click_recommend(hwnd, log=print, wait=8.0, probe=None, allow_other=False):
+    """消息页/其他页上按锚点点左侧「推荐」，点完核对到推荐页特征才算成。
+
+    2026-12-15：可传 probe（page_probe 的结果）复用同一次读树；默认只对 chat 动手，
+    allow_other=True 时对「认得出左导航锚点、且不是 stop/feed」的 other 页也点回推荐
+    （读岗位前从职位/搜索页回来用），feed 页永远不动。
+
+    2026-12-06 实机改（navmatch）：核对判据从
+        "筛选" == t  or  "不合适" in t  or  "打招呼" in t
+    换成「工具栏筛选入口（筛选 / 筛选·N）」。原判据在健康列表页上实测恒 False
+    （真名是「筛选·16」；「打招呼」全是 Button 而 scene._short_texts 只收 Text；
+    「不合适」列表页上没有这个控件）→ 这条兜底 100% 判失败。BOSS_NAVMATCH=0 可退回。
+    """
+    from . import filter_ui
+    from . import scene
+    from . import navmatch as _nm
+    hwnd = int(hwnd)
+    if probe is None:
+        probe = page_probe(hwnd)
+    kind = probe.get("kind") or "other"
+    hits = probe.get("hits") or []
+    n = int(probe.get("n") or 0)
+    if kind == "stop":
+        log("[导航] 当前是登录/验证页（%s），不点导航" % "、".join(hits[:2]))
+        return False
+    if kind == "feed":
+        return False
+    if kind != "chat" and not (allow_other and kind == "other"):
+        return False
+    pt = probe.get("pt")
+    why = probe.get("why") or ""
+    if not pt:
+        if kind == "chat":
+            log("[导航] 消息页兜底算不出「推荐」坐标：%s" % why)
+        else:
+            log("[导航] 当前页认不出「推荐」位置（%s）" % why)
+        return False
+    x, y = pt
+    if kind == "chat":
+        log("[导航] 认出消息页（%s；文本 %d 条），按锚点点「推荐」屏幕坐标 (%d,%d)：%s"
+            % ("、".join(hits[:3]), n, x, y, why))
+    else:
+        log("[导航] 当前不是推荐页（other；文本 %d 条），按左导航锚点点「推荐」屏幕坐标 (%d,%d)：%s"
+            % (n, x, y, why))
+    try:
+        filter_ui.click(x, y, hwnd, 0.05)
+    except Exception as exc:
+        log("[导航] 点「推荐」失败：%s" % exc)
+        return False
+    end = time.time() + float(wait)
+    while time.time() < end:
+        time.sleep(0.6)
+        try:
+            now = scene._short_texts(hwnd, limit=200)
+        except Exception:
+            now = []
+        if _nm.on_list_texts(now):
+            log("[导航] 已回到推荐页（文本 %d 条；筛选入口=%s）"
+                % (len(now), _nm.STATE.get("last_mark") or "?"))
+            return True
+    log("[导航] 点了「推荐」但 %.0f 秒内没看到推荐页特征（不硬来，交回原生流程）" % float(wait))
+    return False
+
+
+def _install_nav(log=print):
+    """装三处：登录态认消息页 / 推荐坐标按锚点算 / 回推荐页前先点导航。"""
+    from . import boss_greet as bg
+    done = []
+
+    loc_cls = getattr(bg, "BossLocator", None)
+    if loc_cls is not None:
+        orig_ls = getattr(loc_cls, "login_state", None)
+        if orig_ls is not None and not getattr(orig_ls, "_chatfix", False):
+            def login_state_chat(self, *a, **k):
+                st = orig_ls(self, *a, **k)
+                if st != "unknown":
+                    return st
+                hwnd = getattr(self, "hwnd", None)
+                if not hwnd:
+                    return st
+                try:
+                    kind, hits, n = page_kind(hwnd)
+                except Exception:
+                    return st
+                if kind in ("chat", "feed"):
+                    if not _NAV_SEEN["chat"]:
+                        _NAV_SEEN["chat"] = True
+                        log("[导航] %s判为已登录（%s；文本 %d 条）—— 原先这里判 "
+                            "unknown，导航兜底会因此拒点"
+                            % ("推荐页" if kind == "feed" else "消息页",
+                               "、".join(hits[:3]), n))
+                    return "logged_in"
+                return st
+
+            login_state_chat._chatfix = True
+            login_state_chat.__name__ = "login_state"
+            loc_cls.login_state = login_state_chat
+            done.append("登录态认消息页")
+
+    orig_pt = getattr(bg, "_nav_recommend_point", None)
+    if orig_pt is not None and not getattr(orig_pt, "_anchorfix", False):
+        def nav_point_anchored(hwnd, *a, **k):
+            try:
+                pt, _why = recommend_point(hwnd)
+                if pt:
+                    return pt
+            except Exception:
+                pass
+            # 冻结原版给的是窗口相对坐标（按 1280×800 换算），调用方
+            # _click_nav_by_coords 走 filter_ui.click → 要屏幕坐标，这里补上窗口原点。
+            out = orig_pt(hwnd, *a, **k)
+            try:
+                from . import win32 as w
+                wr = w.window_rect(int(hwnd))
+                return (int(wr[0]) + int(out[0]), int(wr[1]) + int(out[1]))
+            except Exception:
+                return out
+
+        nav_point_anchored._anchorfix = True
+        bg._nav_recommend_point = nav_point_anchored
+        done.append("推荐坐标按锚点算")
+
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is not None:
+        orig_goto = getattr(cls, "_goto_recommend", None)
+        if orig_goto is not None and not getattr(orig_goto, "_chatfix", False):
+            def goto_chat(self, *a, **k):
+                hwnd = None
+                try:
+                    hwnd = self._hwnd_int()
+                except Exception:
+                    hwnd = getattr(getattr(self, "loc", None), "hwnd", None)
+                if hwnd:
+                    try:
+                        probe = page_probe(hwnd)
+                    except Exception:
+                        probe = None
+                    if probe and probe.get("kind") in ("chat", "other") \
+                            and nav_click_recommend(hwnd, log, probe=probe,
+                                                    allow_other=True):
+                        return True
+                return orig_goto(self, *a, **k)
+
+            goto_chat._chatfix = True
+            goto_chat.__name__ = "_goto_recommend"
+            cls._goto_recommend = goto_chat
+            done.append("消息页先回推荐")
+
+    if done:
+        log("[导航] 已装：%s（消息页/非推荐页才点；推荐页不点；登录页/验证页照旧不点）"
+            % "；".join(done))
+    return bool(done)
+
+
+def _diag(runner, log):
+    """一行诊断：窗口 + 下拉里读到几条 + 当前岗位。"""
+    bits = []
+    try:
+        from . import filterguard
+        bits.append(filterguard._diag())
+    except Exception:
+        pass
+    try:
+        items = runner.loc.post_items() or []
+        names = []
+        for it in items[:8]:
+            names.append(str(getattr(it, "name", "") or "").strip())
+        bits.append("下拉读到 %d 条%s" % (len(items),
+                                      ("：" + "、".join(n for n in names if n))
+                                      if names else ""))
+    except Exception as exc:
+        bits.append("下拉读不到（%s）" % exc)
+    try:
+        cur = runner.loc.current_post_name()
+        bits.append("当前岗位=%r" % (cur,))
+    except Exception:
+        pass
+    try:
+        procs, wins = _client_instances()
+        if procs or wins:
+            bits.append("客户端实例 %s 进程/%s 主窗" % (procs, wins))
+    except Exception:
+        pass
+    return "；".join(bits)
+
+
+def _client_instances():
+    """本机现在有几个 boss-zhipin 进程 / 几只像主窗的窗（只读，不杀不启）。
+
+    2026-12-05 真机：02:56 那次「换新」重开之后机器上留了 9 个 boss-zhipin.exe，
+    顶部下拉能读出 5 行，但 Esc 关不掉、点行也不生效 —— 下拉多半挂在残留实例上。
+    """
+    procs = -1
+    try:
+        import psutil
+        n = 0
+        for p in psutil.process_iter(["name"]):
+            try:
+                if (p.info.get("name") or "").lower() == "boss-zhipin.exe":
+                    n += 1
+            except Exception:
+                continue
+        procs = n
+    except Exception:
+        procs = -1
+    wins = -1
+    try:
+        import ctypes
+        from ctypes import wintypes
+        from . import w32u
+        u = w32u.u32()
+        k = w32u.k32()
+        seen = set()
+
+        @w32u.WNDENUMPROC
+        def _cb(hwnd, _l):
+            try:
+                if not u.IsWindowVisible(hwnd):
+                    return True
+                pid = wintypes.DWORD()
+                u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                h = k.OpenProcess(0x1000, False, pid.value)
+                if not h:
+                    return True
+                try:
+                    buf = ctypes.create_unicode_buffer(600)
+                    size = wintypes.DWORD(600)
+                    if not k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                        return True
+                    exe = (buf.value or "").lower()
+                finally:
+                    k.CloseHandle(h)
+                if "boss-zhipin" not in exe or "daemon" in exe:
+                    return True
+                r = wintypes.RECT()
+                if not u.GetWindowRect(hwnd, ctypes.byref(r)):
+                    return True
+                if (r.right - r.left) * (r.bottom - r.top) > 200000:
+                    seen.add(pid.value)
+                return True
+            except Exception:
+                return True
+
+        u.EnumWindows(_cb, 0)
+        wins = len(seen)
+    except Exception:
+        wins = -1
+    return procs, wins
+
+
+def _dropdown_names(runner):
+    """下拉里现在读得到的岗位名（读不到就空表）。"""
+    try:
+        items = runner.loc.post_items() or []
+    except Exception:
+        return []
+    out = []
+    for it in items:
+        n = str(getattr(it, "name", "") or "").strip()
+        if n:
+            out.append(n)
+    return out
+
+
+def _post_name_key(value):
+    """规范化岗位名，但不做任意子串匹配。
+
+    下拉可能把长标题显示成带省略号的前缀；这类截断可以安全比较。
+    反过来，短词（例如“工程师”）不能命中“高级工程师”，否则岗位缺失
+    判定会被错误抑制，进而把切岗失败当成岗位不存在。
+    """
+    try:
+        import re
+        text = re.sub(r"\\s+", " ", str(value or "").strip())
+    except Exception:
+        text = str(value or "").strip()
+    return text.rstrip("….").rstrip()
+
+
+def _same_post(a, b):
+    raw_a = str(a or "").strip()
+    raw_b = str(b or "").strip()
+    a = _post_name_key(raw_a)
+    b = _post_name_key(raw_b)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    # 只有明确带省略号的那一侧才允许按显示截断前缀匹配。
+    trunc_a = raw_a.endswith(("…", "..."))
+    trunc_b = raw_b.endswith(("…", "..."))
+    if trunc_a and b.startswith(a):
+        return True
+    if trunc_b and a.startswith(b):
+        return True
+    return False
+
+
+def post_absent(name):
+    """这个岗是不是已经被判成「账号下拉里根本没有」。
+
+    runsteady / quotafill 用它决定不再为这一岗空转重试。
+    开关 BOSS_ABSENT_GUARD=0 关掉（回到改之前：照旧重试）。
+    """
+    try:
+        import os as _os
+        if str(_os.environ.get("BOSS_ABSENT_GUARD", "1")).strip().lower() in (
+                "0", "false", "off", "no"):
+            return False
+    except Exception:
+        pass
+    try:
+        return str(name or "") in (STATE.get("absent") or {})
+    except Exception:
+        return False
+
+
+def post_absent_safe(name):
+    """给别的补丁用：这岗是不是被判过「不在账号下拉里」；判不了就当没判过。"""
+    try:
+        return bool(post_absent(name))
+    except Exception:
+        return False
+
+
+def _note_absent(name, seen, log=None):
+    """两次换现场后下拉名单一模一样、且都不含目标岗 → 记成「这岗不在账号里」。
+
+    多实例（残留 boss-zhipin 进程 / 多只主窗）时**不判**：那种情况下拉可能挂在
+    别的实例上，点不动、读到的名单也不可信，判了会把真存在的岗位误伤成「没有」。
+    """
+    rows = None
+    try:
+        if not name or len(seen) < 2:
+            return False
+        a, b = seen[0], seen[1]
+        if not a or tuple(a) != tuple(b):
+            return False
+        if any(_same_post(n, name) for n in a):
+            return False
+        procs, wins = _client_instances()
+        if (procs > 1) or (wins > 1):
+            if log is not None:
+                try:
+                    log("warning",
+                        "[切岗加固] 本机现在有 %s 个 boss-zhipin 进程 / %s 只主窗"
+                        "（残留实例）—— 下拉可能挂在别的实例上，Esc 关不掉、点行不生效"
+                        "都正常。这次不判「岗位不在账号里」；请先清掉残留实例"
+                        "（或重开客户端）再跑这一岗。", procs, wins)
+                except Exception:
+                    pass
+            return False
+        rows = list(a)
+        STATE.setdefault("absent", {})[str(name)] = {
+            "rows": rows, "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    except Exception:
+        return False
+    if log is not None:
+        try:
+            log("warning",
+                "[切岗加固] 两次换现场后下拉读到的岗位名单一模一样（%d 个：%s），"
+                "里面没有「%s」—— 这个岗多半已经不在账号里了（关闭/改名/换号）。"
+                "本批不再为它重试；请点界面上的「从客户端读岗位」刷新名单，"
+                "或把这一岗从本批名单里去掉。",
+                len(rows), "、".join(rows[:6]), name)
+        except Exception:
+            pass
+    return True
+
+
+def _reset_view(runner, log):
+    """换一套现场：还原窗口 → 清下拉/搜索 → 回推荐页 → F5 等页面稳。"""
+    try:
+        from . import winfix
+        winfix.restore_boss_window()
+        # 2026-12-07：窗口跑到屏幕外时切岗会一直「点开岗位下拉失败」，
+        # 这里顺手看一眼、摆回来（已经在屏内就是空操作，0 成本）。
+        try:
+            _st, _why = winfix.ensure_on_screen(0)
+            if _st == "fixed":
+                log("[切岗加固] %s" % _why)
+            elif _st == "fail":
+                log("[切岗加固] 窗口不在屏幕里且摆不回去：%s —— 切岗会失败，"
+                    "请手动把客户端拉到屏幕里" % _why)
+        except Exception as _exc:
+            log("[切岗加固] 窗口位置检查跳过：%s" % _exc)
+    except Exception as exc:
+        log("[切岗加固] 还原窗口失败（继续）：%s" % exc)
+    try:
+        hwnd = runner._hwnd_int()
+        from . import win32
+        win32.set_foreground(hwnd)
+        keep = False
+        try:
+            from . import winmode
+            keep = winmode.keep_window()
+        except Exception:
+            keep = False
+        if not keep:
+            win32.show_window(hwnd, 3)          # SW_MAXIMIZE
+    except Exception:
+        pass
+    for _ in range(2):
+        try:
+            runner.loc.close_post_dropdown()
+        except Exception:
+            pass
+        try:
+            runner.loc.clear_post_search()
+        except Exception:
+            pass
+        time.sleep(0.4)
+    try:
+        runner._goto_recommend()
+    except Exception as exc:
+        log("[切岗加固] 回推荐页失败（继续）：%s" % exc)
+    try:
+        runner._reload_list_page()
+    except Exception:
+        pass
+    try:
+        runner._wait_post_selector(12.0)
+    except Exception:
+        pass
+
+
+def _fast_dropdown(log):
+    """下拉第一次打开只渲染 5 条、搜索框过滤恒返回 0、滚也滚不动 ——
+    而「关掉重开」一次立刻就是完整列表（2026-11-24 00:5x 板卡这岗实测：
+    5 档前缀各 8~11 秒 + 逐屏滚 28 秒，最后重开下拉直接找到，白花 ~70 秒）。
+
+    做法：包 BossLocator.open_post_dropdown —— 打开后读条目数，少于 8 条
+    就关掉重开一次。不判断、不改数据，只是把「白等 70 秒」变成「多花 1 秒」。
+    """
+    from . import boss_greet
+
+    loc_cls = getattr(boss_greet, "BossLocator", None)
+    if loc_cls is None:
+        return False
+    orig = getattr(loc_cls, "open_post_dropdown", None)
+    if orig is None or getattr(orig, "_fast_dd", False):
+        return False
+
+    def open_post_dropdown_fast(self, attempts=4):
+        ok = orig(self, attempts)
+        if not ok:
+            return ok
+        n = 0
+        try:
+            n = len(self.post_items() or [])
+        except Exception:
+            pass
+        # 2026-12-07 实测（probe\_dd_open_cost_log.txt）：
+        #   冻结原版连开 3 次 —— 3.22s / 4.31s / 3.82s，**每次都是 5 行**；
+        #   带这层补丁开一次 —— **10.25s**，还是 5 行。
+        # 下拉的列表容器是 List(1283,256)-(1931,590)，只有 334px 高、**没有滚动条**，
+        # 恒定只渲染 5 行（实测 66px/行）。所以「第一次只渲染 5 条、关掉重开就是完整
+        # 列表」这个 2026-11-24 的结论**已经不成立** —— 阈值 8 永远达不到，每次打开
+        # 都白跑第二遍，净亏 6.4 秒/次；一轮 15 个岗要开 16 次下拉 ≈ 白烧 100 秒。
+        # 现在只有「明显没渲染出来」（少于 3 行）才重开；5 行是正常满窗，直接认。
+        # 岗位一个都不会少：`collect_post_names` 本来就是靠滚动读全的（实测 15/15），
+        # postguard 的 `scroll_jump` 也是按名单序号滚过去的，不依赖首屏条数。
+        # 环境变量 BOSS_FASTDROPDOWN_MIN 可调（默认 3）；设成 8 = 回到改前行为。
+        try:
+            import os as _os
+            _min = int(_os.environ.get("BOSS_FASTDROPDOWN_MIN", "3") or 3)
+        except Exception:
+            _min = 3
+        if n >= _min:
+            return True
+        try:
+            self.close_post_dropdown()
+        except Exception:
+            pass
+        time.sleep(0.35)
+        ok2 = orig(self, attempts)
+        m = 0
+        try:
+            m = len(self.post_items() or [])
+        except Exception:
+            pass
+        try:
+            log("[下拉加固] 第一次只渲染 %d 条，关掉重开 → %d 条%s"
+                % (n, m, "" if m > n else "（还是不多，照原流程走）"))
+        except Exception:
+            pass
+        # 2026-11-25 12:xx 自查：原来写 `return ok2 or ok` —— 重开失败时也报
+        # 「开着」，调用方接着去读一个已经关掉的下拉，读回来 0 条，转头就当成
+        # 「这个号没岗位」（11-24 22:53 那次的剧本）。现在以重开的结果为准：
+        # 重开会都没开成，就老实返回 False，让调用方去重试。
+        if not ok2:
+            try:
+                log("[下拉加固] 关掉重开没开成（%d 条那次），返回失败让上层重试"
+                    % n)
+            except Exception:
+                pass
+        return ok2
+
+    open_post_dropdown_fast.__name__ = "open_post_dropdown"
+    open_post_dropdown_fast.__doc__ = getattr(orig, "__doc__", None)
+    open_post_dropdown_fast._fast_dd = True
+    loc_cls.open_post_dropdown = open_post_dropdown_fast
+    return True
+
+
+def _fast_switch(log=print):
+    """切岗别再「先输三遍搜索框、再从头滚一遍」（2026-11-28 22:3x）。
+
+    现场（22:25:35–22:26:11 切到 QE）：
+        点开下拉       → 只渲染 5 条
+        搜索框填「QE成品工程师」→ 过滤后剩 0 个
+        搜索框填「QE成品」      → 过滤后剩 0 个
+        搜索框填「QE」          → 过滤后剩 0 个
+        逐屏滚动查找            → 从头翻，25 秒后才点中
+    原版 `_switch_post` 是四段降级（可见项 → 搜索框 → 逐屏滚 → 报错），搜索框
+    那一段历史上就基本不通（11-09 注释：9 次全 0；今天 43 次过滤里 30 次剩 0），
+    每次切岗白烧 3 次输入 + 3 次 1.6 秒重读 ≈ 6~8 秒，最后照样要滚屏；而滚屏又是
+    从第 1 屏开始一屏一屏读（每读一屏 UIA ~2 秒），排在后面的岗位就吃到 25~54 秒。
+
+    但**岗位名单的先后顺序是已经读过的**（阶段 1「开始前读到 N 个岗位」那次），
+    下拉每屏固定渲染 5 条 —— 所以目标岗位在第几屏是算得出来的。
+
+    做法（只改路径，不点额外东西、不碰数据）：
+      1. 包 `BossLocator.collect_post_names`，把读到的名单顺序存下来；
+      2. `_search_post`：名单里有的岗位，搜索框这段直接跳过（反正滚得到）；
+         确实要搜的岗位，失败过一次就记住，本进程内不再重输三遍；
+      3. `_scroll_find_post`：按「第几条 ÷ 每屏 5 条」直着滚过去，读到就返回；
+         没读到就老实退回原实现，不猜、不硬点。
+
+    返回 True = 装上了。环境变量 BOSS_FASTSWITCH=0 可一键关掉。
+    """
+    import os
+
+    if os.environ.get("BOSS_FASTSWITCH", "1").strip() in ("0", "off", "false", "no"):
+        return False
+    try:
+        from . import boss_greet
+    except Exception:
+        return False
+    loc_cls = getattr(boss_greet, "BossLocator", None)
+    cls = getattr(boss_greet, "GreetRunner", None)
+    if loc_cls is None or cls is None:
+        return False
+    orig_scroll = getattr(cls, "_scroll_find_post", None)
+    orig_search = getattr(cls, "_search_post", None)
+    if orig_scroll is None or orig_search is None:
+        return False
+    if getattr(orig_scroll, "_fast_sw", False):
+        return False
+
+    ctx = {"order": [], "bad": set(), "per": 5}
+
+    # ① 名单顺序：阶段 1 读过一次，直接留用；换名单时会被下一次读覆盖
+    o_collect = getattr(loc_cls, "collect_post_names", None)
+    if o_collect is not None and not getattr(o_collect, "_fast_ord", False):
+        def collect_post_names_ord(self, *a, **k):
+            names = o_collect(self, *a, **k)
+            try:
+                names = list(names or [])
+            except Exception:
+                return names
+            if names:
+                ctx["order"] = names
+            return names
+
+        collect_post_names_ord.__name__ = "collect_post_names"
+        collect_post_names_ord._fast_ord = True
+        loc_cls.collect_post_names = collect_post_names_ord
+
+    # ② 搜索框：名单里的岗位不用搜；搜不到的岗位记住，别反复输
+    def search_skip(self, target, *a, **k):
+        if target in ctx["order"]:
+            try:
+                log("[快切] 「%s」在名单第 %d 条，跳过搜索框（本来也过滤不到）"
+                    % (target, ctx["order"].index(target) + 1))
+            except Exception:
+                pass
+            return None
+        if target in ctx["bad"]:
+            return None
+        item = orig_search(self, target, *a, **k)
+        if item is None:
+            ctx["bad"].add(target)
+        return item
+
+    # ③ 滚屏：用名单序号定位，实测「一次滚几行」后一次滚到位
+    def _window_pos(items, order):
+        """这一屏里最靠后的那个岗位在名单里的序号（认不出来的名字跳过）。"""
+        pos = -1
+        for it in items or []:
+            nm = getattr(it, "name", "") or ""
+            try:
+                pos = max(pos, order.index(nm))
+            except ValueError:
+                continue
+        return pos
+
+    def scroll_jump(self, target, rounds=0, *a, **k):
+        order = ctx["order"]
+        idx = -1
+        try:
+            idx = order.index(target)
+        except Exception:
+            idx = -1
+        if idx < 0:
+            return orig_scroll(self, target) if not rounds else orig_scroll(self, target, rounds)
+        try:
+            self.loc.close_post_dropdown()
+        except Exception:
+            pass
+        try:
+            if not self.loc.open_post_dropdown():
+                raise RuntimeError("下拉没打开")
+            for _ in range(12):                      # 先回顶
+                if not self.loc.scroll_post_list(-1):
+                    break
+            items = self.loc.post_items()
+            item = self._pick_post(target, items)
+            if item is not None:
+                return item
+            pos = _window_pos(items, order)
+            # 一次滚几行：虚拟列表可能是 1 行、也可能半屏，先按每屏 5 行猜，
+            # 滚一次就知道真值（用「位置差 ÷ 调用次数」反推），整批复用。
+            step = ctx.get("step") or 5
+            for attempt in range(6):
+                gap = idx - pos
+                if gap == 0:
+                    gap = 1                          # 目标在最上面但没读到，往下挪一行再看
+                direction = 1 if gap > 0 else -1
+                times = max(1, min(int(round(abs(gap) / step)), 20))
+                calls = 0
+                for _ in range(times):
+                    if not self.loc.scroll_post_list(direction):
+                        break
+                    calls += 1
+                items = self.loc.post_items()
+                item = self._pick_post(target, items)
+                if item is not None:
+                    try:
+                        self._step(25, "按名单直达岗位：%s（第 %d 条，一滚 %d 行，第 %d 次）"
+                                   % (target, idx + 1, step, attempt + 1))
+                    except Exception:
+                        pass
+                    return item
+                newpos = _window_pos(items, order)
+                if calls and newpos != pos:
+                    step = max(1, int(round(abs(newpos - pos) / float(calls))))
+                    ctx["step"] = step
+                elif newpos == pos:
+                    break                            # 滚不动了，别硬试
+                pos = newpos
+            log("[快切] 名单第 %d 条的「%s」没滚到位，退回原滚屏" % (idx + 1, target))
+        except Exception as exc:
+            log("[快切] 直达失败（退回原滚屏）：%s" % exc)
+        try:
+            self.loc.close_post_dropdown()
+        except Exception:
+            pass
+        return orig_scroll(self, target) if not rounds else orig_scroll(self, target, rounds)
+
+    search_skip.__name__ = "_search_post"
+    scroll_jump.__name__ = "_scroll_find_post"
+    search_skip._fast_sw = True
+    scroll_jump._fast_sw = True
+    # 自测/排查用：能直接看、直接灌名单顺序（生产代码不读它）
+    search_skip._ctx = ctx
+    scroll_jump._ctx = ctx
+    cls._search_post = search_skip
+    cls._scroll_find_post = scroll_jump
+    return True
+
+
+def _panel_scroll_guard(log=print):
+    """面板滚轮：读完整份就收，一格都不往上回（2026-11-29 01:5x 第二版）。
+
+    用户三次点到同一件事：
+        ① 「点开详情页打招呼，为什么每一次还要往上翻一下？往下翻已经说读全了。」
+        ② 「翻完简历搞完之后不要再滑轮滑上去。」
+        ③ 「直接滑到最底下，读取完了之后直接点打招呼或者又切，这个就可以了。」
+           （2026-11-29：keep_open/详情页右切那条路的收尾回顶也要取消）
+
+    字节码实据（`boss_greet.pyc`）：
+      `_panel_ax_text`：开头无条件 `scroll_detail(up=True, times=15)`，
+      每屏 `scroll_detail(times=4)`，读完无条件 `scroll_detail(up=True, times=20)`。
+
+    回顶为什么可以整段取消（这次把 keep_open=True / 深读全文路也收进来）：
+      · 打招呼按钮在面板**固定栏**：`_greet_in_panel` 自身一格都不滚，只按
+        「右半屏」筛 `greet_buttons()`；`_filter_greet_btns` 还有窗口内命中测试，
+        离屏按钮直接滤掉 → 按钮固定就原地点，真被滚走就 'fail'。
+      · 'fail' 有完整兜底：`_deep_confirm` 明写「详情页没点着，回列表点」；
+        `greet_detail_walk` 的 fail 分支 `warning(...退回 greet_loop)` 退回主循环
+        走列表（列表在左半屏，面板盖不住），`_click_greet` 还有
+        `card_name_for` 同排姓名核对 + `_same_row_button` 防点错人。
+      · 收尾回顶对「下一位从顶部读」也不是必需：右切后开读前会**老实回顶**
+        （见下），客户端右切本来就回顶的话，这串上滚在顶部是空滚、看不见。
+
+    做法（只包 `BossLocator.scroll_detail` + `_panel_full_text` + `_read_card_detail`）：
+      1. 记「这一份简历往下滚了多少格」；
+      2. 面板刚开就在顶部 → 开头那次 15 格上滚直接跳过；
+      3. 收尾回顶**整段跳过**（keep_open=False/True、深读全文路一律不滚、不滑轮）；
+      4. 开读时面板是上一位留下来的（右切带过来的深度 / 异常后位置未知）→
+         **开读前**老实滚回去（按实际深度 +2；炸过未知位置就滚 40 格）——
+         位置本来在顶部时这串上滚是空滚，用户看不见；
+      5. 下滚有 35% 概率拆成两段（中间随机停 50~160 毫秒），节奏别永远同一拍。
+    不改点击、不改判定。滚不到位有多层保护：`_greet_in_panel` 找不到按钮回列表点。
+    环境变量 BOSS_PANELSCROLL=0 关闭。
+    """
+    import os
+    import random
+
+    if os.environ.get("BOSS_PANELSCROLL", "1").strip() in ("0", "off", "false", "no"):
+        return False
+    try:
+        from . import boss_greet
+    except Exception:
+        return False
+    loc_cls = getattr(boss_greet, "BossLocator", None)
+    cls = getattr(boss_greet, "GreetRunner", None)
+    if loc_cls is None or cls is None:
+        return False
+    orig = getattr(loc_cls, "scroll_detail", None)
+    if orig is None or getattr(orig, "_panel_guard", False):
+        return False
+
+    ctx = {"down": 0, "fresh": True, "skipped": 0, "force_top": False,
+           "no_top": False, "skipped_top": 0, "saved": 0}
+
+    def _up_ladder(self, n):
+        """回顶：超过 6 格拆两段，中间随机停一下。"""
+        if n >= 6:
+            half = n // 2
+            ok = orig(self, up=True, times=half)
+            if not ok:
+                return ok
+            time.sleep(random.uniform(0.04, 0.12))
+            return orig(self, up=True, times=max(1, n - half))
+        return orig(self, up=True, times=n)
+
+    def scroll_detail_guarded(self, up=False, times=1, *a, **k):
+        try:
+            n = max(1, min(int(times), 40))
+        except Exception:
+            n = 1
+        if up:
+            if ctx["no_top"]:
+                # 面板马上要关掉（keep_open=False）—— 回顶没有意义，一格都不滚
+                ctx["skipped_top"] += 1
+                ctx["saved"] += n
+                if ctx["skipped_top"] in (1, 100):   # 只记两笔，别刷日志
+                    log("[面板滚] 读完整份不回滚：%d 格不滚了（累计跳过 %d 次 / %d 格）"
+                        % (n, ctx["skipped_top"], ctx["saved"]))
+                return True
+            if ctx["force_top"]:
+                # 上一次读简历中途炸了，不知道面板停在哪 —— 这次老老实实滚满
+                ctx["force_top"] = False
+                ok = _up_ladder(self, n)
+                if ok:
+                    ctx["down"] = 0
+                    ctx["fresh"] = True
+                return ok
+            if ctx["fresh"] and ctx["down"] <= 0:
+                ctx["skipped"] += 1
+                if ctx["skipped"] in (1, 40):        # 只记两笔，别刷日志
+                    log("[面板滚] 面板刚打开就在顶部，跳过 %d 格空上滚（累计 %d 次）"
+                        % (n, ctx["skipped"]))
+                return True
+            # 2026-11-29：能走到这里的上滚只剩「开读时面板不在顶部」——
+            # 右切带过来的上一份深度，或异常后位置未知。老实滚满：
+            # 面板真在顶部时这一串是空滚，看不见；不在顶部时正好复位。
+            n = max(n, ctx["down"] + 2)
+            ok = _up_ladder(self, n)
+            if ok:
+                ctx["down"] = 0
+                ctx["fresh"] = True
+            return ok
+        ctx["fresh"] = False
+        # 下滚：偶尔拆两段，别让滚轮永远是「四格一口气」这一拍
+        if n >= 4 and random.random() < 0.35:
+            half = n // 2
+            ok = orig(self, up=False, times=half)
+            if not ok:
+                return ok
+            time.sleep(random.uniform(0.05, 0.16))
+            ok = orig(self, up=False, times=max(1, n - half))
+        else:
+            ok = orig(self, up=False, times=n)
+        if ok:
+            ctx["down"] += n
+        return ok
+
+    orig_text = getattr(cls, "_panel_full_text", None)
+    if orig_text is not None and not getattr(orig_text, "_panel_guard", False):
+        def panel_full_text_reset(self, *a, **k):
+            # 2026-11-29 详情页右切（greet_detail_walk → _panel_body 这条路）：
+            # 开读前把面板放回顶部；这次读全文的收尾回顶整段取消。
+            carried = True
+            try:
+                chk = getattr(self, "_detail_open", None)
+                carried = bool(chk()) if callable(chk) else True
+            except Exception:
+                carried = True
+            if carried and (ctx["down"] > 0 or ctx["force_top"]):
+                # 上一位读剩的深度 / 炸过的未知位置 —— 开读前老实滚回去。
+                # 客户端右切本来就回顶的话，这串上滚在顶部空滚，看不见。
+                try:
+                    _up_ladder(self, max(40, ctx["down"] + 2) if ctx["force_top"]
+                               else ctx["down"] + 2)
+                except Exception:
+                    pass
+                ctx["force_top"] = False
+            ctx["down"] = 0
+            ctx["fresh"] = True
+            ctx["no_top"] = True                 # 这次读全文的收尾回顶不滚
+            try:
+                return orig_text(self, *a, **k)
+            except Exception:
+                ctx["fresh"] = False             # 中途炸了下次老老实实回顶
+                ctx["force_top"] = True
+                raise
+            finally:
+                ctx["no_top"] = False
+
+        panel_full_text_reset.__name__ = "_panel_full_text"
+        panel_full_text_reset._panel_guard = True
+        cls._panel_full_text = panel_full_text_reset
+
+    # 2026-11-29：keep_open 也不回滚了 —— 打招呼按钮在面板固定栏，
+    # `_greet_in_panel` 只按右半屏找（`_filter_greet_btns` 还滤掉离屏按钮）；
+    # 真被滚走就 'fail' 回列表点（`_deep_confirm` 明写这条路），
+    # 收尾回顶对点击不是必需。面板就算炸在半路，下一次 `_read_card_detail`
+    # 开头也会先关掉重开，天生在顶部。
+    orig_detail = getattr(cls, "_read_card_detail", None)
+    if orig_detail is not None and not getattr(orig_detail, "_panel_guard", False):
+        def read_card_detail_guard(self, item, name, *a, **k):
+            ctx["no_top"] = True
+            try:
+                return orig_detail(self, item, name, *a, **k)
+            finally:
+                ctx["down"] = 0
+                ctx["fresh"] = True
+                ctx["force_top"] = False
+                ctx["no_top"] = False
+
+        read_card_detail_guard.__name__ = "_read_card_detail"
+        read_card_detail_guard._panel_guard = True
+        cls._read_card_detail = read_card_detail_guard
+
+    scroll_detail_guarded.__name__ = "scroll_detail"
+    scroll_detail_guarded.__doc__ = getattr(orig, "__doc__", None)
+    scroll_detail_guarded._panel_guard = True
+    scroll_detail_guarded._ctx = ctx
+    loc_cls.scroll_detail = scroll_detail_guarded
+    return True
+
+
+def _zerohit_rescue(log=print):
+    """一页卡片全没放行 → 点开在线简历读全文，用同一套词再判一次（2026-11-29 00:3x）。
+
+    现场（2026-11-28 23:1x–23:36 激光工程师（生产部）_深圳 10-13K）：
+        按页判：第 1 … 20 页  ｜  每页 3~10 人  ｜  每页都「判为合适 0 人」
+        连着 20 页没人放行（约 146 人），这一岗 13 分钟、0 个招呼；
+        期间续命重建了列表、活跃度和薪资都放宽到顶，还是 0。
+    同一个号同一天打「失效分析」是 50/50 打满的 —— 所以不是账号、不是筛选、不是风控。
+
+    真因是**判定材料不够**，不是阈值高：这一岗 27 个词是
+        「谐振腔调试 / Nd:YAG / KTP倍频 / 光斑调试 / 无尘室光学装调」这种深技术词，
+    而「按页判」只读卡片（97~200 字：期望职位 + 最近公司 + 薪资），卡片上永远不写这些。
+    于是 10 个人 10 次判不出来 —— 卡片里真的没有。「采购」那条 22 词的表同样如此
+    （23:37–23:48 也连着 78 人 0 放行）。
+
+    做法（只补材料，判定一个字不改）：
+      1. 只在**这一页一个都没放行**时触发；有放行就什么都不做（零开销）；
+      2. 把这页没放行的卡逐个点开在线简历，`_read_card_detail` 读全文；
+      3. 用原版同一个 `_verdict_one(card, post, extra=全文)` 再判一次 ——
+         keywords / keywords_must / need / 排除词 / 薪资闸门 / 城市闸门全部沿用；
+      4. 判过的塞回 `verdicts[key] = (True, '卡片没素材·在线简历放行：…')`，
+         后面照原流程 `_greet_approved` 从列表点招呼 —— 去重、配额、台账、留痕
+         一条都不绕过。**没有新增任何打招呼路径。**
+      5. 连着 `BOSS_ZEROHIT_PAGES`（默认 2）页读完全文也没救回一个人 → 这一岗不再补读
+         （简历里也没有，别再拿时间换 0）；救回来一个人就清零继续补。
+      6. 只对「按页判」的一页生效（`1 <= len(seen) <= 30`）；整列表一次判的老两遍
+         不触发；dry_run / 已中止 / 非按页模式不触发。
+
+    不改：词表、need、must、min_score、筛选、放宽档位、续命线。
+    代价：最坏每页读 10 份简历（约 1~2 分钟），只在「这一页颗粒无收」时才花。
+
+    2026-12-04 抽样校准（onlinecal，操作者：「可以点一两个人进行在线查看……速度要快」）：
+      默认每页只抽 2 人（`BOSS_ZEROHIT_SAMPLE` 或「③ 简历校准」页可改）点开读全文；
+      抽不到就立刻翻页，不再整页读；`BOSS_ZEROHIT_SAMPLE=0` 退回上面的整页复判；
+      每次抽样写 `logs/onlinecal.jsonl` 给「③ 简历校准」页看。判定口径不变。
+    开关：BOSS_ZEROHIT_RESCUE=0 整条关；BOSS_ZEROHIT_PAGES=N 改「几页没救回来就收手」。
+    """
+    import os
+
+    if os.environ.get("BOSS_ZEROHIT_RESCUE", "1").strip() in ("0", "off", "false", "no"):
+        return False
+    try:
+        from . import onlinecal as _oc
+    except Exception:
+        _oc = None
+    if _oc is not None and not _oc.on():
+        return False
+    try:
+        pages = max(1, int(os.environ.get("BOSS_ZEROHIT_PAGES", "2")))
+    except Exception:
+        pages = 2
+    try:
+        from . import boss_greet
+    except Exception:
+        return False
+    cls = getattr(boss_greet, "GreetRunner", None)
+    if cls is None:
+        return False
+    orig = getattr(cls, "_judge_scan", None)
+    if orig is None or getattr(orig, "_zr", False):
+        return False
+
+    state = {"post": "", "streak": 0, "reads": 0, "got": 0, "off": ""}
+
+    def _why_not(self, post, seen):
+        """这一页该不该补读；返回原因字符串 = 不补。"""
+        try:
+            if bool(getattr(self, "dry_run", False)):
+                return "dry_run"
+        except Exception:
+            return "读不到 dry_run"
+        if bool(getattr(getattr(self, "summary", None), "aborted", False)):
+            return "整批已中止"
+        try:
+            ai_page = int(getattr(getattr(self, "cfg", None), "ai_page", 0) or 0)
+        except Exception:
+            ai_page = 0
+        if ai_page <= 0:
+            return "不是按页判（ai_page=0）"
+        n = len(seen or {})
+        if n < 1:
+            return "这一页没人"
+        if n > 30:
+            return "这一批太大（%d 人），不是一页" % n
+        name = str(getattr(post, "post_name", "") or "")
+        if state["post"] != name:
+            state["post"] = name
+            state["streak"] = 0
+            state["off"] = ""
+        if state["off"]:
+            return state["off"]
+        return ""
+
+    def judge_scan_rescue(self, post, seen, *a, **k):
+        verdicts = orig(self, post, seen, *a, **k)
+        try:
+            if not verdicts:
+                return verdicts
+            if any(v[0] for v in verdicts.values()):
+                state["streak"] = 0              # 这一页本来就有放行 → 补读的账清零
+                return verdicts
+            why = _why_not(self, post, seen)
+            if why:
+                return verdicts
+            todo_all = [(kk, ee) for kk, ee in (seen or {}).items()
+                        if not verdicts.get(kk, (False, ""))[0]]
+            if not todo_all:
+                return verdicts
+            try:
+                sample_n = (int(_oc.sample_n()) if _oc is not None
+                            else len(todo_all))
+            except Exception:
+                sample_n = 2
+            if sample_n <= 0 or sample_n > len(todo_all):
+                todo = todo_all
+            else:
+                todo = todo_all[:sample_n]
+            post_name = str(getattr(post, "post_name", "") or "")
+            left_n = max(0, len(todo_all) - len(todo))
+            try:
+                if left_n:
+                    self._step(35, "零放行抽样：本页 %d 人卡片没素材，抽 %d 人点开"
+                                   "在线简历复判（不再整页读）"
+                               % (len(todo_all), len(todo)))
+                else:
+                    self._step(35, "零放行复查：本页 %d 人卡片里没素材，点开在线简历"
+                                   "读全文复判" % len(todo))
+            except Exception:
+                pass
+            t0 = time.time()
+            got = []
+            opened = 0
+            read = 0
+            items = []
+            for key, ent in todo:
+                try:
+                    self._stop_gate()
+                except Exception:
+                    pass
+                if bool(getattr(getattr(self, "summary", None), "aborted", False)):
+                    break
+                name = str((ent or {}).get("name") or "")
+                card = str((ent or {}).get("card") or "")
+                who = name or str(key)[-6:]
+                try:
+                    item = self._relocate_card(name, None)
+                except Exception:
+                    item = None
+                if item is None:
+                    items.append({"name": who, "ok": False,
+                                  "why": "这一屏点不到", "read": False})
+                    continue                     # 这一屏已经点不到他了，跳过
+                body = ""
+                opened += 1
+                try:
+                    body = self._read_card_detail(item, name, True, False)
+                except Exception as exc:
+                    log("[零放行抽样] 「%s」点开在线简历失败（跳过这一个）：%s"
+                        % (who, exc))
+                    items.append({"name": who, "ok": False,
+                                  "why": "点开失败：%s" % exc, "read": False})
+                    continue
+                if not body:
+                    items.append({"name": who, "ok": False,
+                                  "why": "没读到正文", "read": False})
+                    continue
+                read += 1
+                try:
+                    ok, why2 = self._verdict_one(card, post, extra=body)
+                except Exception as exc:
+                    log("[零放行抽样] 「%s」全文复判出错（按原结论）：%s" % (who, exc))
+                    items.append({"name": who, "ok": False,
+                                  "why": "复判出错：%s" % exc, "read": True})
+                    continue
+                items.append({"name": who, "ok": bool(ok),
+                              "why": str(why2 or ""), "read": True})
+                if ok:
+                    verdicts[key] = (True, "卡片没素材·在线简历放行：%s" % why2)
+                    got.append(who)
+            state["reads"] += read
+            state["got"] += len(got)
+            try:
+                if _oc is not None:
+                    _oc.record({"post": post_name, "cards": len(todo_all),
+                                "sample": len(todo), "viewed": opened,
+                                "read": read, "passed": len(got),
+                                "elapsed": round(time.time() - t0, 1),
+                                "items": items})
+            except Exception:
+                pass
+            if got:
+                state["streak"] = 0
+                log("[零放行抽样] 本页 %d 人卡片全没放行 → 抽 %d 人点开在线简历"
+                    "（读到正文 %d 份），同一套词/need/must 复判：放行 %d 人（%s）%s；"
+                    "这一岗累计复判 %d 份、放行 %d 人，用了 %.0f 秒"
+                    % (len(todo_all), opened, read, len(got), "、".join(got[:8]),
+                       ("；本页还有 %d 人没看" % left_n) if left_n else "",
+                       state["reads"], state["got"], time.time() - t0))
+            else:
+                state["streak"] += 1
+                log("[零放行抽样] 本页 %d 人全没放行 → 抽 %d 人点开在线简历"
+                    "（读到正文 %d 份）复判，还是一个都没放行（%.0f 秒）%s。"
+                    "这一岗连续 %d 页没救回来"
+                    % (len(todo_all), opened, read, time.time() - t0,
+                       ("；本页还有 %d 人没看，不整页读了" % left_n) if left_n else "",
+                       state["streak"]))
+                if state["streak"] >= pages:
+                    state["off"] = "连续 %d 页读完全文也没放行" % state["streak"]
+                    log("[零放行复查] 这 %d 页的在线简历里也没有这批词 —— 这一岗后面不再补读"
+                        "（不是阈值的问题，是人不匹配；要改就改岗位词表或换「详情页」模式）"
+                        % state["streak"])
+        except Exception as exc:
+            log("[零放行复查] 出错，按原判定走（不影响跑批）：%s" % exc)
+        return verdicts
+
+    judge_scan_rescue.__name__ = "_judge_scan"
+    judge_scan_rescue.__doc__ = getattr(orig, "__doc__", None)
+    judge_scan_rescue._zr = True
+    judge_scan_rescue._zr_state = state          # 自测/排查用
+    cls._judge_scan = judge_scan_rescue
+    return True
+
+
+# ---------------------------------------------- 右切保链（2026-11-29 02:1x）
+# 实跑证据（app-20261129.log 批次 005927-38a8）：详情页右切第 4 人（蔡青霞）
+# 面板里没点着「打招呼」→ 原件把 'fail' 当整链报废，退回 greet_loop，剩下
+# 48 人走「点开在线简历 → 下拉读全 → 打招呼 → 关掉」的慢循环（28 秒/人、
+# 还有 20 秒无推进告警），用户凌晨 1:03 直接点了停止。
+#
+# 最常见的原因：这位**以前打过** —— 面板里的按钮是「继续沟通/已打招呼」，
+# greet_btn 的元素规格认不到它，`_greet_in_panel` 找不到右半屏的「打招呼」
+# 就返回 'fail'。而 walk 对 'dup' 本来就有优雅分支（「已经打过，右切换
+# 下一位」，链条继续），只有 'fail' 才整链报废。
+#
+# 做法（只包 `GreetRunner._greet_in_panel`，不加补丁编号）：
+#   1. 'fail' 先按住：隔 0.8 秒原样重扫一次（按钮偶尔慢一拍渲染）；
+#   2. 还没有 → 扫右半屏按钮文字，有「继续沟通/已打招呼/换个招呼语」这类
+#      已打标记 → 返回 'dup'，walk 原生分支右切换下一位，链条不断；
+#   3. 真什么都没有 → 照旧 'fail'（保留原兜底：退回 greet_loop）。
+# 不改判定、不改打招呼动作本体。BOSS_WALK_SALVAGE=0 可关。
+_GREETED_MARKS = ("继续沟通", "已打招呼", "换个招呼语")
+_SALVAGE_RETRY_WAIT = 0.8
+_PANEL_RECHECKS = 3          # 身份只读复查次数上限（主审口径：最多 3 次）
+_PANEL_RECHECK_WAIT = 0.35   # 复查间隔；只读，不产生任何点击
+
+
+def _mark_in_buttons(buttons, mid):
+    """buttons = [(name, center_x)]；右半屏有已打标记 → True。
+
+    2026-12-13 起仅供诊断/旧测试使用：**不再**拿它判 dup
+    （标题匹配不等于右半屏按钮属于本人）。
+    """
+    for nm, cx in buttons:
+        if not nm:
+            continue
+        if any(m in nm for m in _GREETED_MARKS):
+            if mid is None or cx is None or cx > mid:
+                return True
+    return False
+
+
+def _walk_salvage(log=print):
+    """详情页打招呼的身份闸门（2026-12-13 主审返工版）。
+
+    主审口径（全部落实，见下）：
+      1. **禁止自动重调有副作用的原件**：`_greet_in_panel` 每次只调一次；
+         按钮慢一拍/双失都不再重扫、不再回列表补点。
+      2. **标题匹配 ≠ 右半屏按钮归本人**：彻底不用 `继续沟通` 等按钮推断 dup；
+         dup 只认原件账本里同一岗位、同一姓名/卡片指纹的历史 ok 记录。
+      3. **身份确认不了不打招呼（2026-12-15 日志中断修复）**：姓名空、标题与
+         姓名不一致时，最多做 3 次只读复查（只读 `_panel_header_name`）；
+         仍确认不了就**跳过本人**（记 skip、返回 dup 让右切下一位），绝不进入
+         原件、绝不返回 fail 让冻结程序回落到列表盲打。连续 N 位（默认 3，
+         BOSS_WALK_IDENT_ABORT 可调）确认不了，或 ai_scan 档，才抛 `bg.Aborted`
+         按疑似面板异常停批。
+      4. 只读复查期间不做任何点击/发招呼；`_stop_gate` 的 Aborted 原样上抛。
+      5. **状态不跨 runner**：本函数不再有闭包级可变状态（不记 post/bad 计数），
+         每次调用独立判断；换 runner 不可能串状态。
+      6. **日志不出现姓名**：只写岗位名和长度/原因，不打印候选人姓名。
+      7. **ok 只由已落账本计数**：调用前记下账本行数，ok 后必须在新增行里找到
+         同岗位 + 同卡片指纹（或同姓名）的 ok 记录，才 `dupkey.observe_panel(...,'ok')`；
+         账本没写成功就只提示、不计入重复率。
+      8. **dup 必须有可靠证据**：原件返回 dup 后，必须在账本里找到同岗位、
+         同卡片指纹（或同名且非“同名不同卡”）的历史 ok 行，才计入窗口；
+         找不到 → `bg.Aborted` 明确停止，绝不静默放过。
+      9. `observe_panel` 的 `bg.Aborted` 原样上抛，绝不吞；card 取 kwargs，缺失 None。
+     10. 安装前核实 `GreetRunner._panel_header_name(self)` 真实存在且签名是
+         单参数 self；缺失/签名不符/没有 `bg.Aborted` 就明确不装并写日志。
+    BOSS_WALK_SALVAGE=0 可整条关。
+    """
+    import os
+    if str(os.environ.get("BOSS_WALK_SALVAGE", "1")).strip().lower() in (
+            "0", "off", "false", "no"):
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception:
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        return False
+    orig = getattr(cls, "_greet_in_panel", None)
+    if orig is None or getattr(orig, "_salvage", False):
+        return False
+
+    # 核实实际签名与可用性：pyc 里是 GreetRunner._panel_header_name(self) -> str
+    hdr = getattr(cls, "_panel_header_name", None)
+    if not callable(hdr):
+        log("[右切保链v2] 找不到 GreetRunner._panel_header_name，身份无法确认，本次不装")
+        return False
+    code = getattr(hdr, "__code__", None)
+    if code is not None and int(getattr(code, "co_argcount", 0) or 0) != 1:
+        log("[右切保链v2] _panel_header_name 签名不符（应为 self），本次不装")
+        return False
+    if not callable(getattr(bg, "Aborted", None)):
+        log("[右切保链v2] 没有 bg.Aborted，无法明确停批，本次不装")
+        return False
+
+    def _panel_name(self):
+        try:
+            return str(self._panel_header_name() or "").strip()
+        except Exception:
+            return ""
+
+    def _post_name(post):
+        return str(getattr(post, "post_name",
+                          post if isinstance(post, str) else "") or "")
+
+    class _IdentUnconfirmed(Exception):
+        """候选级身份确认失败（仅内部流转：跳过本人，不等于整批异常）。"""
+
+    def _ident_abort_after():
+        try:
+            return max(1, int(os.environ.get("BOSS_WALK_IDENT_ABORT", "3")))
+        except Exception:
+            return 3
+
+    def _confirm(self, post, name, why, in_walk=False, card=None):
+        """最多 3 次只读复查；返回最终采用的姓名（右切时以面板标题为准）。
+
+        右切链路（greet_detail_walk）的姓名来自最初一屏卡片的 card_names，
+        右切越界或列表含已打过的卡片时会漂移/为空；面板标题才是当前展示的
+        本人。此时以面板标题为准，或在标题读不到时用全文含姓名做二次确认。
+        非右切链路仍要求传入姓名 == 面板标题；确认不了抛候选级异常。
+        """
+        last = "姓名长度 %d" % len(name)
+        for i in range(_PANEL_RECHECKS):
+            gate = getattr(self, "_stop_gate", None)
+            if callable(gate):
+                gate()                     # Aborted 是 BaseException，不会被吞
+            panel = _panel_name(self)
+            if name and panel == name:
+                return name
+            if in_walk and panel:
+                return panel
+            if (in_walk and not panel and name
+                    and isinstance(card, str) and name in card):
+                return name
+            last = "姓名长度 %d / 标题长度 %d" % (len(name), len(panel))
+            if i < _PANEL_RECHECKS - 1:
+                try:
+                    time.sleep(_PANEL_RECHECK_WAIT)
+                except Exception:
+                    pass
+        raise _IdentUnconfirmed(
+            "详情页面板身份确认不了（岗位「%s」，%s）"
+            % (_post_name(post) or "?", why or last))
+
+    def _rows(gl):
+        try:
+            return gl._ensure()  # 只取长度/新增尾部，不为每次右切复制整本历史
+        except Exception:
+            return []
+
+    def _uid(self, card):
+        if not isinstance(card, str) or len(card.strip()) < 12:
+            return ""
+        try:
+            return str(self._card_uid(card) or "")
+        except Exception:
+            return ""
+
+    def _new_ok_row(gl, before, post, name, uid):
+        """ok 之后账本新增行里必须有同岗位的本条 ok 记录。"""
+        rows = _rows(gl)
+        if len(rows) <= before:
+            return False
+        p = _post_name(post)
+        for rec in rows[before:]:
+            try:
+                if str(rec.get("result", "")) != "ok":
+                    continue
+                if str(rec.get("post", "")) != p:
+                    continue
+                if str(rec.get('name', '')) == name and str(rec.get('uid') or '') == uid:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _dup_evidence(gl, post, name, uid):
+        """只认同岗位、同姓名、同有效指纹；缺指纹的旧账不能证明本人。"""
+        from . import dupkey
+        return bool(uid and uid not in dupkey._EMPTY_FPS and
+                    uid in dupkey._uids_of(gl, _post_name(post), name))
+
+    def _observe(self, post, name, card, result):
+        try:
+            from . import dupkey as dk
+        except Exception:
+            return
+        fn = getattr(dk, "observe_panel", None)
+        if not callable(fn):
+            return
+        try:
+            fn(self, post, name, card, result)
+        except bg.Aborted:
+            raise                          # 停止信号，绝不吞
+        except Exception as exc:
+            try:                       # 只记异常类型，避免异常文本带出候选人信息
+                log("[右切保链v2] 重复率上报失败（不影响本次招呼）：%s"
+                    % type(exc).__name__)
+            except Exception:
+                pass
+
+    def greet_in_panel_salvage(self, *a, **k):
+        post = a[0] if len(a) > 0 else k.get("post")
+        name = str((a[1] if len(a) > 1 else k.get("name")) or "").strip()
+        card = k.get("card", a[2] if len(a) > 2 else None)
+        gate = getattr(self, "_stop_gate", None)
+        if callable(gate):
+            gate()                         # 暂停/停止：Aborted 原样上抛
+
+        in_walk = bool(getattr(self, "_salvage_walk_depth", 0))
+        card_txt = card if isinstance(card, str) else ""
+        # 身份闸门：只读复查最多 3 次；确认不了 → 跳过本人，绝不进原件
+        try:
+            eff_name = _confirm(self, post, name,
+                                "传入姓名为空" if not name else "标题与姓名不一致",
+                                in_walk=in_walk, card=card_txt)
+        except _IdentUnconfirmed as exc:
+            limit = _ident_abort_after()
+            try:
+                streak = int(getattr(self, "_walk_ident_streak", 0) or 0) + 1
+            except Exception:
+                streak = 1
+            try:
+                setattr(self, "_walk_ident_streak", streak)
+            except Exception:
+                pass
+            try:
+                self._record_skip(
+                    post, name,
+                    "详情页身份确认不了，跳过本人（不进入打招呼、不回落列表盲打）",
+                    "", "verify")
+            except Exception:
+                pass
+            try:
+                self._count_skip("skipped_verify")
+            except Exception:
+                pass
+            try:
+                mode = str(self._mode() or "")
+            except Exception:
+                mode = ""
+            # 右切链路：card_names 可能越界/漂移，面板标题又读不到时只跳过本人，
+            # 不把整批 Aborted；greet_detail_walk 会继续右切/在预算内收口。
+            if (not in_walk) and (streak >= limit or mode == "ai_scan"):
+                try:
+                    setattr(self, "_walk_ident_streak", 0)
+                except Exception:
+                    pass
+                raise bg.Aborted(
+                    "%s；连续 %d 位候选人详情页面板身份确认不了 —— 已明确停止："
+                    "不进入打招呼、不回落列表盲打。请检查面板/名字读取后重跑。"
+                    % (str(exc), streak))
+            try:
+                log("[右切保链v2] 详情页身份确认不了 → 跳过本人（%s，连续 %d/%d 位）；"
+                    "不进入打招呼、不回落列表盲打"
+                    % ("右切" if in_walk else "复核", streak, limit))
+            except Exception:
+                pass
+            # fallback 列表复核（_deep_confirm）会把非 ok 当成「回列表点」，
+            # 这里打标记让外层 wrapper 改成复核不通过 → 跳过本人，绝不回列表。
+            if getattr(self, "_salvage_deep_depth", 0):
+                try:
+                    self._salvage_ident_skip = True
+                except Exception:
+                    pass
+            return "dup"
+        if eff_name != name:
+            try:
+                log("[右切保链v2] 右切姓名来源漂移（卡片名长度 %d / 面板标题长度 %d）"
+                    "→ 以面板标题为准" % (len(name), len(eff_name)))
+            except Exception:
+                pass
+            name = eff_name
+        try:
+            setattr(self, "_walk_ident_streak", 0)
+        except Exception:
+            pass
+
+        gl = getattr(self, "greet_log", None)
+        before = len(_rows(gl)) if gl is not None else 0
+        args2, kwargs2 = a, k
+        if len(a) > 1:
+            args2 = (a[0], name) + tuple(a[2:])
+        else:
+            kwargs2 = dict(k)
+            kwargs2["name"] = name
+        res = orig(self, *args2, **kwargs2)   # 只调这一次：禁止任何自动重调
+
+        if res == "ok":
+            if gl is not None and _new_ok_row(gl, before, post, name,
+                                              _uid(self, card)):
+                _observe(self, post, name, card, "ok")
+            else:
+                try:                       # 不打印姓名
+                    log("[右切保链v2] 招呼返回 ok 但账本没有新增记录 —— 本次不计入重复率")
+                except Exception:
+                    pass
+            return "ok"
+
+        if res == "dup":
+            if gl is not None and _dup_evidence(gl, post, name, _uid(self, card)):
+                _observe(self, post, name, card, "dup")
+                return "dup"
+            if in_walk:
+                try:
+                    log("[右切保链v2] 右切原件返回 dup 但账本无证据 → 只跳过本人，"
+                        "不把整批 Aborted（岗位「%s」）" % (_post_name(post) or "?"))
+                except Exception:
+                    pass
+                return "dup"
+            raise bg.Aborted(
+                "详情页判 dup 但账本找不到可靠证据（岗位「%s」）—— 已明确停止，"
+                "不把无证据的 dup 计入重复率。" % (_post_name(post) or "?"))
+
+        # 右切链路：没点着/结果未确认只跳过本人，继续右切；绝不回列表重发，
+        # 也不把整批 Aborted。冻结 greet_detail_walk 收到 dup 会记 judged 并右切。
+        if in_walk:
+            try:
+                log("[右切保链v2] 右切详情页打招呼结果未确认（%s）→ 只跳过本人，"
+                    "不中止整批、不回列表重发" % str(res))
+            except Exception:
+                pass
+            return "dup"
+
+        # fail 也可能是动作已发生而确认丢失，不能退回列表再次执行。
+        raise bg.Aborted('详情页操作结果未确认，停止本批；不回列表重复发送')
+
+    greet_in_panel_salvage.__name__ = "_greet_in_panel"
+    greet_in_panel_salvage.__doc__ = getattr(orig, "__doc__", None)
+    greet_in_panel_salvage._salvage = True
+    cls._greet_in_panel = greet_in_panel_salvage
+
+    # _deep_confirm 是 fallback 列表路径的复核入口：它把非 ok 的打招呼结果
+    # 当作「详情页没点着，回列表点」。身份确认不了时必须在它这里改成
+    # dok=False，让 _greet_approved 直接跳过本人，不能回列表盲打。
+    orig_deep = getattr(cls, "_deep_confirm", None)
+    if callable(orig_deep) and not getattr(orig_deep, "_salvage_deep", False):
+        def deep_confirm_salvage(self, *a, **k):
+            depth = getattr(self, "_salvage_deep_depth", 0)
+            try:
+                self._salvage_deep_depth = depth + 1
+                self._salvage_ident_skip = False
+            except Exception:
+                depth = None
+            try:
+                res = orig_deep(self, *a, **k)
+                ident_skip = bool(getattr(self, "_salvage_ident_skip", False))
+            finally:
+                try:
+                    self._salvage_ident_skip = False
+                except Exception:
+                    pass
+                if depth is not None:
+                    try:
+                        self._salvage_deep_depth = depth
+                    except Exception:
+                        pass
+            if ident_skip:
+                return (False, "详情页身份确认不了，跳过本人（未回落列表打招呼）", False)
+            return res
+
+        deep_confirm_salvage.__name__ = "_deep_confirm"
+        deep_confirm_salvage.__doc__ = getattr(orig_deep, "__doc__", None)
+        deep_confirm_salvage._salvage_deep = True
+        cls._deep_confirm = deep_confirm_salvage
+
+    # 右切链路上下文：只有 greet_detail_walk 里 card_names 才会漂移，
+    # 用它区分「右切姓名来源漂移」和「列表复核身份不一致」。
+    orig_walk = getattr(cls, "greet_detail_walk", None)
+    if callable(orig_walk) and not getattr(orig_walk, "_salvage_walk", False):
+        def greet_detail_walk_salvage(self, *a, **k):
+            depth = getattr(self, "_salvage_walk_depth", 0)
+            try:
+                self._salvage_walk_depth = depth + 1
+                return orig_walk(self, *a, **k)
+            finally:
+                try:
+                    self._salvage_walk_depth = depth
+                except Exception:
+                    pass
+        greet_detail_walk_salvage.__name__ = "greet_detail_walk"
+        greet_detail_walk_salvage.__doc__ = getattr(orig_walk, "__doc__", None)
+        greet_detail_walk_salvage._salvage_walk = True
+        cls.greet_detail_walk = greet_detail_walk_salvage
+
+    # 右切箭头偶发点空/面板字还没渲染出来：等一拍原样重试一次；仍失败
+    # 交回冻结逻辑 _walk_finish 兜底，不抛 Aborted 停整批。
+    orig_next = getattr(cls, "_click_next_resume", None)
+    if callable(orig_next) and not getattr(orig_next, "_salvage_next", False):
+        def click_next_resume_salvage(self, *a, **k):
+            res = orig_next(self, *a, **k)
+            if res == "fail":
+                try:
+                    time.sleep(0.7)
+                    gate = getattr(self, "_stop_gate", None)
+                    if callable(gate):
+                        gate()
+                except Exception:
+                    raise
+                res2 = orig_next(self, *a, **k)
+                if res2 != "fail":
+                    return res2
+            return res
+        click_next_resume_salvage.__name__ = "_click_next_resume"
+        click_next_resume_salvage.__doc__ = getattr(orig_next, "__doc__", None)
+        click_next_resume_salvage._salvage_next = True
+        cls._click_next_resume = click_next_resume_salvage
+
+    # 详情面板首屏文本偶发读空：读空时多等 0.35 秒再读一次，避免右切首屏
+    # 因为一次 OCR/UIA 空读直接走「详情面板读不到字 → 右切换不动」。
+    loc_cls = getattr(bg, "BossLocator", None)
+    orig_dpt = getattr(loc_cls, "detail_panel_text", None) if loc_cls is not None else None
+    if callable(orig_dpt) and not getattr(orig_dpt, "_salvage_dpt", False):
+        def detail_panel_text_salvage(self, *a, **k):
+            txt = orig_dpt(self, *a, **k)
+            if isinstance(txt, str) and txt.strip():
+                return txt
+            try:
+                time.sleep(0.35)
+            except Exception:
+                pass
+            txt2 = orig_dpt(self, *a, **k)
+            if isinstance(txt2, str) and txt2.strip():
+                return txt2
+            return txt
+        detail_panel_text_salvage.__name__ = "detail_panel_text"
+        detail_panel_text_salvage.__doc__ = getattr(orig_dpt, "__doc__", None)
+        detail_panel_text_salvage._salvage_dpt = True
+        loc_cls.detail_panel_text = detail_panel_text_salvage
+
+    log("[右切保链v2] 已装：面板标题必须与本人一致（右切时以面板标题为准，"
+        "读不到只跳过本人不中止整批；复核路径连续 3 位或 ai_scan 才停批）；"
+        "只调一次原件；ok/dup 均以账本为证据；右切点击失败重试一次"
+        "（BOSS_WALK_SALVAGE=0 可关）")
+    return True
+def _two_try(attempt, reset, diag, log, name, on_giveup=None):
+    """两次切岗尝试（第一次失败 → 换现场再试一次）。
+
+    attempt() -> (ok, exc, spent)；reset() 换现场；diag() 返回现场描述串。
+    两次都失败返回 False —— 调用方（原版 _greet_one_post）的语义是
+    「跳过本岗、接着跑下一个岗位」，不会停整批。
+    单独拎出来是为了离线回归能整套跑（不碰真界面）。
+    """
+    t0 = time.time()
+
+    def _say(level, fmt, *args):
+        try:
+            log(level, fmt, *args)
+        except Exception:
+            pass
+
+    out, exc, spent = attempt()
+    if out:
+        if spent >= _switch_max():
+            _say("info", "[切岗] 切过去了但花了 %.0f 秒：「%s」", spent, name)
+        return True
+    try:
+        where = diag()
+    except Exception:
+        where = "?"
+    _say("warning", "[切岗加固] 第一次没切到「%s」（%.1fs）%s：%s",
+         name, spent,
+         ("，抛 %s：%s" % (type(exc).__name__, exc)) if exc else "", where)
+    try:
+        reset()
+    except Exception as exc2:
+        _say("warning", "[切岗加固] 换现场出错（照常重试）：%s", exc2)
+    out, exc, spent = attempt()
+    if out:
+        _say("info", "[切岗加固] 第二次切过去了（%.1fs）：「%s」", spent, name)
+        return True
+    try:
+        where = diag()
+    except Exception:
+        where = "?"
+    _say("error", "[切岗加固] 两次都没切过去（合计 %.0f 秒）：「%s」%s。现场：%s",
+         time.time() - t0, name,
+         ("，抛 %s：%s" % (type(exc).__name__, exc)) if exc else "", where)
+    _say("error", "[切岗加固] 跳过本岗，整批继续（不会停整批，也不会把这岗的人"
+                  "记到别的岗位上）。多半是岗位下拉只渲染出半截或页面挂死；"
+                  "多岗位跑批请把这一岗单独重跑一次。")
+    if callable(on_giveup):
+        try:
+            on_giveup()
+        except Exception:
+            pass
+    return False
+
+
+def install(log=print):
+    """包 GreetRunner.select_post。返回 True = 这次真的装上了。"""
+    _LOG[0] = log
+    try:
+        from . import boss_greet
+    except Exception as exc:
+        log("[切岗加固] 装不上（不影响跑批）：%s" % exc)
+        return False
+
+    try:
+        _install_nav(log)
+    except Exception as exc:
+        log("[导航] 消息页兜底装不上（不影响切岗）：%s" % exc)
+
+    try:
+        if _fast_dropdown(log):
+            log("[下拉加固] 已装：下拉只渲染半截时会关掉重开一次（省掉前缀搜索+逐屏滚）")
+    except Exception as exc:
+        log("[下拉加固] 装不上（不影响切岗）：%s" % exc)
+
+    try:
+        if _fast_switch(log):
+            log("[快切] 已装：名单顺序已知 → 跳过搜索框，按屏序直达目标岗位"
+                "（BOSS_FASTSWITCH=0 可关）")
+    except Exception as exc:
+        log("[快切] 装不上（照原四段降级跑）：%s" % exc)
+
+    try:
+        if _panel_scroll_guard(log):
+            log("[面板滚] 已装：读完整份就收，任何路都不往上回滚；右切带深度的面板开读前老实回顶"
+                "（BOSS_PANELSCROLL=0 可关）")
+    except Exception as exc:
+        log("[面板滚] 装不上（照原固定 15/20 格跑）：%s" % exc)
+
+    try:
+        if _zerohit_rescue(log):
+            log("[零放行复查] 已装：某页卡片全没放行 → 点开在线简历读全文，用同一套词/need/must 再判"
+                "（BOSS_ZEROHIT_RESCUE=0 可关，BOSS_ZEROHIT_PAGES=2 页没救回来就收手）")
+    except Exception as exc:
+        log("[零放行复查] 装不上（照原判定跑）：%s" % exc)
+
+    try:
+        _walk_salvage(log)
+    except Exception as exc:
+        log("[右切保链] 装不上（照原 fail 退回跑）：%s" % exc)
+
+    cls = getattr(boss_greet, "GreetRunner", None)
+    if cls is None:
+        log("[切岗加固] 找不到 GreetRunner（版本对不上？）")
+        return False
+    # 装在类上做幂等判断：后面 riskwall 会再把 select_post 包一层，光看
+    # cls.select_post 上的 _postguard 标志会漏判，再装一次就成了三层套娃。
+    if getattr(cls, "_postguard_installed", False):
+        return False
+    orig = getattr(cls, "select_post", None)
+    if orig is None:
+        log("[切岗加固] GreetRunner 上没有 select_post")
+        return False
+    if getattr(orig, "_postguard", False):
+        return False
+
+    glog = getattr(boss_greet, "log", None)
+
+    def _log(level, fmt, *args):
+        try:
+            if glog is not None:
+                getattr(glog, level)(fmt, *args)
+                return
+        except Exception:
+            pass
+        try:
+            log(fmt % args if args else fmt)
+        except Exception:
+            pass
+
+    def _orig_guarded(self, post, *a, **k):
+        """原版 select_post 正常是返回 bool（字节码里没有 raise，也没加载任何异常
+        类型），但 UIA 阶段什么都能抛（COM 断连、窗口没了）。这里兜一层：抛了
+        就当一次失败，换现场再试，别让一条 COM 异常把整批带崩。"""
+        try:
+            return bool(orig(self, post, *a, **k)), None
+        except Exception as exc:
+            return False, exc
+
+    def _attempt(self, post, name):
+        """一次切岗 + 墙钟看门狗。返回 (ok, exc, 秒)。"""
+        flag = {"done": False, "hit": False}
+        t0 = time.time()
+        _arm_switch_watch(_switch_max(), flag, log=_log, name=name)
+        try:
+            out, exc = _orig_guarded(self, post)
+        finally:
+            flag["done"] = True
+        spent = time.time() - t0
+        if flag.get("hit"):
+            _log("warning", "[切岗] 「%s」这一次切岗用了 %.0f 秒（上限 %.0f 秒）—— "
+                            "已按 ESC 收下拉；不管成没成，整批继续",
+                 name, spent, _switch_max())
+        return out, exc, spent
+
+    def select_post_guard(self, post, *a, **k):
+        name = str(getattr(post, "post_name", "") or "")
+        seen = []          # 每次失败后下拉读到的岗位名单（判「这岗不在账号里」用）
+
+        def attempt():
+            return _attempt(self, post, name)
+
+        def reset():
+            STATE["tries"] += 1
+            _log("info", "[切岗加固] 换现场再试一次（第 %d 次）：还原窗口 → "
+                         "清下拉/搜索 → 回推荐页 → F5", STATE["tries"])
+            _reset_view(self, log)
+
+        def diag():
+            seen.append(tuple(_dropdown_names(self)))
+            return _diag(self, log)
+
+        def giveup():
+            try:
+                self.summary.details.append(
+                    "切岗加固：%s 连续失败（下拉读不全），建议单独重跑这一岗" % name)
+            except Exception:
+                pass
+            try:
+                _note_absent(name, seen, _log)
+            except Exception:
+                pass
+
+        return _two_try(attempt, reset, diag, _log, name, on_giveup=giveup)
+
+    select_post_guard.__name__ = "select_post"
+    select_post_guard.__doc__ = getattr(orig, "__doc__", None)
+    select_post_guard._postguard = True
+    cls.select_post = select_post_guard
+    cls._postguard_installed = True
+    log("[切岗加固] 已装：切岗失败会换现场重试一次，失败时写清诊断")
+    return True

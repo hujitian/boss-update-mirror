@@ -1,0 +1,253 @@
+# -*- coding: utf-8 -*-
+"""filterguard.py —— 筛选抽屉加固（2026-11-23 两次真机事故的补丁）。
+
+事故
+----
+19:48 和 19:52 两批都卡在「[筛选] 抽屉没打开」：`filter_ui.open_drawer` 只投递
+两次点击，两次都没开就整批停。现场证据：客户端是 1280x808 的浮窗（没最大化），
+日志同一时刻反复报「客户端没能最大化」「前台被切走，有窗口压在最上面」。
+Chromium 在窗口不是前台时会把 PostMessage 投过来的鼠标消息丢掉 —— 点了等于没点。
+
+做法
+----
+不新建流程，只把 `open_drawer` 包一层，失败后逐级升级，最多三次：
+  第 1 次  照原样纯投递（安静模式的默认行为，不抢前台）
+  第 2 次  先把客户端还原/最大化，再投
+  第 3 次  再补一次抢前台
+每次失败都记一行诊断（窗口矩形 / 是否最大化 / 前台是谁 / 筛选按钮的矩形），
+下次看日志就知道是「没最大化」「前台被占」还是「按钮根本没找到」。
+
+成不成功都不改判定口径，也不碰筛选方案本身。
+"""
+import ctypes
+import time
+
+_SW_MAXIMIZE = 3
+_SW_RESTORE = 9
+
+
+def _is_zoomed(h):
+    try:
+        return bool(ctypes.windll.user32.IsZoomed(int(h)))
+    except Exception:
+        return "?"
+
+
+def _boss_windows():
+    """按面积从大到小返回 BOSS 客户端候选窗（hwnd, title, rect）。
+
+    判据对齐 `winbind`（2026-11-28）：**不按标题筛**。
+    11-08 记录与本机实测都写着「真正显示页面的顶层窗口标题可能是空字符串，
+    标题写着 BOSS直聘 的常常只有几十像素」，所以先用客户端 PID 认窗
+    （`winfix._client_windows`），拿不到进程表才退回「标题含 BOSS」的老办法。
+    这里只用于诊断与「最大化/抢前台」，不参与绑定，改口径没有副作用。
+    """
+    from . import win32
+    out = []
+    rows = []
+    pid_rows = True
+    try:
+        from . import winfix
+        for hwnd, _pid, title in winfix._client_windows():
+            rows.append((hwnd, 0, "Chrome_WidgetWin", title))
+    except Exception:
+        rows = []
+    if not rows:
+        pid_rows = False
+        try:
+            rows = list(win32.enum_windows())
+        except Exception:
+            return out
+    for h, pid, cls, title in rows:
+        t = title or ""
+        if not str(cls).startswith("Chrome_WidgetWin"):
+            continue
+        if not pid_rows and "BOSS" not in t:
+            # 只有拿不到进程表时，才退回按标题认（老办法）
+            continue
+        try:
+            if not win32.is_window_visible(h):
+                continue
+            r = win32.window_rect(h)
+        except Exception:
+            continue
+        if max(0, r[2] - r[0]) * max(0, r[3] - r[1]) <= 0:
+            continue
+        area = max(0, r[2] - r[0]) * max(0, r[3] - r[1])
+        # 2026-11-30 对齐 winbind：宽高都 >=600 的才是真页面（空壳窗通常几十像素），
+        # 排在大窗优先、再按面积 —— 和 scene._target / winbind 同一套口径。
+        big = 1 if (r[2] - r[0] >= 600 and r[3] - r[1] >= 600) else 0
+        out.append((big, area, h, t, r))
+    out.sort(reverse=True)
+    return [(h, t, r) for _b, _a, h, t, r in out]
+
+
+def _diag():
+    """一行现场：窗口矩形、是否最大化、前台是谁、筛选按钮在哪。"""
+    from . import win32
+    parts = []
+    wins = _boss_windows()
+    if not wins:
+        parts.append("找不到 BOSS 窗口")
+    else:
+        h, t, r = wins[0]
+        parts.append("窗口=%dx%d@(%d,%d)" % (r[2] - r[0], r[3] - r[1], r[0], r[1]))
+        parts.append("最大化=%s" % _is_zoomed(h))
+        try:
+            mini = win32.window_is_minimized(h)
+        except Exception:
+            mini = "?"
+        parts.append("最小化=%s" % mini)
+        try:
+            fg = win32.foreground_window()
+            parts.append("前台=%s%s" % (fg, "（就是 BOSS）" if fg == h else ""))
+        except Exception:
+            pass
+    try:
+        from . import filter_ui
+        main = filter_ui.find_main()
+        d = filter_ui.doc(main) if main else None
+        chip = None
+        for c in (getattr(d, "children", None) or []) if d else []:
+            nm = (getattr(c, "name", "") or "").strip()
+            if getattr(c, "control_type", "") == "Text" and nm.startswith("筛选") \
+                    and nm != "筛选条件":
+                chip = c
+                break
+        parts.append("筛选按钮=%s%s" % (
+            "找到" if chip else "没找到",
+            " " + repr((chip.name or "").strip())[:24] + " rect=%s" % (chip.rect,)
+            if chip else ""))
+    except Exception as exc:
+        parts.append("读按钮失败:%s" % exc)
+    return "；".join(parts)
+
+
+def _prep(level):
+    """level>=2 还原/最大化；level>=3 再抢一次前台。"""
+    from . import win32
+    acts = []
+    wins = _boss_windows()
+    if not wins:
+        return "没有 BOSS 窗口可摆"
+    h = wins[0][0]
+    if level >= 2:
+        try:
+            keep = False
+            try:
+                from . import winmode
+                keep = winmode.keep_window()
+            except Exception:
+                keep = False
+            if win32.window_is_minimized(h):
+                win32.show_window(h, _SW_RESTORE)
+                acts.append("还原")
+                time.sleep(0.3)
+            if not keep:
+                win32.show_window(h, _SW_MAXIMIZE)
+                acts.append("最大化")
+                time.sleep(0.35)
+        except Exception as exc:
+            acts.append("摆窗口失败:%s" % exc)
+    if level >= 3:
+        try:
+            win32.set_foreground(h)
+            time.sleep(0.25)
+            acts.append("抢前台")
+        except Exception as exc:
+            acts.append("抢前台失败:%s" % exc)
+    return "+".join(acts) or "无动作"
+
+
+def _say(log, msg):
+    """日志要稳：控制台可能没有（pythonw 里 sys.stdout 是 None），
+    这里再兜一层 boss_greet.log。日志挂了绝不能连累开抽屉。"""
+    try:
+        log(msg)
+        return
+    except Exception:
+        pass
+    try:
+        from . import boss_greet
+        boss_greet.log.info("%s", msg)
+    except Exception:
+        pass
+
+
+def install(log=print):
+    from . import filter_ui
+    if getattr(filter_ui, "_filterguard", False):
+        return False
+    orig = filter_ui.open_drawer
+    def open_drawer(main=None, timeout=6.0):
+        """原版 open_drawer 在两种情况下直接抛 RuntimeError（不是返回 False）：
+             「读不到『推荐牛人』页面（客户端没停在推荐牛人页）」
+             「页面上找不到『筛选』按钮」
+        这两种正是「最大化一下/重找一次就能好」的场景，必须当成一次失败继续
+        升级，而不是把 RuntimeError 冒到 greet 主流程把整批掐掉。
+        （调用方 boss_greet 只 try 了 False 分支，异常会一直冒到批次结果。）
+        """
+        last_exc = None
+        for attempt in (1, 2, 3):
+            if attempt >= 2:
+                _say(log, "[筛选加固] 第 %d 次重试前：%s"
+                     % (attempt, _prep(attempt)))
+            try:
+                if orig(main, timeout):
+                    if attempt > 1:
+                        _say(log, "[筛选加固] 第 %d 次才把抽屉打开（%s）"
+                             % (attempt,
+                                "最大化+抢前台" if attempt >= 3 else "最大化"))
+                    return True
+            except Exception as exc:
+                last_exc = exc
+                _say(log, "[筛选加固] 第 %d 次抛异常：%s：%s"
+                     % (attempt, type(exc).__name__, exc))
+            _say(log, "[筛选加固] 第 %d 次没打开：%s" % (attempt, _diag()))
+            main = None
+        if last_exc is not None:
+            # 三次都失败且至少抛过一次：按原版语义把异常抛回去（调用方对
+            # RuntimeError 的文案有依赖），但不至于在第 1 次就掐死整批。
+            raise last_exc
+        return False
+
+    filter_ui.open_drawer = open_drawer
+    filter_ui._filterguard = True
+    _say(log, "[筛选加固] 已装：抽屉打不开/抛异常会自动最大化抢前台重试"
+              "（最多 3 次），失败时记现场")
+
+    # ---- 2026-12-08：筛选一条都没设上 → 直接停批，不再弹模态框等 4 分钟 ----
+    # VM（现场）现场：客户端没带 --force-renderer-accessibility + 10 个客户端
+    # 实例 → 两次「页面上找不到『筛选』按钮」→ `_filter_failed_go` 走 hook 弹框
+    # 「照当前列表打？」→ 框在后台没人点，第 29 步空转到 256 秒。
+    # 这里把 hook 短路：不弹框、直接返回 False（停这一批）+ 把动作写清楚。
+    # 想要老行为：BOSS_FILTER_HOOK_KEEP=1。
+    try:
+        import os as _os
+        from . import boss_greet as _bg
+        cls = getattr(_bg, "GreetRunner", None)
+        orig_ffg = getattr(cls, "_filter_failed_go", None) if cls else None
+        if (orig_ffg is not None
+                and not getattr(orig_ffg, "_fg_faststop", 0)
+                and _os.environ.get("BOSS_FILTER_HOOK_KEEP", "") not in ("1", "on", "true")):
+            def _filter_failed_go(self, post, rep=None, *a, **k):
+                why = ("[STOP:OTHER] 筛选一条都没设上（%s）。常见原因：客户端没带"
+                       "无障碍参数启动，或同时开了多个客户端实例。先点「一键准备」"
+                       "重开客户端、只留一个，再跑这一批。"
+                       % _diag())
+                _say(log, why)
+                try:
+                    self._risk_abort(why)
+                except Exception:
+                    pass
+                return False
+
+            _filter_failed_go._fg_faststop = 1
+            _filter_failed_go.__name__ = "_filter_failed_go"
+            _filter_failed_go.__doc__ = getattr(orig_ffg, "__doc__", None)
+            cls._filter_failed_go = _filter_failed_go
+            _say(log, "[筛选加固] 已装：筛选没设上时直接停批并写明原因"
+                      "（不再弹框空转；老行为 BOSS_FILTER_HOOK_KEEP=1）")
+    except Exception as exc:
+        _say(log, "[筛选加固] 停批保护装不上（不影响其他功能）：%s" % exc)
+    return True

@@ -1,0 +1,859 @@
+# -*- coding: utf-8 -*-
+"""acctpost.py —— 岗位方案 / 岗位名单按登录账号隔离（2026-12-04，第 79 个补丁）。
+
+为什么加
+--------
+acctscope 已经把账本 / 断点 / 日额度 / 放宽状态按账号分了舱，但
+`greet.post_profiles`（每个岗位的词表、筛选、次数、JD）和 `greet.post_names`
+（跑哪几个岗）还是**全团队一份**。一台机器几个 HR 轮流用、各自招不同岗位时：
+· A 改了自己岗位的词表，B 登录后看到的还是 A 的词表；
+· B 点「保存方案」会把 A 的岗位方案覆盖掉；
+· 岗位名单也是谁最后保存谁说了算。
+
+做法（不改 config.json 的团队底稿）
+----------------------------------
+· **读**：账号确认后，把 `logs/accounts/<账号>/postcfg.json` 叠在 config.json
+  的团队底稿上（岗位级覆盖：该账号有就用它，没有就沿用底稿）；
+· **第一次见这个账号**：把当时的团队底稿复制一份作为起点（不空手开跑），
+  并在日志里说明来源；
+· **写**：岗位设置「保存方案」/「管理岗位」/ 设置落盘，只改该账号的
+  `postcfg.json`；写 config.json 之前把岗位部分换回团队底稿，底稿永不被
+  某个账号覆盖；
+· **切号 / 未登录**：账号一变就重新叠；认不出人（未识别）时不叠，按团队底稿跑，
+  和 acctscope 的「未识别不记账」保持同一口径。
+
+开关
+----
+    BOSS_ACCT_POSTS=0     整个补丁不装（岗位方案回到全团队一份）
+
+落盘
+----
+    logs/accounts/uid<uid>/postcfg.json   有客户端 uid 时用它（改绑名字也不换舱）
+    logs/accounts/<账号>/postcfg.json     客户端没开/未登录时按账号名
+    内容：{"post_profiles": {...}, "post_names": [...], "created": ..., "saved": ...}
+
+只读客户端、不碰登录态、不切号；不动判定口径和阈值；改动可回滚
+（删 bootstrap.PATCHES 里的 "acctpost"，或 BOSS_ACCT_POSTS=0）。
+"""
+
+import copy
+import io
+import json
+import os
+import re
+import shutil
+import sys
+import time
+
+APP_DIR = os.environ.get("BOSS_APPDIR") or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))
+LOGS = os.path.join(APP_DIR, "logs")
+ACCT_ROOT = os.path.join(LOGS, "accounts")
+FILE_NAME = "postcfg.json"
+MARK = "[岗位分舱]"
+
+STATE = {
+    "cfg": None,          # 最近一次 _load_cfg 拿到的 AppConfig
+    "base_pp": None,      # config.json 里的团队底稿（岗位方案）
+    "base_names": None,   # config.json 里的团队名单
+    "acct": "",           # 当前叠加的账号
+    "applied": 0,
+    "saved": 0,
+    "bad": 0,
+    # 2026-12-13 审计：
+    #   full_save >0 表示这次写盘是「保存方案」整份快照（_fp_save），
+    #   deleting >0  表示这次写盘是「删除方案」（_fp_delete）。
+    #   两者之外的写盘（关键词落账/筛选落账等）载荷是「底稿 + 本次改动」，
+    #   _merge_from_data 只能做字段级增量，不能整份覆盖账号条目。
+    "full_save": 0,
+    "deleting": 0,
+    "base_reset_skip": 0,
+}
+
+
+def _flag(name, default="1"):
+    v = os.environ.get(name)
+    if v is None:
+        return default != "0"
+    return str(v).strip() not in ("0", "", "false", "False", "no")
+
+
+def _on():
+    return _flag("BOSS_ACCT_POSTS", "1")
+
+
+def _say(msg, level="info"):
+    try:
+        from . import acctscope
+        acctscope._say(msg, level)
+    except Exception:
+        try:
+            print(msg)
+        except Exception:
+            pass
+
+
+def current_acct():
+    try:
+        from . import acctscope
+        return str(acctscope.current() or "")
+    except Exception:
+        return ""
+
+
+def current_key():
+    """岗位分舱的键：客户端 uid 优先（名字改绑不影响舱位），没有 uid 才用账号名。
+
+    2026-12-04：如果拿显示名当目录键，「账号123456789」→ 人工确认成「张先生」
+    会换一个目录，刚改的词就丢了；uid 不变，舱位就不变。
+
+    2026-12-13 审计：uid 读不到（客户端没开/停在登录页/多 UID 冲突）时，
+    whoami 把身份写成「账号<uid>」。以前这里直接拿这个字符串当目录键，
+    于是同一个人会多出一个 `logs/accounts/账号123456789/` 舱 —— 和
+    `uid123456789` 是两份岗位方案，uid 一抖就换一份。这里认出来就直接
+    折回 uid 键，保证「同一个 uid 永远同一个舱」。
+    """
+    try:
+        from . import whoami
+        uid, _src = whoami.client_uid()
+        if uid:
+            return "uid" + str(uid)
+    except Exception:
+        pass
+    acct = current_acct()
+    m = re.match(r"^账号(\d{5,12})$", acct or "")
+    if m:
+        return "uid" + m.group(1)
+    return acct
+
+
+def label_of(key):
+    """分舱键 → 人看的账号名（uid 键反查绑定名字，没绑定显示账号<uid>）。"""
+    key = str(key or "")
+    if key.startswith("uid") and key[3:].isdigit():
+        uid = key[3:]
+        try:
+            from . import whoami
+            return whoami.name_for(uid) or ("账号" + uid)
+        except Exception:
+            return "账号" + uid
+    return key
+
+
+def _path(acct):
+    return os.path.join(ACCT_ROOT, acct, FILE_NAME)
+
+
+def _read(path):
+    try:
+        d = json.load(io.open(path, encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write(path, obj):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with io.open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(obj, ensure_ascii=False, indent=1, sort_keys=True))
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        STATE["bad"] += 1
+        return False
+
+
+# ---------------------------------------------------------------- 配置对象
+def _greet(cfg):
+    if cfg is None:
+        return None
+    g = getattr(cfg, "greet", None)
+    if g is None and isinstance(cfg, dict):
+        g = cfg.get("greet")
+    return g
+
+
+def _get(g, key, default=None):
+    if g is None:
+        return default
+    if isinstance(g, dict):
+        return g.get(key, default)
+    return getattr(g, key, default)
+
+
+def _set_live(g, key, value):
+    """尽量原地改（uikit 只认「活字典」）；拿不到原对象才整个替换。"""
+    old = _get(g, key)
+    if isinstance(old, dict) and isinstance(value, dict):
+        old.clear()
+        old.update(copy.deepcopy(value))
+        return
+    if isinstance(old, list) and isinstance(value, list):
+        old[:] = list(value)
+        return
+    if isinstance(g, dict):
+        g[key] = copy.deepcopy(value)
+    else:
+        setattr(g, key, copy.deepcopy(value))
+
+
+def _pp(g):
+    v = _get(g, "post_profiles", {})
+    return v if isinstance(v, dict) else {}
+
+
+def remember_base(cfg):
+    """_load_cfg 之后调用：此时 greet 里是 config.json 的团队底稿。"""
+    if not _on():
+        return
+    g = _greet(cfg)
+    if g is None:
+        return
+    STATE["cfg"] = cfg
+    pp = _pp(g)
+    # 空 dict 也是有效的团队底稿：不能把「当前没有岗位方案」误当成
+    # 未初始化，否则账号隔离会静默失效并把账号内存写回 config.json。
+    STATE["base_pp"] = copy.deepcopy(pp)
+    names = _get(g, "post_names", None)
+    STATE["base_names"] = list(names) if isinstance(names, list) else None
+
+
+# ---------------------------------------------------------------- 叠加
+def _overlay(acct):
+    """读账号 overlay；损坏文件不静默伪装成团队底稿。
+
+    发现非 dict/JSON 损坏时留一份 .bak，再返回空对象；调用方随后会
+    重新 seed 当前团队底稿，岗位不会拿到上一个账号的数据。
+    """
+    path = _path(acct)
+    try:
+        with io.open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        if os.path.isfile(path):
+            try:
+                bak = path + ".bak_" + time.strftime("%Y%m%d_%H%M%S")
+                if not os.path.exists(bak):
+                    shutil.copy2(path, bak)
+            except Exception:
+                pass
+        return {}
+
+
+def _seed(acct):
+    """第一次见这个账号：团队底稿复制一份当起点（不空手开跑）。"""
+    path = _path(acct)
+    if STATE["base_pp"] is None:
+        return None
+    if os.path.isfile(path):
+        old = _read(path)
+        # 有效 overlay 不重置；损坏/空壳文件先留 bak，再按团队底稿修复。
+        if isinstance(old, dict) and ("post_profiles" in old or
+                                      "post_names" in old):
+            return None
+        try:
+            bak = path + ".bak_" + time.strftime("%Y%m%d_%H%M%S")
+            if not os.path.exists(bak):
+                shutil.copy2(path, bak)
+        except Exception:
+            pass
+    ov = {
+        "post_profiles": copy.deepcopy(STATE["base_pp"]),
+        "post_names": list(STATE["base_names"] or []),
+        "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "seeded_from": "config.json",
+    }
+    if not _write(_path(acct), ov):
+        return None
+    _say("%s 账号「%s」第一次用：已把当前团队岗位方案复制一份到 "
+         "logs/accounts/%s/postcfg.json 作为该账号起点（以后只改这份）"
+         % (MARK, label_of(acct), acct))
+    return ov
+
+
+def apply(cfg=None, acct=None):
+    """把账号的岗位方案叠到内存里的 cfg 上；acct 为空则还原团队底稿。"""
+    if not _on():
+        return None
+    cfg = cfg if cfg is not None else STATE["cfg"]
+    if cfg is None:
+        return None
+    g = _greet(cfg)
+    if g is None:
+        return None
+    if acct is None:
+        acct = current_key()
+    acct = str(acct or "")
+    if not acct:
+        if STATE["base_pp"] is not None:
+            _set_live(g, "post_profiles", STATE["base_pp"])
+            if STATE["base_names"] is not None:
+                _set_live(g, "post_names", STATE["base_names"])
+        STATE["acct"] = ""
+        return None
+    ov = _overlay(acct) or _seed(acct)
+    if not ov or STATE["base_pp"] is None:
+        return None
+    merged = copy.deepcopy(STATE["base_pp"] or {})
+    # 账号删除基线岗位时写 tombstone；否则下一次叠加团队底稿会把它复活。
+    deleted = ov.get("deleted_profiles")
+    if isinstance(deleted, list):
+        for k in deleted:
+            merged.pop(str(k), None)
+    for k, v in (ov.get("post_profiles") or {}).items():
+        merged[k] = copy.deepcopy(v)
+    _set_live(g, "post_profiles", merged)
+    names = ov.get("post_names")
+    if isinstance(names, list):
+        _set_live(g, "post_names", names)
+    else:
+        # 已知账号但 overlay 没有名单时 fail-closed；不能把团队名单
+        # 留在 live 配置里继续跑另一个人的岗位。
+        _set_live(g, "post_names", [])
+    try:
+        _set_live(g, "post_names_owner", label_of(acct))
+    except Exception:
+        pass
+    STATE["acct"] = acct
+    STATE["applied"] += 1
+    return ov
+
+
+def on_account(acct):
+    """acctscope 换了账号（或清空）时调用。"""
+    try:
+        if not _on():
+            return
+        # 2026-12-07：账号切换也是个触发点 —— 之前只有 ui_theme.apply 一条路，
+        # 那条路没走通就整条链静默失效（14 天日志 0 次「岗位分舱」）。
+        # 注意必须放在 `STATE["cfg"] is None` 那道闸**前面**：cfg 还没记住的时候
+        # 恰恰是最该先把钩子挂上的时候。
+        fn = STATE.get("_attach")
+        if callable(fn):
+            try:
+                fn("on_account")
+            except Exception:
+                pass
+        if STATE["cfg"] is None:
+            return
+        key = current_key()
+        apply(STATE["cfg"], key)
+        if key:
+            ov = _overlay(key)
+            _say("%s 当前账号「%s」：已加载该账号岗位方案（%d 个岗位 / 名单 %d 个），"
+                 "config.json 仍存团队底稿" %
+                 (MARK, label_of(key), len((ov or {}).get("post_profiles") or {}),
+                  len((ov or {}).get("post_names") or [])))
+    except Exception:
+        STATE["bad"] += 1
+
+
+# ---------------------------------------------------------------- 保存
+def _is_team_view(g):
+    """内存里这份 greet 是不是「和团队底稿一模一样」。
+
+    2026-12-13 审计（真机日志 01:51:50~01:51:53）：读完 16 个岗位、写回
+    config 之后，延迟快照却把账号舱存成了 12 个 —— 因为中间某次
+    `_load_cfg` 赶上 uid 瞬时读不到，`apply("")` 按设计把 live 还原成团队
+    底稿，随后 snapshot 就拿底稿覆盖了账号舱。底稿被当成账号数据写一次，
+    账号自己的 greet_count/名单就没了。
+
+    所以 snapshot 必须能认出「这是底稿，不是这个账号」：名单和岗位方案都
+    与底稿一致 → 它是底稿视图，不是账号视图。
+    """
+    if STATE["base_pp"] is None:
+        return False
+    if _pp(g) != STATE["base_pp"]:
+        return False
+    if STATE["base_names"] is not None:
+        names = _get(g, "post_names", None)
+        if not isinstance(names, list) or list(names) != list(STATE["base_names"]):
+            return False
+    return True
+
+
+def _overlay_differs(ov):
+    """账号舱里是否有任何「和团队底稿不同」的内容（含 tombstone）。"""
+    ov = ov or {}
+    if STATE["base_pp"] is not None:
+        if (ov.get("post_profiles") or {}) != STATE["base_pp"]:
+            return True
+    if STATE["base_names"] is not None:
+        if ov.get("post_names") is not None and \
+                list(ov.get("post_names") or []) != list(STATE["base_names"]):
+            return True
+    return bool(ov.get("deleted_profiles"))
+
+
+def snapshot(acct, g):
+    """把内存里这份账号方案整份写回该账号文件。
+
+    2026-12-13：加了底稿视图护栏 —— live 与团队底稿完全一致、而账号舱里
+    有账号自己的内容时，拒绝写（这种组合只可能是 apply("") 的瞬时还原，
+    不是操作者真想清空）。真正要清空/重置，走「保存方案」（full_save）。
+    """
+    if not acct or g is None or STATE["base_pp"] is None:
+        return False
+    ov = _overlay(acct)
+    if _is_team_view(g) and _overlay_differs(ov):
+        STATE["base_reset_skip"] += 1
+        if STATE["base_reset_skip"] <= 5:
+            _say("%s 这次内存里是团队底稿（不是账号「%s」的方案），拒绝写进"
+                 "账号舱 —— 多半是 uid 瞬时读不到触发了一次还原；下次切页/"
+                 "保存会按账号重叠" % (MARK, label_of(acct)), "warning")
+        return False
+    ov["post_profiles"] = copy.deepcopy(_pp(g))
+    names = _get(g, "post_names", None)
+    if isinstance(names, list):
+        ov["post_names"] = list(names)
+    base = STATE.get("base_pp") or {}
+    current = _pp(g)
+    deleted = sorted(str(k) for k in base if k not in current)
+    if deleted:
+        ov["deleted_profiles"] = deleted
+    else:
+        ov.pop("deleted_profiles", None)
+    ov["saved"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    ok = _write(_path(acct), ov)
+    if ok:
+        STATE["saved"] += 1
+    return ok
+
+
+def save_post_names_for(acct, names):
+    """只把名单写进账号舱（不动岗位方案）。给「刚读到的岗位列表」用。
+
+    延迟快照读的是 live cfg，读岗位之后 live 可能又被还原成团队底稿；
+    但这次**真正读到的名单**是确定的，不能因为 live 变了就丢掉。
+    """
+    if not acct or not isinstance(names, (list, tuple)):
+        return False
+    clean = [str(x).strip() for x in names if str(x).strip()]
+    if not clean:
+        return False
+    ov = _overlay(acct)
+    if isinstance(ov.get("post_names"), list) and \
+            list(ov["post_names"]) == clean:
+        return False
+    ov["post_names"] = clean
+    ov["saved"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    return _write(_path(acct), ov)
+
+
+def _merge_from_data(data, acct):
+    """`_fp_write_cfg_file(data)`：data 是「底稿 + 本次编辑」。只收改过的项。
+
+    2026-12-13 审计：原来只要 `v != base[k]` 就整份覆盖账号条目。但
+    `_kw_store_for_post` / 筛选落账这类写盘的 payload 是「读盘底稿 + 只改
+    一两个字段」—— 整份覆盖会把账号自己改过的 greet_count（真机
+    QE=200 / 光学=300）倒灌回底稿的 100。现在分两种写盘口：
+
+    · `_fp_save`（保存方案，整份快照）：payload 就是这个账号想要的完整方案
+      → 整份覆盖；缺失的基线岗位 = 显式删除 → tombstone；
+    · 其它（关键词/筛选/删除）：载荷是底稿 + 本次改动 → **字段级并入**，
+      账号的其它字段一个都不动；只有 `_fp_delete` 才允许用「缺失」推删除。
+
+    缺少 `post_profiles` 键（只存了别的段）照旧不参与对账。
+    """
+    if not isinstance(data, dict) or not acct or STATE["base_pp"] is None:
+        return False
+    g = data.get("greet")
+    if not isinstance(g, dict):
+        return False
+    base = STATE["base_pp"]
+    ov = _overlay(acct)
+    ovp = dict(ov.get("post_profiles") or {})
+    deleted = set(str(x) for x in (ov.get("deleted_profiles") or [])
+                  if str(x).strip())
+    # 缺少 post_profiles 表示这是部分保存 payload，不能误判成「清空全部」。
+    # 只有显式 dict 才参与岗位方案对账。
+    has_pp = "post_profiles" in g
+    cur = g.get("post_profiles") if has_pp else None
+    full = int(STATE.get("full_save") or 0) > 0
+    deleting = int(STATE.get("deleting") or 0) > 0
+    if isinstance(cur, dict):
+        changed = 0
+        for k, v in cur.items():
+            k = str(k)
+            b = base.get(k)
+            if full:
+                # 保存方案：整份覆盖（这是操作者在这个账号里看到的完整方案）
+                if ovp.get(k) != v:
+                    ovp[k] = copy.deepcopy(v)
+                    changed += 1
+                deleted.discard(k)
+                continue
+            if k not in base or not isinstance(b, dict):
+                # 底稿里没有/不是 dict：账号新增的岗位，整份收下
+                if ovp.get(k) != v:
+                    ovp[k] = copy.deepcopy(v)
+                    changed += 1
+                continue
+            # 部分 payload：只把「相对底稿真的变了」的字段并进账号条目。
+            # 载荷里与底稿相同的字段 = 本次没碰它，账号自己的值优先。
+            entry = ovp.get(k)
+            if not isinstance(entry, dict):
+                entry = {}
+            patch = {}
+            for f, vv in v.items():
+                if f in b and b.get(f) == vv:
+                    continue
+                if f not in entry or entry.get(f) != vv:
+                    patch[f] = copy.deepcopy(vv)
+            if patch:
+                entry.update(patch)
+                ovp[k] = entry
+                changed += 1
+        # 显式删掉基线岗位时保留 tombstone，避免下次 apply 复活。
+        # 只有「保存方案」整份快照 / 删除方案这两个写盘口才允许用缺失推删除；
+        # 关键词落账从盘上读到的底稿天然带全所有基线岗位，不会误删。
+        if full or deleting:
+            for k in list(base):
+                if k not in cur:
+                    if k in ovp:
+                        ovp.pop(k, None)
+                    if str(k) not in deleted:
+                        deleted.add(str(k))
+                    changed += 1
+    else:
+        changed = 0
+    names = g.get("post_names")
+    if isinstance(names, list) and names != (STATE["base_names"] or []):
+        ov["post_names"] = list(names)
+        changed += 1
+    if changed:
+        ov["post_profiles"] = ovp
+        if deleted:
+            ov["deleted_profiles"] = sorted(deleted)
+        else:
+            ov.pop("deleted_profiles", None)
+        ov["saved"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        _write(_path(acct), ov)
+        STATE["saved"] += 1
+    # 写盘用团队底稿：config.json 不被某个账号覆盖
+    g["post_profiles"] = copy.deepcopy(base)
+    if STATE["base_names"] is not None:
+        g["post_names"] = list(STATE["base_names"])
+    return bool(changed)
+
+
+# ---------------------------------------------------------------- 名单读写（给管理岗位弹窗）
+def post_names():
+    """当前账号的岗位名单；没账号/没文件返回 None（让调用方走原逻辑）。"""
+    acct = current_key()
+    if not _on() or not acct:
+        return None
+    ov = _overlay(acct)
+    names = ov.get("post_names")
+    return list(names) if isinstance(names, list) else None
+
+
+def save_post_names(names):
+    """写当前账号的岗位名单；没有账号返回 False（调用方走原逻辑）。"""
+    acct = current_key()
+    if not _on() or not acct:
+        return False
+    ov = _overlay(acct)
+    ov["post_names"] = list(names or [])
+    ov["saved"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    ok = _write(_path(acct), ov)
+    g = _greet(STATE["cfg"])
+    if ok and g is not None:
+        _set_live(g, "post_names", ov["post_names"])
+    return ok
+
+
+# ---------------------------------------------------------------- 装钩子
+def install(log=print):
+    if not _on():
+        log("%s BOSS_ACCT_POSTS=0，不装（岗位方案回到全团队一份）" % MARK)
+        return False
+    from . import ui_theme
+    if getattr(ui_theme, "_acctpost_wrapped", False):
+        return False
+
+    # ① 账号切换：acctscope.set_account / clear_account
+    try:
+        from . import acctscope as ac
+        orig_set = getattr(ac, "set_account", None)
+        if callable(orig_set) and not getattr(orig_set, "_acctpost", False):
+            def set_account_hooked(raw, *a, **k):
+                out = orig_set(raw, *a, **k)
+                on_account(out)
+                return out
+
+            set_account_hooked._acctpost = True
+            set_account_hooked.__name__ = getattr(orig_set, "__name__", "set_account")
+            ac.set_account = set_account_hooked
+        orig_clear = getattr(ac, "clear_account", None)
+        if callable(orig_clear) and not getattr(orig_clear, "_acctpost", False):
+            def clear_account_hooked(*a, **k):
+                out = orig_clear(*a, **k)
+                on_account("")
+                return out
+
+            clear_account_hooked._acctpost = True
+            ac.clear_account = clear_account_hooked
+    except Exception as exc:
+        log("%s 账号切换钩子没挂上（不影响保存隔离）：%s" % (MARK, exc))
+
+    # ② AppConfig.save：整份落盘前把岗位部分换回团队底稿
+    try:
+        from . import config as cfgmod
+        cls = getattr(cfgmod, "AppConfig", None)
+        orig_save = getattr(cls, "save", None) if cls is not None else None
+        if callable(orig_save) and not getattr(orig_save, "_acctpost", False):
+            def save_hooked(self, *a, **k):
+                acct = current_key()
+                g = _greet(self)
+                if not acct or g is None or STATE["base_pp"] is None:
+                    return orig_save(self, *a, **k)
+                snapshot(acct, g)
+                cur_pp = copy.deepcopy(_pp(g))
+                cur_names = _get(g, "post_names", None)
+                _set_live(g, "post_profiles", STATE["base_pp"])
+                if STATE["base_names"] is not None:
+                    _set_live(g, "post_names", STATE["base_names"])
+                try:
+                    return orig_save(self, *a, **k)
+                finally:
+                    _set_live(g, "post_profiles", cur_pp)
+                    if isinstance(cur_names, list):
+                        _set_live(g, "post_names", cur_names)
+
+            save_hooked._acctpost = True
+            save_hooked.__name__ = getattr(orig_save, "__name__", "save")
+            cls.save = save_hooked
+    except Exception as exc:
+        log("%s AppConfig.save 没包上（整份保存可能把账号方案写进底稿）：%s"
+            % (MARK, exc))
+
+    # ③ BossGreetApp 的三个口子：加载后叠加、两个保存口拦住
+    orig_apply = ui_theme.apply
+
+    def _find_app_cls():
+        """拿到 BossGreetApp 类。
+
+        2026-12-07：原来只认 `sys.modules["__main__"]`，而且**拿不到时一句日志都不打**
+        —— 整条链就此静默失效。实测（probe\\_log_ui_stage.py）：14 天 app-*.log 里
+        「界面主题」（_build:1009，紧跟在 ui_theme.apply 之后）几百次，
+        「岗位分舱」**0 次**，而且 logs\\accounts\\ 下 5 个舱**一个 postcfg.json 都没有**
+        —— 账号级岗位分舱从来没生效过。
+
+        这里改成：先按老路子认 __main__，认不到就把 sys.modules 全扫一遍找带
+        BossGreetApp 的模块（boot.pyw 是把 app 装成 __main__，但补丁层/打包器换一种
+        装法就认不到了），再认不到返回 None。
+        """
+        mod = sys.modules.get("__main__")
+        cls = getattr(mod, "BossGreetApp", None) if mod is not None else None
+        if cls is not None:
+            return cls, "__main__"
+        for name, m in list(sys.modules.items()):
+            if m is None or name == "__main__":
+                continue
+            try:
+                c = getattr(m, "BossGreetApp", None)
+            except Exception:
+                continue
+            if c is not None:
+                return c, name
+        return None, ""
+
+    _miss_said = {"n": 0}
+
+    def _attach_app_hooks(why):
+        """幂等：把 _load_cfg / _fp_write_cfg_file / _save_greet_prefs 包上。"""
+        if getattr(_attach_app_hooks, "_done", False):
+            return True
+        cls, where = _find_app_cls()
+        if cls is None:
+            # 原来这里是纯静默的 —— 现在至少留痕，且只报前 3 次免得刷屏
+            _miss_said["n"] += 1
+            if _miss_said["n"] <= 3:
+                log("%s 还没拿到 BossGreetApp（触发点：%s），岗位分舱本次不生效；"
+                    "下次触发会再试" % (MARK, why))
+            return False
+        # 类级护栏：install() 万一被调两次（幂等重装 / 补丁层重跑），不能把
+        # _load_cfg 包两层 —— 那样 remember_base/apply 会跑两遍。
+        if getattr(cls, "_acctpost", False):
+            _attach_app_hooks._done = True
+            return True
+        try:
+            orig_load = getattr(cls, "_load_cfg", None)
+            if orig_load is not None:
+                def load_cfg(self, *a, **k):
+                    r = orig_load(self, *a, **k)
+                    try:
+                        cfg = getattr(self, "cfg", None)
+                        remember_base(cfg)
+                        apply(cfg)
+                    except Exception:
+                        STATE["bad"] += 1
+                    return r
+
+                load_cfg.__name__ = "_load_cfg"
+                cls._load_cfg = load_cfg
+
+            orig_write = getattr(cls, "_fp_write_cfg_file", None)
+            if orig_write is not None:
+                def write_cfg(self, data=None, *a, **k):
+                    # _merge_from_data() 临时把 live greet 改回团队底稿，
+                    # 供冻结写盘；写完必须恢复本次刚读到的账号名单/方案。
+                    # 不恢复时，postrefresh 的延迟快照会把新名单 16 个覆盖回旧 12 个。
+                    g = _greet(data)
+                    keep = None
+                    if g is not None:
+                        keep = (copy.deepcopy(_pp(g)),
+                                copy.deepcopy(_get(g, "post_names", None)))
+                    try:
+                        acct = current_key()
+                        if _on() and acct:
+                            _merge_from_data(data, acct)
+                    except Exception:
+                        STATE["bad"] += 1
+                    try:
+                        return orig_write(self, data, *a, **k)
+                    finally:
+                        if keep is not None:
+                            _set_live(g, "post_profiles", keep[0])
+                            if isinstance(keep[1], list):
+                                _set_live(g, "post_names", keep[1])
+
+                write_cfg.__name__ = "_fp_write_cfg_file"
+                cls._fp_write_cfg_file = write_cfg
+
+            orig_prefs = getattr(cls, "_save_greet_prefs", None)
+            if orig_prefs is not None:
+                def save_prefs(self, *a, **k):
+                    acct = current_key()
+                    g = _greet(getattr(self, "cfg", None))
+                    if not _on() or not acct or g is None \
+                            or STATE["base_pp"] is None:
+                        return orig_prefs(self, *a, **k)
+                    snapshot(acct, g)
+                    cur_pp = copy.deepcopy(_pp(g))
+                    cur_names = _get(g, "post_names", None)
+                    _set_live(g, "post_profiles", STATE["base_pp"])
+                    if STATE["base_names"] is not None:
+                        _set_live(g, "post_names", STATE["base_names"])
+                    try:
+                        return orig_prefs(self, *a, **k)
+                    finally:
+                        _set_live(g, "post_profiles", cur_pp)
+                        if isinstance(cur_names, list):
+                            _set_live(g, "post_names", cur_names)
+
+                save_prefs.__name__ = "_save_greet_prefs"
+                cls._save_greet_prefs = save_prefs
+
+            # 2026-12-07 晚（实机诊断 probe\_s9_acctpost.py 抓到）：**`_load_cfg` 在
+            # `ui_theme.apply` 之前就跑完了** —— 等我们把 _load_cfg 包上时，那一次
+            # 早过去了，于是 `STATE["cfg"]` 永远是 None，`base_pp` 永远是 None，
+            # `apply()` 在 `base_pp is None` 那道闸直接 return。
+            # 结果：14 天 logs\accounts\ 下 5 个舱**一个 postcfg.json 都没有**，
+            # 「按账号隔离岗位方案/名单」从来没生效过。
+            # 补法：再挂一条 `_sync_nav`（实测建界面过程中就会调），第一次拿到
+            # `self.cfg` 时补做 remember_base + apply。幂等，靠 STATE["acct"] 去重。
+            orig_nav = getattr(cls, "_sync_nav", None)
+            if orig_nav is not None and not getattr(orig_nav, "_acctpost_nav", False):
+                def sync_nav(self, *a, **k):
+                    res = orig_nav(self, *a, **k)
+                    try:
+                        cfg = getattr(self, "cfg", None)
+                        if cfg is not None:
+                            if STATE["cfg"] is None:
+                                remember_base(cfg)
+                            key = current_key()
+                            # STATE["acct"] 只有 apply() 真正叠上去才会更新，
+                            # 所以「没叠上」下一次 nav 会自动重试，不会漏。
+                            if key and STATE["acct"] != key:
+                                apply(cfg, key)
+                                ov = _overlay(key)
+                                _say("%s 已按登录账号「%s」加载岗位方案 %d 个 / 名单 %d 个"
+                                     "（舱：logs/accounts/%s/%s）"
+                                     % (MARK, label_of(key),
+                                        len((ov or {}).get("post_profiles") or {}),
+                                        len((ov or {}).get("post_names") or []),
+                                        key, FILE_NAME))
+                    except Exception:
+                        STATE["bad"] += 1
+                    return res
+
+                sync_nav.__name__ = "_sync_nav"
+                sync_nav._acctpost_nav = True
+                cls._sync_nav = sync_nav
+
+            # 2026-12-13 审计：区分两种岗位方案写盘口（见 _merge_from_data）。
+            #   _fp_save  = 「保存方案」整份快照：可以整份覆盖 + 用缺失推删除；
+            #   _fp_delete= 「删除方案」：允许用缺失推 tombstone。
+            # 其它写盘口（关键词落账等）保持字段级增量，不能整份覆盖。
+            for meth, flag in (("_fp_save", "full_save"),
+                               ("_fp_delete", "deleting")):
+                orig_m = getattr(cls, meth, None)
+                if orig_m is None or getattr(orig_m, "_acctpost_flag", False):
+                    continue
+
+                def _mark_save(self, *a, _orig=orig_m, _flag=flag, **k):
+                    STATE[_flag] = int(STATE.get(_flag) or 0) + 1
+                    try:
+                        return _orig(self, *a, **k)
+                    finally:
+                        STATE[_flag] = max(0, int(STATE.get(_flag) or 0) - 1)
+
+                _mark_save._acctpost_flag = True
+                _mark_save.__name__ = getattr(orig_m, "__name__", meth)
+                _mark_save.__doc__ = getattr(orig_m, "__doc__", None)
+                setattr(cls, meth, _mark_save)
+
+            setattr(cls, "_acctpost", True)
+            _attach_app_hooks._done = True
+            log("%s 已挂：岗位方案/名单按登录账号隔离（logs/accounts/<账号>/%s），"
+                "config.json 只存团队底稿；BOSS_ACCT_POSTS=0 可关"
+                "（类来自 %s，触发点：%s）" % (MARK, FILE_NAME, where, why))
+            return True
+        except Exception as exc:
+            STATE["bad"] += 1
+            log("%s 挂 BossGreetApp 失败（不影响跑批）：%s" % (MARK, exc))
+            return False
+
+    def apply2(root, scale=1.0, *a, **k):
+        out = orig_apply(root, scale, *a, **k)
+        try:
+            _attach_app_hooks("ui_theme.apply")
+        except Exception:
+            STATE["bad"] += 1
+        return out
+
+    # 2026-12-07：除了 ui_theme.apply，再加两个触发点 —— 任何一个先到都能挂上，
+    # 不再把整条链押在「app 一定会调 ui_theme.apply」这一条上。
+    STATE["_attach"] = _attach_app_hooks
+    try:
+        from . import acctscope as _ac2
+        _orig_cur = getattr(_ac2, "current", None)
+        if callable(_orig_cur) and not getattr(_orig_cur, "_acctpost_try", False):
+            def current_hooked(*a, **k):
+                out = _orig_cur(*a, **k)
+                try:
+                    _attach_app_hooks("acctscope.current")
+                except Exception:
+                    pass
+                return out
+
+            current_hooked._acctpost_try = True
+            current_hooked.__name__ = getattr(_orig_cur, "__name__", "current")
+            _ac2.current = current_hooked
+    except Exception as exc:
+        log("%s 账号查询钩子没挂上（不影响保存隔离）：%s" % (MARK, exc))
+
+    # 装配时先试一次（app 模块已加载的话当场就挂上）
+    try:
+        _attach_app_hooks("install")
+    except Exception:
+        STATE["bad"] += 1
+
+    ui_theme.apply = apply2
+    ui_theme._acctpost_wrapped = True
+    return True

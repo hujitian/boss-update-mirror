@@ -1,0 +1,201 @@
+# -*- coding: utf-8 -*-
+"""step19back.py —— 第 19 步「点开顶部岗位选择器」卡在消息页：先点「推荐」回列表再切岗。
+
+现场
+----
+诊断包 `诊断包-现场-20261204-143532`（2026-12-04 14:35）：
+
+    14:34:35  [19] 点开顶部岗位选择器  (Mouse.ClickCombine_v4)
+    14:34:35  导航兜底不点：当前页面状态是 unknown（登录/验证页只能人来做）
+    14:34:35  没点到「推荐」导航（元素和左边栏 Hyperlink 都没找到，页面可能还在加载）
+    14:35:30  等了 30 秒界面还是骨架页（读不满正常页面的量级），多半是渲染卡住了
+    14:35:30  导航兜底不点：当前页面状态是 unknown
+    14:35:30  没点到「推荐」导航
+              → 找不到顶部岗位选择器，无法切换岗位
+
+操作者原话：「19 步会卡住……界面在消息，实际上点一下推荐就可以到打招呼界面然后进行筛选」。
+
+字节码实据（`boss_greet.pyc`）
+------------------------------
+`GreetRunner._switch_post` 的流程：
+    ① `[19] 点开顶部岗位选择器`
+    ② `if loc.post_selector() is None: self._goto_recommend(); self._wait_post_selector(10)`
+    ③ 还读不到 → `_wait_screen_ready(30)` → 再 `_goto_recommend()` → 再等 10 秒
+    ④ 仍读不到 → 「找不到顶部岗位选择器，无法切换岗位」→ 返回 False
+
+`_goto_recommend` 在消息页上要过 `login_state` 闸：状态 unknown 就拒绝点导航。
+navback 已经把消息页放宽成 logged_in，但只在**读得到「消息/未选中联系人」等文字**
+时生效；页面还在骨架屏、UIA 读不出字时，navback 也找不到锚点，只能放弃。
+于是在「消息页 / 半加载」这个现场，第 19 步一条能点的路都没有。
+
+这个补丁做什么
+--------------
+包住 `_switch_post`，只在「不在刷人页 + 顶部岗位选择器读不到」时动手：
+
+  ① 切岗前：先让 navback 用第 19 步专用额度点左侧「推荐」并等列表回来，
+     再执行原切岗流程；
+  ② 原切岗失败、页面还不在刷人页：再点一次「推荐」，列表回来就重切一次
+     （只重切一次，不无限循环）；
+  ③ 其余情况完全走原逻辑，不插手。
+
+闸门
+----
+  · dry_run、停止/中止、锁屏、暂停：不点、不等；
+  · 登录页/验证页（扫码、验证码、安全验证、异常访问…）：不点导航；
+  · 读不到窗口/读不出字：navback 自己会拒点，补丁不盲点坐标；
+  · 每岗最多 6 次、两次至少隔 6 秒（navback `step19` 独立额度）；
+  · 只点左侧「推荐」，不碰筛选、词表、keywords_must、阈值、次数、点击节奏。
+
+回滚：`bootstrap.PATCHES` 删 "step19back"；或 `BOSS_STEP19BACK=0`；文件留着。
+"""
+import os
+
+from . import patchutil as pu
+
+
+def _on():
+    return str(os.environ.get("BOSS_STEP19BACK", "1") or "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+_say = pu.say
+
+
+def _stop_wanted(self):
+    try:
+        if getattr(getattr(self, "summary", None), "aborted", False):
+            return True
+    except Exception:
+        pass
+    try:
+        self._stop_gate()
+    except Exception:
+        return True
+    return False
+
+
+def _paused(self):
+    try:
+        from . import pausereal
+        return bool(pausereal._paused(self))
+    except Exception:
+        return False
+
+
+def _locked(bg):
+    try:
+        return bool(bg.desktop_locked())
+    except Exception:
+        return False
+
+
+def _no_recover(self, bg):
+    """这些状态下连「推荐」都不点（原流程照走，由各自闸门处理）。"""
+    if getattr(self, "dry_run", False):
+        return True
+    if _stop_wanted(self):
+        return True
+    if _paused(self):
+        return True
+    if _locked(bg):
+        return True
+    return False
+
+
+def _needs(self, nb):
+    """不在刷人页、顶部岗位选择器也读不到，且不是登录/验证页 → 值得先回推荐。"""
+    try:
+        if nb.on_feed(self):
+            return False
+    except Exception:
+        pass
+    try:
+        if nb.stop_now(self):
+            return False
+    except Exception:
+        pass
+    try:
+        return self.loc.post_selector() is None
+    except Exception:
+        return False
+
+
+def _post_name(post):
+    try:
+        return str(getattr(post, "post_name", "") or "").strip()
+    except Exception:
+        return ""
+
+
+def _try_recover(nb, self, why, log, bg, wait=None):
+    try:
+        if wait is None:
+            return bool(nb.recover_step19(self, why, log, bg))
+        return bool(nb.recover_step19(self, why, log, bg, wait=wait))
+    except Exception as exc:
+        _say(log, "[第19步] 点「推荐」出错（照原流程切岗）：%s", exc)
+        return False
+
+
+def _wrap_switch(cls, log, bg):
+    orig = getattr(cls, "_switch_post", None)
+    if orig is None or getattr(orig, "_step19back", False):
+        return False
+    try:
+        from . import navback as nb
+    except Exception as exc:
+        _say(log, "[第19步] 装不上（找不到 navback）：%s", exc)
+        return False
+
+    def switch_step19(self, post=None, *a, **k):
+        if not _no_recover(self, bg) and _needs(self, nb):
+            _say(log, "[第19步] 不在刷人页、顶部岗位选择器也读不到 —— "
+                      "先点左侧「推荐」回列表，再切岗位")
+            _try_recover(nb, self, "第 19 步切岗前没有岗位选择器", log, bg)
+        ok = orig(self, post, *a, **k)
+        if ok or _no_recover(self, bg):
+            return ok
+        if not _needs(self, nb):
+            return False
+        _say(log, "[第19步] 切岗没成，页面还不在刷人页 —— 再点一次「推荐」，"
+                  "列表回来就重切")
+        if not _try_recover(nb, self, "第 19 步切岗失败后", log, bg, wait=10.0):
+            return False
+        name = _post_name(post)
+        _say(log, "[第19步] 列表回来了，重切一次%s",
+             ("「%s」" % name) if name else "岗位")
+        return orig(self, post, *a, **k)
+
+    switch_step19.__name__ = "_switch_post"
+    switch_step19.__doc__ = getattr(orig, "__doc__", None)
+    switch_step19._step19back = True
+    cls._switch_post = switch_step19
+    return True
+
+
+def install(log=print):
+    if not _on():
+        _say(log, "[第19步] BOSS_STEP19BACK=0：本补丁不装")
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        _say(log, "[第19步] 装不上（不影响跑批）：%s", exc)
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        _say(log, "[第19步] 找不到 GreetRunner（版本对不上？）")
+        return False
+    if getattr(cls, "_step19back", 0) >= 1:
+        return False
+    try:
+        ok = _wrap_switch(cls, log, bg)
+    except Exception as exc:
+        _say(log, "[第19步] 包 _switch_post 失败：%s", exc)
+        ok = False
+    if ok:
+        cls._step19back = 1
+        _say(log, "[第19步] 已挂：切岗前读不到顶部选择器就先点「推荐」回列表"
+                  "（每岗最多 6 次、隔 6 秒；dry-run/停止/锁屏/暂停/登录验证页不动；"
+                  "BOSS_STEP19BACK=0 可关）")
+    return ok

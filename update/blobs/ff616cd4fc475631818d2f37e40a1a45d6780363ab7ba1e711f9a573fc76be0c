@@ -1,0 +1,277 @@
+# -*- coding: utf-8 -*-
+"""kwfix.py —— 关键词命中收口（2026-11-27）。
+
+用户原话：「现在准确度很低，我怀疑是这一部分功能出问题了，你再看看代码逻辑。」
+
+实机复现（光学工艺 61 词，need=2，min_score=3）：
+
+    卡片「熟悉 M2 固态硬盘、1064 型号服务器」（IT 运维）
+        → hits ['1064', 'M2']，weighted 4  → 放行   ← 完全误伤
+    卡片「熟悉 532 家供应商管理」（采购）
+        → hits ['532']，weight 3           → 差一条才挡（再有一个裸数字就过了）
+    卡片「固体激光器谐振腔调试、倍频晶体装调」
+        → hits ['谐振腔','谐振腔调试','固体激光器','倍频'] = 4 分
+          一句话顶满门槛：'谐振腔' 被 '谐振腔调试' 包含，重复计了一次
+          同理 '1064nm' 与 '1064'、'Nd:YAG' 与 'YAG'、'调Q' 与 '电光调Q'
+
+所以在 judge 出口做两件事，**只删不加、阈值不动**：
+  ① 裸数字不算命中：波长类（1064/532/355/808…）必须跟 nm/纳米；
+     其他数字必须不粘在更长的数字里（避免 99953299999 命中 532）。
+  ② 被更长命中包含的条目不再计分（1064 ⊂ 1064nm，谐振腔 ⊂ 谐振腔调试）。
+  ③ M2 必须有光学语境（光束/质量/因子/光斑/发散角），否则「M2 固态硬盘」不算。
+
+漏判（真装调工写「皮秒激光器装调」读不出「皮秒装调」）不在这里补：
+那是分词/模糊匹配的活，补了会把误伤放大（实测 fuzzy=True 让「532 家供应商」直接过）。
+
+回滚：从 bootstrap.PATCHES 去掉 "kwfix"。
+"""
+import re
+
+STATE = {
+    "judged": 0,
+    "trimmed": 0,      # 有命中被剔掉的次数
+    "dropped": 0,      # 被剔掉的命中条数
+    "ok_logged": 0,    # 放行留痕的条数
+}
+
+# 波长类裸数字：没有单位就是噪声（型号、金额、编号、电话里都会出现）
+WAVELENGTH = {
+    "266", "355", "450", "515", "532", "633", "650", "780", "808", "850",
+    "905", "915", "940", "980", "1030", "1064", "1070", "1470", "1550",
+    "2091", "2130", "2940",
+}
+_UNITS = ("nm", "纳米", "激光", "波长")
+_M2_CTX = ("光束", "质量", "因子", "光斑", "发散角", "bpp", "m²")
+_ASCII_RE = re.compile(r"^[a-z0-9\-_.+/]+$")
+
+_LOG = {"l": None}
+_OK_SEEN = set()
+
+
+def _log_info(msg, *a):
+    if _LOG["l"] is None:
+        try:
+            from . import boss_greet
+            _LOG["l"] = getattr(boss_greet, "log", None) or False
+        except Exception:
+            _LOG["l"] = False
+    if _LOG["l"]:
+        try:
+            _LOG["l"].info(msg, *a)
+        except Exception:
+            pass
+
+
+def _numeric_ok(text, term):
+    """数字类关键词必须在文本里站得住。"""
+    k = (term or "").strip().lower()
+    if not k.isdigit():
+        return True
+    t = text.lower()
+    for m in re.finditer(re.escape(k), t):
+        left = t[m.start() - 1] if m.start() else ""
+        right = t[m.end()] if m.end() < len(t) else ""
+        if left.isdigit() or right.isdigit():
+            continue                      # 只是更长数字里的一段
+        if k in WAVELENGTH:
+            # 卡里「1064 nm」「532 纳米」中间常有空格，只切 3 个字又不去空白
+            # 会把这两种真实写法判成裸数字（实测 old: '1064 nm' → False）。
+            tail = t[m.end():m.end() + 5].lstrip()
+            if any(tail.startswith(u) for u in _UNITS):
+                return True
+            continue                      # 裸波长数字：不算
+        return True
+    return False
+
+
+def _m2_ok(text, term):
+    """M2/M² 的语境判定。
+
+    judgenorm 会先做 NFKC（M² → M2），所以这里只能认 ASCII 的 m2；
+    除「光束/质量/因子/光斑/发散角」这些词，再认**光束质量规格写法**：
+    `M2<1.3` / `M2 ≤ 1.2` / `M2=1.1` / `M²：1.05` —— 激光简历就是这么写的，
+    以前只认汉字语境，写 `M²<1.3` 的光学候选人会被当假命中删掉。
+    """
+    t = text.lower()
+    for m in re.finditer(r"(?<![a-z0-9])m2(?![a-z0-9])", t):
+        seg = t[max(0, m.start() - 10):m.end() + 10]
+        if any(c in seg for c in _M2_CTX):
+            return True
+        if re.match(r"\s*(?:[<≤=＜：:]|<=)\s*[01](?:\.\d+)?", t[m.end():m.end() + 10]):
+            return True
+    return False
+
+
+def _hit_valid(text, term):
+    if not _numeric_ok(text, term):
+        return False
+    if (term or "").strip().lower().replace("²", "2") == "m2":
+        return _m2_ok(text, term)
+    return True
+
+
+def _dedupe(hits):
+    """被更长命中包含的条目丢掉，返回 (保留下标, 被丢的条目)。
+
+    短 ASCII 词按词边界判断（IE 不算被 PIE 包含 —— kwdedupe 踩过这个坑）；
+    但纯数字后接单位算包含（1064 与 1064nm 是同一个波长）。
+    """
+    order = sorted(range(len(hits)), key=lambda i: -len(hits[i] or ""))
+    keep = []
+    drop = []
+    for i in order:
+        h = (hits[i] or "").lower()
+        covered = False
+        for j in keep:
+            lng = (hits[j] or "").lower()
+            if not h or not lng:
+                continue
+            if _ASCII_RE.match(h):
+                if (h.isdigit() and lng.startswith(h)
+                        and lng[len(h):].startswith(("nm", "纳米"))):
+                    covered = True
+                    break
+                if re.search(r"(?<![a-z0-9])%s(?![a-z0-9])" % re.escape(h), lng):
+                    covered = True
+                    break
+            elif h in lng:
+                covered = True
+                break
+        if covered:
+            drop.append(hits[i])
+        else:
+            keep.append(i)
+    keep.sort()
+    return keep, drop
+
+
+def _stash(v, dropped):
+    """留一份补丁改之前的原始命中，供日志写「原始 → 剔除 → 有效」。"""
+    try:
+        if not hasattr(v, "_kw_raw"):
+            v._kw_raw = {
+                "hits": list(getattr(v, "hits", None) or ()),
+                "score": int(getattr(v, "score", 0) or 0),
+                "points": int(getattr(v, "points", 0) or 0),
+            }
+        old = list(getattr(v, "_kw_dropped", None) or ())
+        v._kw_dropped = old + [x for x in dropped if x not in old]
+    except Exception:
+        pass
+
+
+def _rewrite(v, need, min_score, bonus_n, dropped):
+    """把判定依据一次写全：原始 → 剔除 → 有效 → 门槛 → must/excludes。
+
+    2026-12-11 修：老版只写「加分只 X 分（要求 Y 分）」，把 frozen judge 已经
+    写好的 missing（必要条件没中）和 bad（命中排除词）覆盖掉了。现场因此出现
+    「评分 ≥ 要求却跳过」的假象 —— 实际是 must/excludes 挡的。这里只改文案，
+    判定、词表、阈值一个都不动。
+    """
+    try:
+        req = int(need or 0)
+        raw = getattr(v, "_kw_raw", None) or {}
+        raw_hits = list(raw.get("hits") or ())
+        raw_n = int(raw.get("score") or len(raw_hits))
+        dead = list(getattr(v, "_kw_dropped", None) or dropped or ())
+        hits = list(getattr(v, "hits", None) or ())
+        missing = list(getattr(v, "missing", None) or ())
+        bad = list(getattr(v, "bad", None) or ())
+        eff_n = int(getattr(v, "score", 0) or 0)
+        eff_p = int(getattr(v, "points", 0) or 0)
+        parts = []
+        if raw_hits and (dead or raw_n != eff_n):
+            parts.append("原始命中 %d 条：%s" % (raw_n, "、".join(raw_hits)))
+        if dead:
+            parts.append("剔除 %d 条：%s（误命中）" % (len(dead), "、".join(dead)))
+        if hits:
+            parts.append("有效 %d 条 / %d 分（要求 ≥%d 分）：%s" % (
+                eff_n, eff_p, req, "、".join(hits)))
+        else:
+            parts.append("有效 0 条（要求 ≥%d 分）：一条没中（读了 %d 字）" % (
+                req, int(getattr(v, "length", 0) or 0)))
+        if missing:
+            parts.append("缺必要条件：%s" % "、".join(missing))
+        if bad:
+            parts.append("命中排除词：%s" % "、".join(bad))
+        v.why = "｜".join(parts)
+    except Exception:
+        pass
+
+
+def _log_ok(text, v):
+    """放行的人留一条痕：命中哪些词、加权多少。
+
+    账本里 result=ok 的记录 reason 是空的，出了「为什么打他」没人能核。
+    这里每个（首词+条数+文本前 10 字）只记一次，一个进程最多 400 行 ——
+    扫描/点招呼/复核会重复判同一个人，不压重就成刷屏。
+    """
+    if not getattr(v, "ok", False):
+        return
+    if STATE["ok_logged"] >= 400:
+        return
+    hits = list(getattr(v, "hits", None) or ())
+    sig = (hits[0] if hits else "", len(hits), (text or "")[:10])
+    if sig in _OK_SEEN:
+        return
+    _OK_SEEN.add(sig)
+    STATE["ok_logged"] += 1
+    _log_info("[关键词] 放行 %r 命中=%s 加权=%d 分", (text or "")[:24],
+              "、".join(hits) if hits else "必要条件全中",
+              getattr(v, "wscore", 0))
+
+
+def install(log=print):
+    try:
+        from . import keyword as kw
+    except Exception as exc:
+        log("[关键词] 装不上（不影响跑批）：%s" % exc)
+        return False
+    if getattr(kw, "_kwfix", False) or getattr(kw.judge, "_kwfix", False):
+        return True
+    kw._kwfix = True
+    orig = kw.judge
+
+    def judge_fixed(text, must=(), bonus=(), exclude_keywords=(), need: int = 0,
+                    alias_auto: bool = True, fuzzy: bool = False,
+                    min_score: int = 0):
+        v = orig(text, must, bonus, exclude_keywords, need=need,
+                 alias_auto=alias_auto, fuzzy=fuzzy, min_score=min_score)
+        STATE["judged"] += 1
+        hits = list(getattr(v, "hits", None) or ())
+        if not hits:
+            _log_ok(text, v)
+            return v
+        keep, dropped = _dedupe(hits)
+        still = []
+        for i in keep:
+            if _hit_valid(text, hits[i]):
+                still.append(i)
+            else:
+                dropped.append(hits[i])
+        if not dropped:
+            _log_ok(text, v)
+            return v
+        STATE["trimmed"] += 1
+        STATE["dropped"] += len(dropped)
+        _stash(v, dropped)
+
+        v.hits = [hits[i] for i in still]
+        v.weights = [v.weights[i] for i in still if i < len(v.weights)]
+        v.pts = [v.pts[i] for i in still if i < len(v.pts)]
+        v.score = len(v.hits)
+        v.points = sum(v.pts)
+        v.wscore = sum(v.weights)
+        if need and v.score < int(need):
+            v.ok = False
+        if min_score and v.wscore < int(min_score):
+            v.ok = False
+        _rewrite(v, need, min_score, len(list(bonus or ())), dropped)
+        _log_ok(text, v)
+        return v
+
+    judge_fixed.__name__ = "judge"
+    judge_fixed._kwfix = True
+    kw.judge = judge_fixed
+    log("[关键词] 已装：裸数字/无单位波长不算命中；被更长词包含的不重复计分")
+    return True

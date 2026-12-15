@@ -1,0 +1,164 @@
+# -*- coding: utf-8 -*-
+"""post_kw.py —— 按岗改运行时词表口径（config.json 真源 + 账号舱镜像，可回滚）。
+
+为什么要这个工具（2026-12-14 实跑教训）：
+    跑批读的是 `app/config.json` 的 `greet.post_profiles`，
+    `logs/accounts/<uid>/postcfg.json` 只是按账号快照。只改舱 → 实跑不生效。
+    改完必须回读核对；别岗一个字节不动；每步留 .bak + logs/词表变更-<时间>.json。
+
+用法（默认只打印差异，不动文件）
+--------------------------------
+    <runtime python> tools\\post_kw.py --post 光学工艺
+    <runtime python> tools\\post_kw.py --post 光学工艺 --min-hits 3 --apply
+    <runtime python> tools\\post_kw.py --post 激光 --min-hits 2 --apply
+    <runtime python> tools\\post_kw.py --post 采购项目代表 --any "PCBA,PCB" --must 采购 --min-hits 1 --apply
+
+只改显式给出的字段（--any / --must / --min-hits），没给的保持原样。
+"""
+import argparse
+import io
+import json
+import os
+import shutil
+import sys
+import time
+
+APP = r"C:\Users\Administrator\AppData\Local\BOSS招聘助手\app"
+
+
+def _cabin(app):
+    root = os.path.join(app, "logs", "accounts")
+    cands = []
+    if os.path.isdir(root):
+        for sub in os.listdir(root):
+            p = os.path.join(root, sub, "postcfg.json")
+            if os.path.isfile(p):
+                cands.append((os.path.getmtime(p), p))
+    return max(cands)[1] if cands else None
+
+
+def _load(p):
+    with io.open(p, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _profiles(doc, is_cfg):
+    if is_cfg:
+        return (doc.get("greet") or {}).get("post_profiles") or {}
+    return doc.get("post_profiles") or {}
+
+
+def _backup(p, tag):
+    b = "%s.bak_%s_%s" % (p, time.strftime("%Y%m%d_%H%M%S"), tag)
+    shutil.copy2(p, b)
+    return b
+
+
+def _write(p, doc):
+    tmp = p + ".tmp"
+    with io.open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, p)
+
+
+def _pick_key(prof, needle):
+    hits = [k for k in prof if needle in k]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        return None
+    return hits
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--app", default=APP)
+    ap.add_argument("--post", required=True, help="岗位名片段（要唯一）")
+    ap.add_argument("--any", default="", help="整份替换加分词（逗号分隔）")
+    ap.add_argument("--must", default="", help="整份替换必备词（逗号分隔；空串=不改）")
+    ap.add_argument("--min-hits", type=int, default=-1, help="至少中几条；-1=不改")
+    ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--config-only", action="store_true")
+    a = ap.parse_args()
+
+    cfgp = os.path.join(a.app, "config.json")
+    targets = [(cfgp, True)]
+    cabin = _cabin(a.app)
+    if cabin and not a.config_only:
+        targets.append((cabin, False))
+
+    docs = []
+    for p, is_cfg in targets:
+        if not os.path.isfile(p):
+            print("  缺文件：%s" % p)
+            continue
+        doc = _load(p)
+        prof = _profiles(doc, is_cfg)
+        key = _pick_key(prof, a.post)
+        if key is None:
+            print("%s：没有含 %r 的岗位方案" % (p, a.post))
+            return 2
+        if isinstance(key, list):
+            print("%s：--post %r 不唯一，候选：%r" % (p, a.post, key))
+            return 2
+        ent = prof.get(key)
+        if not isinstance(ent, dict):
+            print("%s：里没有含 %r 的岗位方案" % (p, a.post))
+            return 2
+        docs.append((p, is_cfg, doc, key, ent))
+        print("%s\n    %s\n    旧：kw=%d min=%r must=%r"
+              % (p, key, len(ent.get("keywords") or []),
+                 ent.get("keyword_min_hits"),
+                 list(ent.get("keywords_must") or [])))
+
+    if not a.apply:
+        print("\n（只打印。要写加 --apply）")
+        return 0
+
+    anyv = [x.strip() for x in a.any.split(",") if x.strip()] if a.any else None
+    mustv = [x.strip() for x in a.must.split(",") if x.strip()] if a.must else None
+    note = {"at": time.strftime("%F %T"), "post": a.post,
+            "new": {"keywords": anyv, "keywords_must": mustv,
+                    "keyword_min_hits": a.min_hits},
+            "old": {}}
+    bad = 0
+    for p, is_cfg, doc, key, ent in docs:
+        n_prof = len(_profiles(doc, is_cfg))
+        note["old"][os.path.basename(p)] = {
+            "keywords": list(ent.get("keywords") or []),
+            "keywords_must": list(ent.get("keywords_must") or []),
+            "keyword_min_hits": ent.get("keyword_min_hits"),
+        }
+        bak = _backup(p, "postkw")
+        if anyv is not None:
+            ent["keywords"] = list(anyv)
+        if mustv is not None:
+            ent["keywords_must"] = list(mustv)
+        if a.min_hits >= 0:
+            ent["keyword_min_hits"] = a.min_hits
+        _write(p, doc)
+        e2 = (_profiles(_load(p), is_cfg)).get(key) or {}
+        ok = len(_profiles(_load(p), is_cfg)) == n_prof
+        if anyv is not None:
+            ok = ok and list(e2.get("keywords") or []) == anyv
+        if mustv is not None:
+            ok = ok and list(e2.get("keywords_must") or []) == mustv
+        if a.min_hits >= 0:
+            ok = ok and e2.get("keyword_min_hits") == a.min_hits
+        bad += 0 if ok else 1
+        print("  已写 %s → 回读 %s；备份 %s"
+              % (p, "OK" if ok else "失败", os.path.basename(bak)))
+    try:
+        logdir = os.path.join(a.app, "logs")
+        os.makedirs(logdir, exist_ok=True)
+        lp = os.path.join(logdir, "词表变更-%s.json" % time.strftime("%Y%m%d_%H%M%S"))
+        with io.open(lp, "w", encoding="utf-8") as fh:
+            json.dump(note, fh, ensure_ascii=False, indent=2)
+        print("  变更记录：%s" % lp)
+    except Exception as exc:
+        print("  变更记录写不进去：%r" % (exc,))
+    return 0 if bad == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

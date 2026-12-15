@@ -1,0 +1,573 @@
+# -*- coding: utf-8 -*-
+"""stallwatch.py —— 卡死留证：进程内旁路线程（2026-11-27）。
+
+用户原话（11-27 17:0x）：
+    「好像有100个 好像直接卡了70多分钟，也没打招呼。」
+
+现场证据（批次 153901-d39e）
+---------------------------
+    16:51:24  最后一行日志：`按页判：第 19 页没有人放行，翻下一页`
+    之后      整整 82 分钟应用日志**一个字都没有**：没有 [批次结果]、没有账本收尾、
+              没有 traceback、没有 dump。18:14 用户手动重启 GUI 才结束。
+      → 这不是「判得慢」，是主线程卡在某个原生调用里（UIA / 点击 / 滚动），
+        连异常栈都没机会抛。事后**没有任何证据**能定位卡在哪一步 —— 只能靠猜。
+
+本补丁做什么
+------------
+装一条 daemon 旁路线程（跟 winfix 的看窗口线程同一个路子），只做观测：
+
+  ① 心跳：每 5 秒看一次 `logs/app-YYYYMMDD.log` 长没长。长了一行就记下时刻 + 那行原文。
+  ② 内存：跑批期间每 60 秒采一次客户端 RSS（进程内环形缓冲，不写新文件）。
+  ③ 判卡：**跑批中**（`_run_all` 里）日志连续 `BOSS_STALL_MIN` 分钟没长
+     （默认 20 分钟）→ 认为卡死，落一份 `logs/卡死-<时间>.json`：
+         · 卡了多久、最后一行是什么
+         · 应用/客户端 pid、RSS、线程数
+         · 客户端每个窗口的标题、是否「未响应」(IsHungAppWindow)
+         · 最近 60 行日志、RSS 走向
+         · 抓 dump 的命令行（procdump 在就自动抓，`BOSS_STALL_DUMP=1` 才开）
+  ④ 恢复：日志一动就把「已留证」清掉，下一段卡死重新计。
+
+**不点、不滚、不杀进程、不换新、不弹窗** —— 只读日志和进程表。卡死时唯一可能
+动到外部的是 `BOSS_STALL_DUMP=1` 时的 procdump（默认关）。
+
+唯一的例外（2026-11-29 加）
+---------------------------
+客户端掉线后会挂一条底部横幅「网络已恢复，请刷新页面 点此处刷新」。横幅在的时候
+整页是死的：岗位选择器点开只有 5 个岗、滚不动、搜索框填不进字，跑批就卡在「切岗位」
+一步无限重试（20:29 实机：卡了 6 分钟、日志只会刷「已经 N 秒没推进」）。
+处理：跑批中日志 **45 秒没长** 时读一次客户端 UIA，见到这条横幅就点「点此处刷新」，
+同一段卡死最多点一次、5 分钟内不重复点。找不到元素就按窗口比例兜底点横幅中段。
+`BOSS_NETBANNER=0` 可关；日志标记 `[网络横幅]`。
+
+回滚
+----
+`bootstrap.PATCHES` 里删掉 "stallwatch"（文件留着）；或设 `BOSS_STALL_MIN=0`。
+"""
+import glob
+import json
+import os
+import sys
+import threading
+import time
+
+try:
+    from . import runtime_state
+except Exception:
+    runtime_state = None
+
+APP_DIR = os.environ.get("BOSS_APPDIR") or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))
+LOGS = os.path.join(APP_DIR, "logs")
+
+
+def _env_int(name, default):
+    try:
+        v = int(str(os.environ.get(name, "")).strip())
+        return v if v >= 0 else default
+    except Exception:
+        return default
+
+
+def _limit_s():
+    # 2026-11-28：默认从 20 分钟压到 3 分钟（外部清单「卡死留证提速」）。
+    # 依据：11-27 那次 16:51 之后 82 分钟全静默，20 分钟的门槛等于「已经烧掉 20 分钟才留证」；
+    # 正常情况下 `_light_watch` 每屏都会写日志，3 分钟不动就已经极不正常。
+    # 想要旧行为：BOSS_STALL_MIN=20。
+    return _env_int("BOSS_STALL_MIN", 3) * 60
+
+
+def _dump_on():
+    return str(os.environ.get("BOSS_STALL_DUMP", "")).strip() in ("1", "true", "on")
+
+
+def _latest_log():
+    try:
+        fs = glob.glob(os.path.join(LOGS, "app-*.log"))
+        if not fs:
+            return ""
+        return max(fs, key=os.path.getmtime)
+    except Exception:
+        return ""
+
+
+def _tail(path, n=60):
+    """取最后 n 行（从文件尾往前读，不整文件读）。"""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            back = min(size, 256 * 1024)
+            f.seek(size - back)
+            raw = f.read().decode("utf-8", "replace")
+        lines = [x for x in raw.splitlines() if x.strip()]
+        return lines[-n:]
+    except Exception:
+        return []
+
+
+def _track_log(heart):
+    """盯最新那份 app-*.log，刷新「最后一次长个」的时间；返回当前路径。
+
+    2026-12-08（VM 现场 误报）：原来的路径一旦记下就粘住
+    （`heart["path"] or _latest_log()`），日志轮转/跨天/诊断包碰过旧文件 mtime
+    之后就一直盯着一份没人写的旧日志 —— 17:13 明明在写 app-20261208.log，
+    留证里「最后一行」却是 12:58 的旧行。现在每轮重新选最新那份，换文件、
+    被截断都按「活着」处理；大小不变但 mtime 2 秒内动过也算（缓冲写）。
+    """
+    newest = _latest_log()
+    if newest and newest != heart.get("path"):
+        heart["path"] = newest
+        heart["size"] = -1
+        heart["ts"] = time.time()
+        heart["fired"] = False
+        ln = _tail(newest, 20)
+        meaningful = _meaningful_line(ln)
+        if meaningful:
+            heart["line"] = meaningful
+    p = heart.get("path") or newest
+    if not p:
+        return ""
+    try:
+        size = os.path.getsize(p)
+    except Exception:
+        size = -1
+    if size != heart.get("size"):
+        heart["size"] = size
+        ln = _tail(p, 20)
+        meaningful = _meaningful_line(ln)
+        if meaningful and meaningful != heart.get("line"):
+            heart["ts"] = time.time()
+            heart["fired"] = False
+            heart["line"] = meaningful
+    else:
+        # 只改 mtime、没有新增日志内容不算业务推进。否则 watchdog 自己的
+        # flush/touch 会持续刷新 ts，把真正卡死的主线程永远喂活。
+        pass
+    return p
+
+
+def _now_str():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _procs():
+    """应用自己和客户端的 pid / RSS / 线程数。"""
+    out = {"app": [], "client": []}
+    try:
+        import psutil
+    except Exception:
+        return out
+    me = os.getpid()
+    try:
+        p = psutil.Process(me)
+        out["app"].append({"pid": me, "rss_mb": round(p.memory_info().rss / 1048576.0, 1),
+                           "threads": p.num_threads()})
+    except Exception:
+        pass
+    try:
+        for p in psutil.process_iter(["pid", "name"]):
+            nm = (p.info.get("name") or "").lower()
+            if nm.startswith("boss-zhipin"):
+                try:
+                    out["client"].append({
+                        "pid": p.info["pid"],
+                        "name": p.info.get("name"),
+                        "rss_mb": round(p.memory_info().rss / 1048576.0, 1),
+                        "threads": p.num_threads(),
+                        "create_time": round(p.create_time(), 1),
+                    })
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return out
+
+
+def _windows():
+    """客户端每个窗口：标题、是否最大化、是否「未响应」。只读。"""
+    res = []
+    if not sys.platform.startswith("win"):
+        return res
+    try:
+        import ctypes
+        from ctypes import wintypes
+        try:
+            from rpa_replica import w32u
+        except Exception:
+            from . import w32u
+        u32 = w32u.u32()          # argtypes 在 w32u 里配好了
+        found = []
+
+        @w32u.WNDENUMPROC
+        def _cb(hwnd, _lp):
+            try:
+                if not u32.IsWindowVisible(hwnd):
+                    return True
+                buf = ctypes.create_unicode_buffer(512)
+                u32.GetWindowTextW(hwnd, buf, 512)
+                title = (buf.value or "").strip()
+                if not title:
+                    return True
+                cn = ctypes.create_unicode_buffer(128)
+                u32.GetClassNameW(hwnd, cn, 128)
+                found.append({
+                    "hwnd": int(hwnd),
+                    "title": title[:120],
+                    "cls": cn.value,
+                    "hung": bool(u32.IsHungAppWindow(hwnd)),
+                })
+            except Exception:
+                pass
+            return True
+
+        w32u.enum(_cb)
+        for w in found:
+            if "boss" in (w["cls"] or "").lower() or "boss" in w["title"].lower() \
+                    or "BOSS" in w["title"]:
+                res.append(w)
+    except Exception:
+        pass
+    return res
+
+
+def _find_procdump():
+    for p in os.environ.get("PATH", "").split(os.pathsep):
+        f = os.path.join(p, "procdump.exe")
+        try:
+            if os.path.isfile(f):
+                return f
+        except Exception:
+            continue
+    for d in (r"C:\SysinternalsSuite", r"C:\Program Files\SysinternalsSuite",
+              os.path.join(APP_DIR, "tools")):
+        f = os.path.join(d, "procdump.exe")
+        try:
+            if os.path.isfile(f):
+                return f
+        except Exception:
+            continue
+    return ""
+
+
+def _write_evidence(info):
+    path = os.path.join(LOGS, "卡死-%s.json" % time.strftime("%Y%m%d-%H%M%S"))
+    try:
+        os.makedirs(LOGS, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(info, f, ensure_ascii=False, indent=1)
+        return path
+    except Exception:
+        return ""
+
+
+_NOISE = ("[心跳]", "[卡死预警]", "[卡死快照]", "[失败兜底]",
+          "[卡死留证]", "[网络横幅]", "秒没推进", "周期快照")
+
+
+def _meaningful_line(lines):
+    for line in reversed(lines or []):
+        text = str(line or "").strip()
+        if text and not any(mark in text for mark in _NOISE):
+            return text[:300]
+    return ""
+
+
+_HEART = {"path": "", "size": -1, "ts": time.time(), "line": "",
+          "running": False, "fired": False, "rss": [], "runner": None}
+
+# ---- 掉线横幅（2026-11-29）----
+NET_MARK = "网络已恢复"
+NET_CLICK = "点此处刷新"
+NET_QUIET_S = 45.0        # 日志 45 秒没长才动手
+NET_COOLDOWN_S = 300.0    # 同一段卡死别反复点
+_NET = {"last": 0.0, "hits": 0}
+
+
+def _netbanner_on():
+    return str(os.environ.get("BOSS_NETBANNER", "")).strip() not in (
+        "0", "false", "off")
+
+
+def _client_hwnd():
+    """boss-zhipin.exe 里面积最大的可见窗口。"""
+    if not sys.platform.startswith("win"):
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+        import psutil
+    except Exception:
+        return 0
+    pids = set()
+    try:
+        for p in psutil.process_iter(["pid", "name"]):
+            if (p.info.get("name") or "").lower().startswith("boss-zhipin"):
+                pids.add(p.info["pid"])
+    except Exception:
+        return 0
+    if not pids:
+        return 0
+    try:
+        from rpa_replica import w32u
+    except Exception:
+        from . import w32u
+    u32 = w32u.u32()
+    best = [0, 0]
+
+    @w32u.WNDENUMPROC
+    def _cb(hwnd, _lp):
+        try:
+            if not u32.IsWindowVisible(hwnd):
+                return True
+            pid = wintypes.DWORD()
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value not in pids:
+                return True
+            r = wintypes.RECT()
+            u32.GetWindowRect(hwnd, ctypes.byref(r))
+            area = (r.right - r.left) * (r.bottom - r.top)
+            if area > best[1]:
+                best[0], best[1] = int(hwnd), area
+        except Exception:
+            pass
+        return True
+
+    try:
+        w32u.enum(_cb)
+    except Exception:
+        return 0
+    return best[0]
+
+
+def _click_at(x, y):
+    try:
+        import ctypes
+        u32 = ctypes.windll.user32
+        u32.SetCursorPos(int(x), int(y))
+        time.sleep(0.12)
+        u32.mouse_event(0x0002, 0, 0, 0, 0)
+        time.sleep(0.05)
+        u32.mouse_event(0x0004, 0, 0, 0, 0)
+        return True
+    except Exception:
+        return False
+
+
+def _click_netbanner():
+    """见到「网络已恢复」横幅就点「点此处刷新」。返回点的坐标 (x,y) 或 None。
+    只有**确认横幅文字存在**才会点：读不到文字就什么都不做（绝不瞎点）。"""
+    hwnd = _client_hwnd()
+    if not hwnd:
+        return None
+    try:
+        from . import uia
+    except Exception:
+        return None
+    seen_mark = False
+    try:
+        uia.co_initialize()
+        uia.ensure_dpi_aware()
+        win = uia.find_window(hwnd)
+        if win is None:
+            return None          # 连窗口都读不到：不动客户端
+        if win is not None:
+            try:
+                texts = win.find_all(control_type="Text")
+            except Exception:
+                texts = []
+            hit = None
+            for el in texts:
+                try:
+                    nm = el.name() or ""
+                except Exception:
+                    continue
+                if NET_CLICK in nm:
+                    hit = el
+                    break
+                if NET_MARK in nm:
+                    seen_mark = True
+            if hit is not None:
+                cx, cy = hit.center
+                if cx and cy and _click_at(cx, cy):
+                    return (cx, cy)
+            if not seen_mark:
+                return None          # 没横幅：这段卡死跟掉线无关，别动客户端
+    except Exception:
+        return None
+    # 横幅文字在、但元素点不动 → 按实测比例点横幅中段（窗口宽 55%、离底 35px）
+    try:
+        import ctypes
+        from ctypes import wintypes
+        r = wintypes.RECT()
+        ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(r))
+        w, h = r.right - r.left, r.bottom - r.top
+        x, y = r.left + int(w * 0.55), r.top + h - 35
+        if _click_at(x, y):
+            return (x, y)
+    except Exception:
+        pass
+    return None
+
+
+
+def install(log=print):
+    """装上卡死留证。返回 True = 装上了。"""
+    try:
+        from . import boss_greet
+    except Exception as exc:
+        log("[卡死留证] 装不上（不影响跑批）：%s" % exc)
+        return False
+
+    cls = getattr(boss_greet, "GreetRunner", None)
+    if cls is None:
+        log("[卡死留证] 找不到 GreetRunner（版本对不上？）")
+        return False
+    if getattr(cls, "_sw_installed", False):
+        return True
+
+    glog = getattr(boss_greet, "log", None)
+
+    def _warn(fmt, *args):
+        for fn in (getattr(glog, "warning", None), getattr(glog, "info", None),
+                   log if callable(log) else None):
+            try:
+                if fn is not None:
+                    fn(fmt % args if args else fmt)
+                    return
+            except Exception:
+                continue
+
+    # ---- 跑批期间才算「在干活」；闲着不判卡 ----
+    _orig_run_all = cls._run_all
+
+    def _run_all_watched(self, *a, **k):
+        _HEART["running"] = True
+        _HEART["runner"] = self
+        _HEART["ts"] = time.time()
+        _HEART["fired"] = False
+        try:
+            return _orig_run_all(self, *a, **k)
+        finally:
+            _HEART["running"] = False
+            _HEART["runner"] = None
+
+    _run_all_watched.__name__ = "_run_all"
+    _run_all_watched.__doc__ = getattr(_orig_run_all, "__doc__", None)
+    cls._run_all = _run_all_watched
+
+    stop = threading.Event()
+
+    def _loop():
+        last_rss = 0.0
+        while not stop.is_set():
+            try:
+                # 2026-12-08：改成每轮重新选最新日志（见 _track_log 的说明），
+                # 修「日志明明在写、留证却读 12:58 旧行」的误报。
+                p = _track_log(_HEART)
+                # 明确暂停/停止/锁定/休息/预览时冻结卡死计时，也不点网络横幅。
+                runtime_suppressed = False
+                if runtime_state is not None and _HEART.get("runner") is not None:
+                    try:
+                        runtime_suppressed = runtime_state.should_not_judge(
+                            _HEART.get("runner"))
+                        if runtime_suppressed:
+                            _HEART["ts"] = time.time()
+                            _HEART["fired"] = False
+                    except Exception:
+                        runtime_suppressed = True
+                # 跑批中：每 60 秒采一次客户端 RSS（只用来看走向）
+                now = time.time()
+                if _HEART["running"] and now - last_rss >= 60:
+                    last_rss = now
+                    try:
+                        pr = _procs()
+                        v = [x["rss_mb"] for x in pr["client"]]
+                        _HEART["rss"].append({"t": _now_str(), "mb": v})
+                        del _HEART["rss"][:-30]
+                    except Exception:
+                        pass
+                lim = _limit_s()
+                # 掉线横幅：跑批中日志 45 秒没长 → 确认「网络已恢复」就点刷新
+                try:
+                    if (_netbanner_on() and _HEART["running"]
+                            and not runtime_suppressed
+                            and now - _HEART["ts"] >= NET_QUIET_S
+                            and now - _NET["last"] >= NET_COOLDOWN_S):
+                        _NET["last"] = now
+                        pt = _click_netbanner()
+                        if pt:
+                            _NET["hits"] += 1
+                            _warn("[网络横幅] 日志已 %.0f 秒没长，客户端挂着「%s，"
+                                  "请刷新页面」 —— 已点「%s」(%d,%d)，第 %d 次",
+                                  now - _HEART["ts"], NET_MARK, NET_CLICK,
+                                  pt[0], pt[1], _NET["hits"])
+                except Exception:
+                    pass
+                if (_HEART["running"] and not runtime_suppressed and lim > 0
+                        and not _HEART["fired"] and now - _HEART["ts"] >= lim):
+                    _HEART["fired"] = True
+                    mins = (now - _HEART["ts"]) / 60.0
+                    pr = _procs()
+                    info = {
+                        "ts": _now_str(),
+                        "stalled_min": round(mins, 1),
+                        "limit_min": lim / 60.0,
+                        "last_log_ts": time.strftime(
+                            "%Y-%m-%d %H:%M:%S", time.localtime(_HEART["ts"])),
+                        "last_log_line": _HEART["line"],
+                        "log_file": p,
+                        "app": pr["app"],
+                        "client": pr["client"],
+                        "windows": _windows(),
+                        "rss_history": list(_HEART["rss"])[-10:],
+                        "tail": _tail(p, 60),
+                    }
+                    pd = _find_procdump()
+                    # 抓主进程（RSS 最大那个）；Electron 有十几个子进程，抓错了没用。
+                    cli = sorted(pr["client"], key=lambda x: -x.get("rss_mb", 0))
+                    pids = [x["pid"] for x in cli]
+                    info["procdump"] = pd or "（本机没找到 procdump.exe）"
+                    if pd and pids:
+                        info["dump_cmd"] = '%s -ma %d %s' % (
+                            pd, pids[0], os.path.join(LOGS, "dumps"))
+                        info["dump_cmd2"] = '%s -ma %d %s' % (
+                            pd, os.getpid(), os.path.join(LOGS, "dumps"))
+                    elif pids:
+                        info["dump_cmd"] = (
+                            '（装 procdump 后运行）procdump -ma %d %s'
+                            % (pids[0], os.path.join(LOGS, "dumps")))
+                        info["dump_cmd2"] = (
+                            '（装 procdump 后运行）procdump -ma %d %s'
+                            % (os.getpid(), os.path.join(LOGS, "dumps")))
+                    path = _write_evidence(info)
+                    hung = [w["title"] for w in info["windows"] if w.get("hung")]
+                    _warn("[卡死留证] 跑批中应用日志已 %.0f 分钟没有新行（上限 %d 分钟）"
+                          " —— 最后一行：%s ｜ 客户端 %d 个、未响应窗口 %s ｜ 证据：%s",
+                          mins, _limit_s() // 60, (_HEART["line"] or "（空）")[:120],
+                          len(info["client"]), hung or "无", path or "（写失败）")
+                    if _dump_on() and pd and pids:
+                        try:
+                            os.makedirs(os.path.join(LOGS, "dumps"), exist_ok=True)
+                            import subprocess
+                            subprocess.Popen(
+                                [pd, "-ma", str(pids[0]),
+                                 os.path.join(LOGS, "dumps")],
+                                creationflags=0x08000000,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+                            _warn("[卡死留证] 已叫 procdump 抓客户端 %d 的 dump", pids[0])
+                        except Exception as exc:
+                            _warn("[卡死留证] procdump 没叫起来：%s", exc)
+            except Exception:
+                pass
+            stop.wait(5.0)
+
+    t = threading.Thread(target=_loop, name="stallwatch", daemon=True)
+    t.start()
+    cls._sw_installed = True
+    cls._sw_thread = t
+    log("[卡死留证] 已装：跑批中日志 %d 分钟不动就落一份证据到 logs/卡死-*.json"
+        "（BOSS_STALL_MIN 可调，BOSS_STALL_DUMP=1 才自动抓 dump）；"
+        "日志 45 秒不动且客户端挂着「网络已恢复」横幅 → 自动点「点此处刷新」"
+        "（BOSS_NETBANNER=0 可关）" % (_limit_s() // 60))
+    return True

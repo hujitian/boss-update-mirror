@@ -1,0 +1,538 @@
+# -*- coding: utf-8 -*-
+"""startfb.py —— 点「② 开始打招呼」以后，主界面立刻开始一步一步报进度。
+
+操作者原话（2026-11-30）
+------------------------
+    「第二个点打招呼2，根本就没有提示也不知道进程到哪里了，就很迷，这个也很慢」
+
+查完冻结 pyc 的事实（先摆证据）
+------------------------------
+1. `BossGreetApp.start` 点下去只做三件事：写一行日志（`① 确认岗位名单…`）、
+   置 `_reading_posts/_starting`、`_bg(work, done, guard=True)`。
+   **它自己不点亮右下角 HUD，也不改「现在正在干什么」那一行。**
+2. `work` 里直接 `from rpa_replica.boss_greet import scrape_post_names`，
+   不走 `self.read_posts` —— 所以 `hudstage` 那两个钩子（read_posts /
+   prepare_client）在「② 开始打招呼」这条路上**一次都没触发**。
+3. 「现在正在干什么」那行由 `_live_sync` 每 0.6 秒按 `runner.summary` 刷；
+   开跑前 `runner is None`，它只会写「还没开始。点「开始打招呼」以后…」。
+   简单模式下运行日志框是收起的 —— 于是 20~40 秒里屏幕上一个字都不变。
+4. 真机日志（2026-11-30 10:09）实测这段空窗：
+       10:09:24  岗位名单不能直接用（当前岗位 '' 不在名单里…），重新读一遍
+       10:09:45  读岗位：12 个（滚动 5 次，16.7 秒）
+       10:09:48  预检对话框已弹出
+   = 24 秒没有任何可见反馈；弹窗出来以后又要人自己发现「轮到我了」。
+   走缓存复用的那几次只要 0.2~0.9 秒（`复用上次读到的岗位名单…`），
+   所以「很慢」主要发生在读不到当前岗位、退化成全量读的那一批。
+
+本补丁做什么
+------------
+① 点下去立刻有字：`start` 一进就把「现在正在干什么」写成
+   `⏳ 开始打招呼 · 第1步 读岗位…｜已等 Ns`，并把右下角 HUD 的准备版点亮
+   （复用 hudstage 的 `_begin`，点击穿透/置顶原样）。
+② 每一步都换字：包 `scrape_post_names` / `read_current_post` /
+   `_preflight` / `_run_batch`，按真实走到哪一步写哪一句，
+   全量读时明说「一般 20~40 秒」，弹窗时明说「窗口已弹出，勾好点正式开始」，
+   进批时明说「已进入跑批，右下角小窗报进度」。
+③ 秒表：借用冻结程序自己的 0.6 秒定时器（`_live_sync`），不另开线程、不碰 UIA。
+④ 收尾：取消 / 失败 / 进批都会把这一行换成结果句，8~10 秒后交还给 `_live_sync`。
+⑤ 点「②」本身也说话（2026-11-30 21:5x 追加）：两个「② 开始打招呼」按钮
+   （`btn_start` / `btn_home_start`）挂 `<Button-1>` ——
+     · 正在跑的时候点它：右下角浮一条「正在跑，不用再点② · 已打招呼 N 个」，
+       不再让人以为程序没反应（这时候按钮本来就是灰的，点下去什么都不会发生）；
+     · 按钮是灰的（没读到岗位名单等）：浮一条「② 现在点不动」+ 原因；
+     · 正常开跑：浮一条「第1步 读岗位（20~40 秒）」，主窗口被 BOSS 挡住也看得见。
+   只读状态、只弹浮条，不改按钮状态、不拦命令、不动流程。
+
+**不做**：不改读岗位流程、不改次数/关键词/筛选/阈值、不点客户端、不弹模态框、
+不写 config。只改「界面怎么说话」。
+
+开关：`BOSS_STARTFB=0` 整个不装。
+回滚：删 "startfb" 或设环境变量。
+"""
+import os
+import time
+
+STATE = {
+    "phase": "",        # 当前阶段：read / confirm / run / done / cancel / fail
+    "step": "",         # 当前这一句（人话）
+    "t0": 0.0,          # 本阶段开始
+    "step_at": 0.0,     # 这一句开始
+    "hud": False,       # HUD 准备版点亮过没有
+    "hud_text": "",     # 上一次喂给 HUD 的字（变了才喂）
+    "done_at": 0.0,     # 结果句开始时间（到点交还）
+    "n": 0,
+}
+
+HOLD_AFTER = 10.0       # 结果句留多久（秒）
+ENV_WAIT = float(os.environ.get("BOSS_STARTFB_HOLD") or HOLD_AFTER)
+
+
+def _on():
+    return str(os.environ.get("BOSS_STARTFB", "1")).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _say(log, msg):
+    for fn in (getattr(log, "info", None), log if callable(log) else None, print):
+        try:
+            if fn is not None:
+                fn(msg)
+                return
+        except Exception:
+            continue
+
+
+# ------------------------------------------------------------------ 状态字
+def _set(phase, step, log=None):
+    STATE["phase"] = phase
+    if step and step != STATE["step"]:
+        STATE["step"] = step
+        STATE["step_at"] = time.time()
+        STATE["hud_text"] = ""
+        if log is not None:
+            _say(log, "[开始反馈] %s" % step)
+    if phase in ("run", "done", "cancel", "fail"):
+        STATE["done_at"] = time.time()
+    else:
+        STATE["done_at"] = 0.0
+
+
+def _live_text():
+    """这一行写什么。0.6 秒一跳，所以要带秒数。"""
+    ph = STATE["phase"]
+    step = STATE["step"]
+    if not ph:
+        return ""
+    if ph in ("run", "done", "cancel", "fail"):
+        return step
+    now = time.time()
+    waited = int(max(0, now - (STATE["t0"] or now)))
+    step_wait = int(max(0, now - (STATE["step_at"] or now)))
+    tail = ""
+    if ph == "read" and step_wait >= 60:
+        tail = "（本步已 %ds；读岗位慢时 1~2 分钟，要停就 F10）" % step_wait
+    return "⏳ 开始打招呼 · %s｜已等 %ds%s" % (step, waited, tail)
+
+
+def _short(text, n=46):
+    text = (text or "").replace("\n", " ").strip()
+    return text if len(text) <= n else text[:n] + "…"
+
+
+def _hud(app, text):
+    """点亮右下角准备版 HUD，并在字变了的时候喂一句。失败一律不影响主程序。"""
+    if not text:
+        return
+    try:
+        from rpa_replica import hudstage
+    except Exception:
+        hudstage = None
+    if not STATE["hud"]:
+        try:
+            if hudstage is not None:
+                hudstage._begin(app, "开始打招呼")
+            else:
+                show = getattr(app, "_hud_show", None)
+                if callable(show):
+                    show([], 0, True)
+            STATE["hud"] = True
+        except Exception:
+            pass
+    if text == STATE["hud_text"]:
+        return
+    STATE["hud_text"] = text
+    try:
+        say = getattr(app, "_hud_say", None)
+        if callable(say):
+            say(_short(text))
+    except Exception:
+        pass
+
+
+def _paint(app, force=False):
+    """把当前状态写到「现在正在干什么」那一行（+ HUD）。"""
+    text = _live_text()
+    if not text:
+        return
+    try:
+        setter = getattr(app, "_live_set", None)
+        if callable(setter):
+            setter(getattr(app, "lbl_now", None), text)
+    except Exception:
+        pass
+    _hud(app, text)
+
+
+# ------------------------------------------------------ 点「②」没反应时说话
+def _progress_line(app):
+    """正在跑的时候报一句「已打多少、当前第几步」。读冻结程序自己写的 progress.json。"""
+    try:
+        import json
+        base = os.environ.get("BOSS_APPDIR") or os.getcwd()
+        p = os.path.join(base, "logs", "progress.json")
+        with open(p, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+        c = d.get("counts") or {}
+        done = int(c.get("greetings") or 0)
+        step = ""
+        st = d.get("step") or {}
+        if isinstance(st, dict):
+            step = str(st.get("text") or "")
+        if done or step:
+            return "已打招呼 %d 个%s" % (done, ("；当前：" + step) if step else "")
+    except Exception:
+        pass
+    return ""
+
+
+def _why_disabled(app):
+    """② 是灰的时候，尽量说清楚为什么（只读，不改状态）。"""
+    try:
+        posts = getattr(app, "post_names", None)
+        if not posts:
+            return ("还没读到岗位名单。先点「① 打开并检查」把岗位读出来，"
+                    "② 才能点。")
+    except Exception:
+        pass
+    return ("按钮现在是灰的：先看主窗口顶部状态行的提示（多半是关键词没填、"
+            "岗位名单没读到，或者上一批还没退干净）。")
+
+
+def _on_click(app, log):
+    """点「② 开始打招呼」的第一时间说话 —— 主窗口被 BOSS 挡住也看得见。"""
+    try:
+        busy = bool(getattr(app, "busy", False))
+        starting = bool(getattr(app, "_starting", False))
+        runner = getattr(app, "runner", None)
+        if busy or starting or runner is not None:
+            if starting and not busy:
+                body = "「开始前确认」窗已经弹出来了，勾好岗位点「正式开始」。"
+            else:
+                body = _progress_line(app) or "这一批正在跑。"
+                body += "\n不用再点②；要暂停 Ctrl+Alt+K，要停点「停止」。"
+            _say(log, "[开始反馈] 已经开跑了，又点了一次② —— 提示一句，不动流程")
+            app._corner_notice("正在跑，不用再点②", body, 6)
+            return
+        try:
+            state = str(app.btn_start["state"])
+        except Exception:
+            state = ""
+        if state == "disabled":
+            app._corner_notice("② 现在点不动", _why_disabled(app), 8)
+            return
+        app._corner_notice("开始打招呼",
+                           "第1步 读岗位（一般 20~40 秒）；进度看右下角小窗。", 5)
+    except Exception:
+        pass
+
+
+def _bind_buttons(app, log):
+    """给两个「② 开始打招呼」按钮挂上点击说明（只挂一次）。"""
+    if getattr(app, "_startfb_btn", False):
+        return
+    n = 0
+    for attr in ("btn_start", "btn_home_start"):
+        w = getattr(app, attr, None)
+        if w is None:
+            continue
+        try:
+            w.bind("<Button-1>", lambda e, a=app: _on_click(a, log), add="+")
+            n += 1
+        except Exception:
+            pass
+    if n:
+        app._startfb_btn = True
+        _say(log, "[开始反馈] ② 按钮已挂点击说明（%d 个）：正在跑时点它说「已打多少」，"
+                  "灰的时候说为什么点不动" % n)
+
+
+# ------------------------------------------------------------------ 装
+def install(log=print):
+    if not _on():
+        log("[开始反馈] BOSS_STARTFB=0，不装（点开始后还是原来的静默读岗位）")
+        return False
+    try:
+        from rpa_replica import ui_theme
+    except Exception as exc:
+        log("[开始反馈] 装不上（不影响跑批）：%s" % exc)
+        return False
+    if getattr(ui_theme, "_startfb_wrapped", False):
+        return True
+
+    _patch_engine(log)
+
+    orig_apply = ui_theme.apply
+
+    def apply2(root, scale=1.0, *a, **k):
+        out = orig_apply(root, scale, *a, **k)
+        try:
+            import sys
+            mod = sys.modules.get("__main__")
+            cls = getattr(mod, "BossGreetApp", None) if mod is not None else None
+            if cls is not None and not getattr(cls, "_startfb", False):
+                _wrap(cls, log)
+                cls._startfb = True
+                log("[开始反馈] 已挂：点「② 开始打招呼」立刻在「现在正在干什么」写"
+                    "第几步 + 已等秒数，右下角小窗同步点亮；读岗位/等确认/进批/取消"
+                    "都会换字（不改流程，只改界面说话）")
+        except Exception as exc:
+            try:
+                log("[开始反馈] 挂载失败（不影响主程序）：%s" % exc)
+            except Exception:
+                pass
+        return out
+
+    ui_theme.apply = apply2
+    ui_theme._startfb_wrapped = True
+    return True
+
+
+def _patch_engine(log):
+    """包引擎里那两个只读函数，用来知道「现在卡在读岗位的哪一下」。"""
+    try:
+        from rpa_replica import boss_greet as bg
+    except Exception as exc:
+        _say(log, "[开始反馈] 引擎拿不到（只少两句细节）：%s" % exc)
+        return False
+
+    base_scrape = getattr(bg, "scrape_post_names", None)
+    if callable(base_scrape) and not getattr(base_scrape, "_startfb", False):
+
+        def scrape(*a, **k):
+            if STATE["phase"] == "read":
+                _set("read", "第1步 读岗位：点开下拉读名单（通常 20~40 秒，慢时 1~2 分钟）", log)
+            t = time.time()
+            try:
+                return base_scrape(*a, **k)
+            finally:
+                if STATE["phase"] == "read":
+                    STATE["step"] = "第1步 读岗位：读完（%.0f 秒），准备弹确认窗" % (
+                        time.time() - t)
+                    STATE["step_at"] = time.time()
+                    STATE["hud_text"] = ""
+
+        scrape._startfb = True
+        scrape.__name__ = getattr(base_scrape, "__name__", "scrape_post_names")
+        scrape.__doc__ = getattr(base_scrape, "__doc__", None)
+        bg.scrape_post_names = scrape
+
+    base_cur = getattr(bg, "read_current_post", None)
+    if callable(base_cur) and not getattr(base_cur, "_startfb", False):
+
+        def cur(*a, **k):
+            if STATE["phase"] == "read":
+                _set("read", "第1步 读岗位：先看客户端顶部当前岗位", log)
+            return base_cur(*a, **k)
+
+        cur._startfb = True
+        cur.__name__ = getattr(base_cur, "__name__", "read_current_post")
+        cur.__doc__ = getattr(base_cur, "__doc__", None)
+        bg.read_current_post = cur
+
+    return True
+
+
+def _wrap(cls, log):
+    base_start = getattr(cls, "start", None)
+    base_resume = getattr(cls, "resume_batch", None)
+    base_auto = getattr(cls, "full_auto", None)
+    base_live = getattr(cls, "_live_sync", None)
+    base_pre = getattr(cls, "_preflight", None)
+    base_run = getattr(cls, "_run_batch", None)
+
+    def _kick(app, step):
+        STATE["t0"] = time.time()
+        STATE["step_at"] = STATE["t0"]
+        STATE["n"] += 1
+        STATE["hud_text"] = ""
+        _set("read", step, log)
+        _paint(app, force=True)
+
+    if callable(base_start):
+
+        def start(self, *a, **k):
+            if getattr(self, "busy", False) or getattr(self, "_starting", False):
+                return base_start(self, *a, **k)   # 已经在跑/在等确认，别抢那行字
+            _bind_buttons(self, log)
+            _kick(self, "第1步 读岗位：确认名单（有缓存就直接用）")
+            try:
+                return base_start(self, *a, **k)
+            except Exception:
+                _set("fail", "❌ 开跑失败（详见运行日志）", log)
+                _paint(self, force=True)
+                raise
+            finally:
+                _settle_if_dead(self)
+
+        start.__name__ = getattr(base_start, "__name__", "start")
+        start.__doc__ = getattr(base_start, "__doc__", None)
+        cls.start = start
+
+    if callable(base_resume):
+
+        def resume(self, *a, **k):
+            _kick(self, "接着上次继续：取回上次的岗位和次数")
+            try:
+                return base_resume(self, *a, **k)
+            except Exception:
+                _set("fail", "❌ 接着上次继续失败（详见运行日志）", log)
+                _paint(self, force=True)
+                raise
+            finally:
+                _settle_if_dead(self)
+
+        resume.__name__ = getattr(base_resume, "__name__", "resume_batch")
+        resume.__doc__ = getattr(base_resume, "__doc__", None)
+        cls.resume_batch = resume
+
+    if callable(base_auto):
+
+        def auto(self, *a, **k):
+            _kick(self, "全自动一条龙：第1段 准备（开客户端 → 登录 → 读岗位）")
+            try:
+                return base_auto(self, *a, **k)
+            except Exception:
+                _set("fail", "❌ 全自动一条龙失败（详见运行日志）", log)
+                _paint(self, force=True)
+                raise
+            finally:
+                _settle_if_dead(self)
+
+        auto.__name__ = getattr(base_auto, "__name__", "full_auto")
+        auto.__doc__ = getattr(base_auto, "__doc__", None)
+        cls.full_auto = auto
+
+    if callable(base_pre):
+
+        def preflight(self, *a, **k):
+            if STATE["phase"] in ("read", "confirm"):
+                _set("confirm", "第2步 开始前确认：窗口已弹出，勾岗位点「正式开始」", log)
+                _paint(self, force=True)
+            try:
+                plan = base_pre(self, *a, **k)
+            except Exception:
+                _set("fail", "❌ 开始前确认这一步出错（详见运行日志）", log)
+                _paint(self, force=True)
+                _clear_later(self)
+                raise
+            if plan is None:
+                _set("cancel", "已取消，没有开始。", log)
+                _paint(self, force=True)
+                _clear_later(self)
+            else:
+                _set("read", "第3步 开跑：正在把设置交给引擎", log)
+                _paint(self, force=True)
+            return plan
+
+        preflight.__name__ = getattr(base_pre, "__name__", "_preflight")
+        preflight.__doc__ = getattr(base_pre, "__doc__", None)
+        cls._preflight = preflight
+
+    if callable(base_run):
+
+        def run_batch(self, *a, **k):
+            _set("run", "✅ 已进入跑批（右下角小窗报进度；Ctrl+Alt+K 暂停 / F10 停止）",
+                 log)
+            _paint(self, force=True)
+            try:
+                return base_run(self, *a, **k)
+            except Exception:
+                _set("fail", "❌ 跑批异常退出（详见运行日志）", log)
+                _paint(self, force=True)
+                raise
+            finally:
+                _clear_later(self)
+
+        run_batch.__name__ = getattr(base_run, "__name__", "_run_batch")
+        run_batch.__doc__ = getattr(base_run, "__doc__", None)
+        cls._run_batch = run_batch
+
+    if callable(base_live):
+
+        def live_sync(self, *a, **k):
+            _bind_buttons(self, log)
+            if STATE["phase"] and not getattr(self, "busy", False) \
+                    and getattr(self, "runner", None) is None:
+                if STATE["phase"] in ("run", "done", "cancel", "fail"):
+                    if STATE["done_at"] and time.time() - STATE["done_at"] > ENV_WAIT:
+                        _clear()
+                    else:
+                        _paint(self)
+                        return None
+                else:
+                    _paint(self)
+                    return None
+            return base_live(self, *a, **k)
+
+        live_sync.__name__ = getattr(base_live, "__name__", "_live_sync")
+        live_sync.__doc__ = getattr(base_live, "__doc__", None)
+        cls._live_sync = live_sync
+
+
+def _settle_if_dead(app):
+    """start 已经返回，但既没在开跑、也没在等确认 —— 说明被拦下了。"""
+    try:
+        if not STATE["phase"] or STATE["phase"] in ("run", "done", "cancel", "fail"):
+            return
+        if getattr(app, "busy", False) or getattr(app, "runner", None) is not None:
+            return
+        if getattr(app, "_starting", False):
+            return          # 预检窗还开着（模态），等 preflight 自己收尾
+        if getattr(app, "_start_pending", False) or getattr(app, "_reading_posts", False):
+            # 启动时的自动读岗还在跑，读完会自己接着开 —— 别把它说成失败
+            _set("read", "第1步 读岗位：启动时的自动读岗还在跑，读完自动开始（20~40 秒）")
+            _paint(app, force=True)
+            return
+        try:
+            alive = app._worker_alive()
+        except Exception:
+            alive = False
+        if alive:
+            _set("cancel", "没有开跑：上一批还在收尾，等它退干净再点（右下角有提示）")
+        else:
+            _set("cancel", "没有开跑：有提示框挡着，按提示处理完再点一次")
+        _paint(app, force=True)
+        _clear_later(app)
+    except Exception:
+        pass
+
+
+def _clear():
+    STATE["phase"] = ""
+    STATE["step"] = ""
+    STATE["t0"] = 0.0
+    STATE["step_at"] = 0.0
+    STATE["done_at"] = 0.0
+    STATE["hud_text"] = ""
+
+
+def _clear_later(app):
+    """结果句留一会儿再撤，让 _live_sync 回到它自己的说法。"""
+    try:
+        root = getattr(app, "root", None)
+        if root is None:
+            return
+
+        def _undo():
+            try:
+                if STATE["phase"] in ("run", "done", "cancel", "fail") \
+                        and time.time() - (STATE["done_at"] or 0) >= ENV_WAIT - 0.5:
+                    _clear()
+                    if not getattr(app, "busy", False):
+                        try:
+                            app._live_sync()
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+        root.after(int((ENV_WAIT + 1) * 1000), _undo)
+    except Exception:
+        pass
+
+
+def _reset():
+    """给验收脚本用：把状态清干净。"""
+    _clear()
+    STATE["hud"] = False
+    STATE["n"] = 0

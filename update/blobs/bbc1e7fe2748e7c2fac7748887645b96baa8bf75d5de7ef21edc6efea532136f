@@ -1,0 +1,651 @@
+# -*- coding: utf-8 -*-
+"""uinav.py —— 顶部页签 / 左侧导航按「名字」点，窗口化也稳（2026-12-01，第 67 个补丁）。
+
+为什么
+------
+操作者反馈（2026-12-01 11:2x）：
+
+  · 「推荐、精选、更新，有时候不会有三个选项，只有两个……改变里面一些按钮的位置，
+     这样顶部岗位的就会出问题，我发现会出现岗位读取失败问题」
+  · 「明明点一下推荐，就能找到人那个界面，但你一直就卡在别的界面」
+  · 「还是窗口化吧，最大化感觉分辨率不同你坐标都不是很准确，很多小的点就卡住了」
+
+诊断包（现场-20261201-105652）里的现场：
+  · 10:49/10:52「点开岗位下拉失败」×3 → 自救 → 读到 1 个岗位：
+    「自主创业· 医疗美容公司」—— 这是把别的弹层/筛选面板当成了岗位下拉；
+  · 10:50–10:52「岗位下拉没能关掉（Esc 和点选择器都试过了）」；
+  · 10:54 重读又拿到 15 个正常岗位 —— 布局/弹层状态一变，读法就飘。
+
+冻结代码里两处硬阈值是按「窗口最大化、顶部从 0 开始」写的：
+  · `_refresh_reco_tab`：`_deep_texts(hwnd)` 的矩形是**屏幕坐标**，却用
+    `rect[1] < 220` 筛顶部页签 —— 窗口在 (318,162) 时页签屏幕 y≈210~260，
+    一半被筛掉，换页签就点不到；
+  · `post_selector`：只认窗口顶往下 150px 内的「带 _ 的文本」，顶部有公告/
+    活动条时选择器被挤下去就返回 None → 「岗位下拉打不开」。
+
+这个补丁只做「失败兜底」，不改默认路径：
+  ① `BossLocator.post_selector`：原版找不到 → 把搜索带放宽到窗口高度的 32%
+     （窗口相对，只认带下划线、宽度 ≥120 的文本），返回最宽的那个；
+  ② `BossLocator.collect_post_names`：读到的东西里没有下划线的，一律不算
+     岗位名（「自主创业· 医疗美容公司」这种就是弹层误读）；全都不像 →
+     记警告、关下拉、返回空，让上层走「名单为空 → 接口/缓存兜底」。
+     2026-12-04：下划线前后不一定有空格（BOSS 有些版式是「岗位_ 城市」），
+     这里按「含下划线」判断，不再死认 `" _ "`。
+  ③ `GreetRunner._goto_recommend`：原版失败时，在左侧导航带（窗口左边 12%
+     以内）按名字精确找「推荐」（Hyperlink/Text/Button 都认），点中心，
+     用 `greet_page` / 卡片数核对；
+  ④ `GreetRunner._refresh_reco_tab`：原版失败时，在顶部带（窗口顶往下 25%
+     高度）按名字精确找「最新」「推荐」（跳过「精选」，它要畅聊卡），点中心，
+     丢缓存、等卡片回来。
+     2026-12-06：成没成改看「可见的人换没换」（`_faces`，只在内存里比）。
+     老判据只数张数，两边首屏张数一样时人全换了也判失败（实机复现），
+     页签额度白烧、自救阶梯接着往上爬。`BOSS_UINAV_FACES=0` 退回老判据。
+     2026-12-06：先 `_scan_tabs` 扫一遍，页签屏幕 y **全部 ≥220** 就跳过原版
+     （它的 `rect[1] < 220` 必然筛不到，白读整棵树：585 节点约 1 秒、
+     4711 节点 19.5 秒）。一个都没探到就不跳，照旧先让原版试。
+     `BOSS_UINAV_SKIP=0` 退回「永远先跑原版」。
+
+开关与回滚
+----------
+  · `BOSS_UINAV=0` 整个补丁不装；或从 `bootstrap.PATCHES` 删 `"uinav"`。
+  · dry_run 一律不动；锁屏不乱点（沿用原版 `_front_ready` / clickguard 闸门）。
+  · 只点导航/页签，不碰筛选、词表、阈值、次数。
+"""
+import os
+import time
+
+TAB_NAMES = ("最新", "推荐")
+# 2026-12-06 实机实测（客户区 2582/1600/1280 三档一致）：顶部页签在树里是
+# 三颗 ListItem，name 分别是「推荐」「精选牛人」「新牛人」；可见文字是它们
+# **里面**的 Text：「精选」「最新」。也就是说「最新」这个字只存在于
+# ListItem「新牛人」的子 Text 上。名字认不出时按别名再试一次。
+TAB_ALIASES = {"最新": ("新牛人",), "推荐": (), "精选": ("精选牛人",)}
+NAV_NAME = "推荐"
+LEFT_BAND = 0.12          # 左侧导航带：窗口左边 12% 以内
+LEFT_BAND_MIN = 190       # 左侧带的绝对下限（像素）—— 见 _left_box 的注释
+TOP_BAND = 0.25           # 顶部页签带：窗口顶往下 25% 高度以内
+POST_BAND = 0.32          # 岗位选择器放宽后：窗口顶往下 32% 高度以内
+FROZEN_TAB_Y = 220        # 冻结 _refresh_reco_tab 写死的页签上限：rect[1] < 220（屏幕 y）
+SCAN_TTL = 3.0            # _scan_tabs 的结果能复用多久（秒）
+
+STATE = {"tabs": {}, "nav": 0, "ok": 0, "last": 0.0,
+         "read_err": 0, "last_err": "",
+         # 2026-12-06：换页签成没成改看「人换没换」之后的对账
+         "faces": 0,        # 靠「可见的人换了」判成功的次数
+         "same_n": 0,       # 其中张数跟点之前一样、按老判据（数张数）会误判失败的次数
+         # 2026-12-06：跳过冻结原版（页签屏幕 y 全部 ≥220，原版必然筛不到）
+         "skipped": 0,      # 跳过冻结原版、直接按名字换的次数
+         "scan": None,      # 最近一次 _scan_tabs 的结果（给 _switch_tab 复用，别扫两遍）
+         "scan_t": 0.0}     # 那次扫描的时间戳；超过 SCAN_TTL 就不复用
+
+
+def _skip_on():
+    """跳过「必然筛不到页签」的冻结原版。BOSS_UINAV_SKIP=0 退回老行为（先跑原版）。"""
+    return str(os.environ.get("BOSS_UINAV_SKIP", "1") or "1").strip() not in (
+        "0", "false", "no", "off")
+
+
+def _faces_on():
+    """换页签判成功看「人」不看「张数」。BOSS_UINAV_FACES=0 退回老的数张数判据。"""
+    return str(os.environ.get("BOSS_UINAV_FACES", "1") or "1").strip() not in (
+        "0", "false", "no", "off")
+
+
+def _on():
+    return str(os.environ.get("BOSS_UINAV", "1") or "1").strip() not in (
+        "0", "false", "no", "off")
+
+
+def _say(log, msg, *a):
+    try:
+        text = (msg % a) if a else msg
+    except Exception:
+        text = msg
+    for fn in (getattr(log, "info", None), log if callable(log) else None):
+        try:
+            if fn is not None:
+                fn(text)
+                return
+        except Exception:
+            continue
+
+
+def _find_all(win, ct, log=None):
+    """`win.find_all(ct)` 的安全封装 —— 2026-12-06 修掉一处「永久失效」。
+
+    原来这里（和 `_selector_fallback`、screenfit.post_candidates）写的是
+    `win.find_all(ct, control_type=True)`。而
+    `uia.Element.find_all(self, control_type=None, name=None, ...)` 的第一个
+    **位置**参数就是 control_type，位置参数 + 同名关键字 = TypeError：
+
+        TypeError: Element.find_all() got multiple values for argument 'control_type'
+
+    外层 `except Exception: continue` 把它整个吞掉，于是本模块的 `_named` /
+    `_selector_fallback` **从来没返回过任何元素**。2026-12-06 实机实测：
+    顶部带 `_named(最新)` / `_named(推荐)` / `_named(精选)` 全是 None ——
+    换页签（操作者要的「最新/推荐切换刷新」）、左导航「推荐」按名字兜底、
+    岗位选择器放宽 32% 带，三条路一直是死路。
+
+    现在读失败会**记数并响亮报出来**（前 3 次直接进日志），不再静默。
+    """
+    try:
+        return win.find_all(ct) or []
+    except Exception as exc:
+        STATE["read_err"] = int(STATE.get("read_err") or 0) + 1
+        STATE["last_err"] = "%s: %s" % (ct, exc)
+        if STATE["read_err"] <= 3:
+            _say(log, "[导航兜底] 读 %s 失败：%s", ct, exc)
+        return []
+
+
+def _rect(el):
+    """元素的屏幕矩形；失效/读不到返回 None（同 _safe_rect 的口径）。"""
+    try:
+        r = el.rect
+        return (int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+    except Exception:
+        return None
+
+
+def _wrect(self):
+    try:
+        r = self.loc.window_rect()
+        if not r:
+            return None
+        return (int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+    except Exception:
+        return None
+
+
+def _named(self, name, box=None, types=("Hyperlink", "Text", "Button",
+                                        "ListItem", "TabItem")):
+    """按名字精确找元素（只认可见、尺寸合理的），返回 (element, rect)。
+
+    box(rect) 是额外的位置过滤器（窗口相对判断），用于区分「左侧导航的推荐」
+    和「顶部页签的推荐」。
+    """
+    try:
+        win = self.loc.window()
+    except Exception:
+        return None, None
+    best = None
+    best_area = 0
+    for ct in types:
+        els = _find_all(win, ct)
+        for e in els:
+            try:
+                nm = (getattr(e, "name", "") or "").strip()
+                if nm != name:
+                    continue
+                r = _rect(e)
+                if not r:
+                    continue
+                w, h = r[2] - r[0], r[3] - r[1]
+                if w < 20 or h < 12 or w > 640 or h > 160:
+                    continue
+                if box is not None and not box(r):
+                    continue
+                area = w * h
+                if best is None or area < best_area:
+                    best, best_area = e, area
+            except Exception:
+                continue
+    if best is None:
+        return None, None
+    return best, _rect(best)
+
+
+def _scan_tabs(self, box=None, log=None):
+    """一遍扫完顶部带里**所有**页签候选：{tab: [(element, rect, how), ...]}。
+
+    比 `_named` 逐个名字扫省：一次 `find_all` 顶 5 次（`_named` 每个名字都要
+    把 5 种控件类型扫一遍，最新还要再扫一遍别名）。
+
+    更要紧的是：同一个页签在树里往往有**好几个矩形** —— ListItem 一层、里面
+    的 Text 又一层（实测「最新」只存在于 ListItem「新牛人」的子 Text 上）。
+    冻结原版的 `rect[1] < 220` 筛的是 `filter_ui._deep_texts` 给的矩形，层级
+    跟这里未必是同一层，所以「原版还有没有戏」必须看**全部**矩形的最小 y，
+    不能只看 `_named` 挑出来的那一个。
+
+    读不到窗口返回 None（跟「一个都没探到」的 {} 区分开）。
+    """
+    try:
+        win = self.loc.window()
+    except Exception:
+        return None
+    look = {}
+    for tab in TAB_NAMES:
+        look[tab] = (tab, "名字")
+        for alias in TAB_ALIASES.get(tab, ()):
+            look.setdefault(alias, (tab, "别名「%s」" % alias))
+    out = {t: [] for t in TAB_NAMES}
+    for ct in ("Hyperlink", "Text", "Button", "ListItem", "TabItem"):
+        for e in _find_all(win, ct, log):
+            try:
+                nm = (getattr(e, "name", "") or "").strip()
+            except Exception:
+                continue
+            hit = look.get(nm)
+            if hit is None:
+                continue
+            r = _rect(e)
+            if not r:
+                continue
+            w, h = r[2] - r[0], r[3] - r[1]
+            if w < 20 or h < 12 or w > 640 or h > 160:
+                continue
+            if box is not None and not box(r):
+                continue
+            out[hit[0]].append((e, r, hit[1]))
+    return out
+
+
+def _pick_tab(cands):
+    """从候选里挑一个：跟 `_named` 同一个口径（面积最小的那个）。"""
+    best = None
+    best_area = 0
+    for e, r, how in (cands or ()):
+        try:
+            a = (r[2] - r[0]) * (r[3] - r[1])
+        except Exception:
+            continue
+        if best is None or a < best_area:
+            best, best_area = (e, r, how), a
+    if best is None:
+        return None, None, None
+    return best
+
+
+def _frozen_tab_hopeless(scan):
+    """冻结原版 `_refresh_reco_tab` 在这一档几何下还可能点得到页签吗？
+
+    原版（boss_greet.py:18011 附近）唯一的筛法是
+    `filter_ui._deep_texts(hwnd)` 的行里 `rect[1] < 220`（屏幕 y）。窗口化
+    （主窗在 (320,164)）时页签屏幕 y=227/237，**全部 ≥220** → 原版必然筛不到，
+    白读一整棵树才返回 False。实测这段白读的成本跟树大小走：585 节点约 1 秒，
+    4711 节点 **19.5 秒**（第一轮实测）。
+
+    判据：探到的页签矩形**全都** y ≥ 220 → 原版没戏，跳过它直接按名字换。
+    一个都没探到（读树失败 / 布局变了）→ **不跳**，照旧先让原版自己试，
+    不改变任何现有行为。
+    """
+    if not scan:
+        return False
+    ys = [r[1] for cands in scan.values() for (_e, r, _h) in (cands or ())]
+    if not ys:
+        return False
+    return min(ys) >= FROZEN_TAB_Y
+
+
+def _click_rect(r, hwnd, log):
+    try:
+        from . import filter_ui
+        cx = (r[0] + r[2]) // 2
+        cy = (r[1] + r[3]) // 2
+        filter_ui.click(cx, cy, hwnd=hwnd)
+        return True
+    except Exception as exc:
+        _say(log, "[导航兜底] 点 (%d,%d) 失败：%s"
+             % ((r[0] + r[2]) // 2, (r[1] + r[3]) // 2, exc))
+        return False
+
+
+def _cards(self):
+    try:
+        return len(self.loc.card_items() or [])
+    except Exception:
+        return 0
+
+
+def _faces(self):
+    """这一屏可见的人是谁：{（名字, 卡片文字）} 的哈希集合。
+
+    只在这个进程的内存里比「点之前 / 点之后」，不进日志、不落盘。
+    读不出（抛了 / 一张可见卡都没有）返回 None 或空集。
+    """
+    try:
+        cards = self.loc.screen_cards() or []
+    except Exception:
+        return None
+    out = set()
+    for c in cards:
+        if not isinstance(c, dict):
+            continue
+        try:
+            out.add(hash((str(c.get("name") or "").strip(),
+                          str(c.get("card") or "").strip())))
+        except Exception:
+            continue
+    return out
+
+
+def _greet_here(self):
+    try:
+        return self.loc.element("greet_page") is not None
+    except Exception:
+        return False
+
+
+def _left_box(wr):
+    """左侧导航带（窗口相对）。
+
+    2026-12-06 实机实测（缺陷⑦）：左导航那颗 Hyperlink 的右边缘离窗口左边
+    **159 像素**（客户区 1280x900），而 12% 带只有 `int(1279*0.12)=153` 像素
+    —— 差 6 像素。于是 `_named(self, "推荐", _left_box(wr))` 在 1280 及更窄的
+    窗口里**永远认不出左导航**；navslot 的槽位兜底也会被这个 box 挡掉（它会
+    再过一遍 box）。1600 及以上没问题（12% 带 191 ≥ 172）。
+
+    加一个 190 像素的绝对下限：实测左导航最宽到离左边 183 像素（2582 展开态），
+    而顶部页签最近也在离左边 **237** 像素处 —— 190 既装得下导航，又不会把页签
+    收进来。
+    """
+    wl, wt, wr_, wb = wr
+    x_max = wl + max(LEFT_BAND_MIN, int((wr_ - wl) * LEFT_BAND))
+    return lambda r: r[0] >= wl - 4 and r[2] <= x_max and r[1] >= wt - 4
+
+
+def _top_box(wr):
+    wl, wt, wr_, wb = wr
+    y_max = wt + max(90, int((wb - wt) * TOP_BAND))
+    return lambda r: r[1] >= wt - 4 and r[3] <= y_max and r[0] >= wl - 4
+
+
+def _switch_tab(self, log, post=None, done=0):
+    """按名字换页签：最新 → 推荐。成功（卡片回来了）返回 True。"""
+    if getattr(self, "dry_run", False):
+        return False
+    try:
+        max_n = int(getattr(self.cfg, "reco_tab_max", 2) or 0)
+    except Exception:
+        max_n = 2
+    if max_n <= 0:
+        return False
+    key = str(getattr(post, "post_name", "") or getattr(self, "_cur_post", "") or "")
+    used = STATE["tabs"].setdefault(key, [])
+    if len(used) >= max_n:
+        return False
+    wr = _wrect(self)
+    if wr is None:
+        return False
+    box = _top_box(wr)
+    # 2026-12-06：refresh_u 已经扫过一遍（_scan_tabs），SCAN_TTL 内的结果直接复用，
+    # 别再逐个名字扫第二遍；元素可能已经失效，点之前重读一次矩形，读不到就重扫。
+    scan = STATE.get("scan")
+    if scan is not None:
+        try:
+            if (time.time() - float(STATE.get("scan_t") or 0.0)) > SCAN_TTL:
+                scan = None
+        except Exception:
+            scan = None
+    for tab in TAB_NAMES:
+        if tab in used:
+            continue
+        el = r = None
+        how = "名字"
+        if scan is not None:
+            el, r, how0 = _pick_tab(scan.get(tab))
+            if el is not None:
+                fresh = _rect(el)
+                if fresh:
+                    r, how = fresh, how0
+                else:
+                    el, r = None, None
+        if el is None:
+            how = "名字"
+            el, r = _named(self, tab, box)
+            if el is None:
+                # 2026-12-06 实测：「最新」只存在于 ListItem「新牛人」里面的 Text 上，
+                # ListItem 自己的 name 是「新牛人」。名字认不出时按别名再试一次，
+                # 别名也认不出才算真没有（不猜、不乱点）。
+                for alias in TAB_ALIASES.get(tab, ()):
+                    el, r = _named(self, alias, box)
+                    if el is not None:
+                        how = "别名「%s」" % alias
+                        break
+        if el is None:
+            continue
+        before = _cards(self)
+        faces0 = _faces(self) if _faces_on() else None
+        if not _click_rect(r, getattr(self, "hwnd", 0), log):
+            continue
+        used.append(tab)
+        STATE["last"] = time.time()
+        try:
+            self._drop_read_cache()
+        except Exception:
+            pass
+        # 2026-12-06 实机（缺陷：人换了、张数没变 → 误判「卡片没回来」）：
+        # 老判据只比 `len(card_items())`。两边首屏加载的张数经常一样（这次实测
+        # 点完 5 个人全换、张数不变），于是换页签明明生效却返回 False，页签额度
+        # 白白烧掉，自救阶梯接着往上爬（再点 → F5 → 重启）。现在改成「可见的人
+        # 跟点之前不一样」就算换过；读不出人时才退回老的张数判据。
+        end = time.time() + 10.0
+        last = (0, None)
+        while time.time() < end:
+            time.sleep(0.6)
+            faces = _faces(self) if _faces_on() else None
+            turned = bool(faces) and faces0 is not None and faces != faces0
+            now = _cards(self)
+            last = (now, faces)
+            if now > 0 and (turned or now != before):
+                STATE["ok"] += 1
+                if turned:
+                    STATE["faces"] += 1
+                    if now == before:
+                        STATE["same_n"] += 1
+                _say(log, "[导航兜底] 点了顶部「%s」页签（%s，%s），卡片回来了"
+                     "（已加载 %d 张、可见 %d 人%s），接着扫"
+                     % (tab, how, r, now, len(faces or ()),
+                        "；张数没变但换了人" if (turned and now == before) else ""))
+                return True
+        _say(log, "[导航兜底] 点了顶部「%s」页签（%s，%s），卡片没回来"
+             "（已加载 %d 张、可见 %d 人；点之前 %d 张 / %d 人），换下一个"
+             % (tab, how, r, last[0], len(last[1] or ()), before, len(faces0 or ())))
+    if STATE.get("read_err"):
+        _say(log, "[导航兜底] 顶部页签一个都没点到 —— 读树失败 %d 次，最后一次：%s"
+             % (STATE["read_err"], STATE.get("last_err") or "?"))
+    return False
+
+
+def _has_sep(nm):
+    """岗位名分隔符：BOSS 的 UIA 名字有时是「岗位_ 城市 薪资」，下划线前
+    没有空格。冻结代码只认「 _ 」，2026-12-04 起这里放宽（下划线/全角下划线
+    都算），否则高 DPI/异分辨率下整批岗位都会被当成「不像岗位名」丢掉。"""
+    s = str(nm or "")
+    return "_" in s or "＿" in s
+
+
+def _selector_fallback(self, log):
+    """原版 post_selector 找不到时的兜底：放宽到窗口高 32%，只认带「 _ 」的文本。"""
+    wr = _wrect(self)
+    if wr is None:
+        return None
+    wl, wt, wr_, wb = wr
+    band = wt + max(120, int((wb - wt) * POST_BAND))
+    try:
+        win = self.loc.window()
+    except Exception:
+        return None
+    best, best_w = None, 0
+    for ct in ("Text", "Hyperlink", "Button", "ListItem"):
+        els = _find_all(win, ct, log)
+        for e in els:
+            try:
+                nm = (getattr(e, "name", "") or "").strip()
+                if not _has_sep(nm):
+                    continue
+                r = _rect(e)
+                if not r:
+                    continue
+                if r[1] < wt - 2 or r[1] > band:
+                    continue
+                if r[2] - r[0] < 120:
+                    continue
+                if r[0] < wl - 4 or r[2] > wr_ + 8:
+                    continue
+                w = r[2] - r[0]
+                if w > best_w:
+                    best, best_w = e, w
+            except Exception:
+                continue
+    if best is not None:
+        _say(log, "[导航兜底] 岗位选择器按名字兜底找到（%s）"
+             % ((getattr(best, "name", "") or "")[:60]))
+    return best
+
+
+def _good_names(names):
+    """岗位名必须带分隔符（BOSS 的「岗位 _ 城市 薪资」格式）。返回 (好, 丢)。"""
+    good, dropped = [], []
+    for n in names or []:
+        s = str(n)
+        (good if _has_sep(s) else dropped).append(s)
+    return good, dropped
+
+
+def install(log=print):
+    if not _on():
+        _say(log, "[导航兜底] BOSS_UINAV=0：本补丁不装")
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        _say(log, "[导航兜底] 装不上（不影响跑批）：%s", exc)
+        return False
+
+    runner = getattr(bg, "GreetRunner", None)
+    loc_cls = getattr(bg, "BossLocator", None)
+    if runner is None or loc_cls is None:
+        _say(log, "[导航兜底] 找不到 GreetRunner / BossLocator（版本对不上？）")
+        return False
+    if getattr(runner, "_uinav", 0) >= 1:
+        return False
+
+    # ---- ① 岗位选择器：原版找不到 → 放宽搜索带再找 ----
+    orig_ps = getattr(loc_cls, "post_selector", None)
+    if callable(orig_ps) and not getattr(orig_ps, "_uinav_ps", False):
+        def post_selector_u(self, *a, **k):
+            try:
+                el = orig_ps(self, *a, **k)
+            except Exception:
+                el = None
+            if el is not None:
+                return el
+            return _selector_fallback(self, log)
+
+        post_selector_u.__name__ = "post_selector"
+        post_selector_u._uinav_ps = True
+        loc_cls.post_selector = post_selector_u
+
+    # ---- ② 读岗位：不像岗位名的行不要 ----
+    orig_cp = getattr(loc_cls, "collect_post_names", None)
+    if callable(orig_cp) and not getattr(orig_cp, "_uinav_cp", False):
+        def collect_post_names_u(self, *a, **k):
+            try:
+                names = orig_cp(self, *a, **k) or []
+            except Exception as exc:
+                _say(log, "[导航兜底] 读岗位抛了：%s", exc)
+                raise
+            good, dropped = _good_names(names)
+            if names and not good:
+                _say(log, "[导航兜底] 读到 %d 行，但都不像岗位名（例如「%s」）"
+                     "—— 这是把别的弹层当成了岗位下拉，这次作废"
+                     % (len(names), str(names[0])[:40]))
+                try:
+                    self.close_post_dropdown()
+                except Exception:
+                    pass
+                return []
+            if dropped:
+                _say(log, "[导航兜底] 读岗位丢掉 %d 行不像岗位名的：%s"
+                     % (len(dropped), "、".join(x[:24] for x in dropped)[:120]))
+            return good
+
+        collect_post_names_u.__name__ = "collect_post_names"
+        collect_post_names_u._uinav_cp = True
+        loc_cls.collect_post_names = collect_post_names_u
+
+    # ---- ③ 左侧导航「推荐」：原版失败 → 按名字点 ----
+    orig_goto = getattr(runner, "_goto_recommend", None)
+    if callable(orig_goto) and not getattr(orig_goto, "_uinav_goto", False):
+        def goto_u(self, *a, **k):
+            ok = False
+            try:
+                ok = bool(orig_goto(self, *a, **k))
+            except Exception as exc:
+                _say(log, "[导航兜底] 原版点「推荐」抛了：%s", exc)
+            if ok or getattr(self, "dry_run", False):
+                return ok
+            wr = _wrect(self)
+            if wr is None:
+                return False
+            if _greet_here(self):
+                return True
+            el, r = _named(self, NAV_NAME, _left_box(wr))
+            if el is None or not _click_rect(r, getattr(self, "hwnd", 0), log):
+                return False
+            STATE["last"] = time.time()
+            time.sleep(1.0)
+            if _greet_here(self) or _cards(self) > 0:
+                STATE["nav"] += 1
+                STATE["ok"] += 1
+                _say(log, "[导航兜底] 按名字点了左侧「%s」（%s），回推荐页了"
+                     % (NAV_NAME, r))
+                return True
+            _say(log, "[导航兜底] 按名字点了左侧「%s」（%s），但还没回推荐页"
+                 % (NAV_NAME, r))
+            return False
+
+        goto_u.__name__ = "_goto_recommend"
+        goto_u.__doc__ = getattr(orig_goto, "__doc__", None)
+        goto_u._uinav_goto = True
+        runner._goto_recommend = goto_u
+
+    # ---- ④ 顶部页签：原版失败 → 按名字换 ----
+    orig_tab = getattr(runner, "_refresh_reco_tab", None)
+    if callable(orig_tab) and not getattr(orig_tab, "_uinav_tab", False):
+        def refresh_u(self, post=None, done=0, *a, **k):
+            # 2026-12-06：先扫一遍页签（一次 find_all 顶 5 次），页签屏幕 y 全部 ≥220
+            # 就说明冻结原版的 `rect[1] < 220` 必然筛不到 —— 直接跳过它，省掉整树白读
+            # （585 节点约 1 秒，4711 节点 19.5 秒）。BOSS_UINAV_SKIP=0 退回老行为。
+            if _skip_on() and not getattr(self, "dry_run", False):
+                scan = None
+                try:
+                    wr0 = _wrect(self)
+                    scan = _scan_tabs(self, _top_box(wr0) if wr0 else None, log)
+                except Exception as exc:
+                    _say(log, "[导航兜底] 扫页签抛了（照旧先走原版）：%s", exc)
+                    scan = None
+                if scan:
+                    STATE["scan"] = scan
+                    STATE["scan_t"] = time.time()
+                    if _frozen_tab_hopeless(scan):
+                        STATE["skipped"] = int(STATE.get("skipped") or 0) + 1
+                        ys = sorted(r[1] for c in scan.values()
+                                    for (_e, r, _h) in (c or ()))
+                        _say(log, "[导航兜底] 顶部页签屏幕 y=%s（全部 ≥%d），冻结原版必然筛不到，"
+                             "跳过它直接按名字换（省掉整树白读）"
+                             % ("/".join(str(y) for y in ys[:6]), FROZEN_TAB_Y))
+                        return _switch_tab(self, log, post, done)
+            try:
+                ok = bool(orig_tab(self, post, done, *a, **k))
+            except Exception as exc:
+                _say(log, "[导航兜底] 原版换页签抛了：%s", exc)
+                ok = False
+            if ok or getattr(self, "dry_run", False):
+                return ok
+            return _switch_tab(self, log, post, done)
+
+        refresh_u.__name__ = "_refresh_reco_tab"
+        refresh_u.__doc__ = getattr(orig_tab, "__doc__", None)
+        refresh_u._uinav_tab = True
+        runner._refresh_reco_tab = refresh_u
+
+    runner._uinav = 1
+    _say(log, "[导航兜底] 已挂：岗位选择器放宽 32%% 高、读岗位过滤不像岗位名的行、"
+              "左侧「推荐」和顶部「最新/推荐」按名字点（窗口化可用；BOSS_UINAV=0 可关）"
+              "；2026-12-06 修掉 find_all(ct, control_type=True) 的 TypeError"
+              "（这写法让本补丁三条路全是死路），「最新」认不出时按别名「新牛人」再试"
+              "；页签屏幕 y 全部 ≥%d 时跳过必然筛不到的冻结原版（BOSS_UINAV_SKIP=0 可关）"
+              % FROZEN_TAB_Y)
+    return True

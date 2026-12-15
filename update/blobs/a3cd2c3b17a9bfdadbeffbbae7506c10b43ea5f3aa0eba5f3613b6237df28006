@@ -1,0 +1,144 @@
+# -*- coding: utf-8 -*-
+"""winclamp.py —— 主窗口别跑出屏幕（2026-12-09，第 128 个补丁）。
+
+现场（诊断包 现场-20261209-143138 的 02-窗口.txt）：
+
+    hwnd=1968854  TkTopLevel  1536x999  @(234,234)  BOSS 招聘助手 v2.16.28
+
+屏幕 1920x1080、任务栏 48px → 可用高 1032。窗口顶在 y=234，底边到 1233，
+**下面 153~201px 在屏幕外**。操作者原话：「填写岗位信息，还有专业筛选，
+根本就看不到了，岗位加分项还有关键词这些东西」—— 岗位方案页的关键词/加分项
+正好在表单下半截，窗口又被上次会话的几何顶下去，等于永远看不见。
+（HUD 遮挡是另一件事，hudcalm 2026-12-09 已按前台窗口让位。）
+
+这个补丁只做一件事：启动后第一次摆窗口时，若主窗口有任何一部分落在
+**工作区**（扣掉任务栏）之外，就把它整体挪/缩回工作区内。用户自己后来
+拖出去不管；每进程只较一次，绝不和操作者抢窗口。
+
+    BOSS_WINCLAMP=0   不装
+回滚：bootstrap.PATCHES 删 "winclamp"，或环境变量置 0。
+"""
+import ctypes
+import os
+from ctypes import wintypes
+
+APP_DIR = os.environ.get("BOSS_APPDIR") or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))
+MSG = "[窗口适配]"
+_DONE = {"on": False}
+
+
+def _on():
+    try:
+        return str(os.environ.get("BOSS_WINCLAMP", "1")).strip() != "0"
+    except Exception:
+        return True
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG),
+                ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
+
+
+def work_area():
+    """任务栏之外的可视区域（物理像素）。读不到就退回整屏。"""
+    r = _RECT()
+    try:
+        ok = ctypes.windll.user32.SystemParametersInfoW(
+            0x0030, 0, ctypes.byref(r), 0)      # SPI_GETWORKAREA
+        if ok and r.right > r.left and r.bottom > r.top:
+            return r.left, r.top, r.right, r.bottom
+    except Exception:
+        pass
+    try:
+        sw = ctypes.windll.user32.GetSystemMetrics(0)
+        sh = ctypes.windll.user32.GetSystemMetrics(1)
+        return 0, 0, sw, sh
+    except Exception:
+        return 0, 0, 1920, 1080
+
+
+def clamp_geometry(x, y, w, h, wa=None):
+    """把 (x,y,w,h) 夹进工作区，返回新的 (x,y,w,h) 和是否动过。"""
+    wl, wt, wr, wb = wa or work_area()
+    avail_w, avail_h = wr - wl, wb - wt
+    nw, nh = min(int(w), avail_w), min(int(h), avail_h)
+    nx = min(max(int(x), wl), wr - nw)
+    ny = min(max(int(y), wt), wb - nh)
+    if abs(nx - x) > 2 or abs(ny - y) > 2 or abs(nw - w) > 2 or abs(nh - h) > 2:
+        return (nx, ny, nw, nh), True
+    return (int(x), int(y), int(w), int(h)), False
+
+
+def _clamp_root(root, log):
+    try:
+        if str(root.state()) == "zoomed":
+            return
+    except Exception:
+        pass
+    try:
+        root.update_idletasks()
+        x = int(root.winfo_rootx())
+        y = int(root.winfo_rooty())
+        w = int(root.winfo_width())
+        h = int(root.winfo_height())
+    except Exception:
+        return
+    if w < 200 or h < 150:
+        return
+    (nx, ny, nw, nh), moved = clamp_geometry(x, y, w, h)
+    if not moved:
+        return
+    try:
+        root.geometry("%dx%d+%d+%d" % (nw, nh, nx, ny))
+    except Exception as exc:
+        log("%s 挪窗口失败（不影响跑批）：%s" % (MSG, exc))
+        return
+    wl, wt, wr, wb = work_area()
+    log("%s 主窗口 %dx%d @(%d,%d) 有一部分在工作区外 → 收到 %dx%d @(%d,%d)"
+        "（工作区 %dx%d @(%d,%d)，扣任务栏）"
+        % (MSG, w, h, x, y, nw, nh, nx, ny, wr - wl, wb - wt, wl, wt))
+
+
+def install(log=print):
+    if not _on():
+        log("%s BOSS_WINCLAMP=0，本次不接管" % MSG)
+        return False
+    try:
+        from rpa_replica import ui_theme
+    except Exception as exc:
+        log("%s 装不上（不影响跑批）：%s" % (MSG, exc))
+        return False
+    if getattr(ui_theme, "_winclamp_wrapped", False):
+        return True
+
+    orig_apply = ui_theme.apply
+
+    def apply_clamp(root, scale=1.0, *a, **k):
+        out = orig_apply(root, scale, *a, **k)
+        if _DONE["on"]:
+            return out
+        _DONE["on"] = True
+
+        def once():
+            try:
+                _clamp_root(root, log)
+            except Exception as exc:
+                try:
+                    log("%s 较窗口出错（不影响跑批）：%s" % (MSG, exc))
+                except Exception:
+                    pass
+
+        # 主题应用后窗口还会被主程序摆一次，等它摆完再较
+        try:
+            root.after(600, once)
+        except Exception:
+            once()
+        return out
+
+    apply_clamp.__name__ = "apply"
+    ui_theme.apply = apply_clamp
+    ui_theme._winclamp_wrapped = True
+    log("%s 已挂：启动后主窗口出工作区就挪回来（每进程只较一次；"
+        "BOSS_WINCLAMP=0 可关）" % MSG)
+    return True

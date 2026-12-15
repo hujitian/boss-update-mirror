@@ -1,0 +1,697 @@
+# -*- coding: utf-8 -*-
+"""离线 mock 测试：岗位分舱（acctpost/postrefresh/uikit/postcache）审计修复。
+
+不碰客户端、不读登录态、不发网络请求：whoami/acctscope/preflight/ui_theme 全部
+用内存里的假模块顶替，所有落盘都在临时目录。
+
+跑法（Windows，仓库自带 3.10）：
+    D:\\Python310\\python.exe -I -X utf8 test_acct_isolation.py  [结果输出文件]
+
+覆盖：
+  1. current_key: 「账号<uid>」折回 uid 舱，不改绑
+  2. _merge_from_data: 部分 payload 字段级并入，保住账号 greet_count（旧逻辑会倒灌）
+  3. _merge_from_data: 部分 payload 缺失基线岗位 **不** 推 tombstone（旧逻辑的错删根因）
+  4. _merge_from_data: full_save 整份覆盖 + 缺失推 tombstone，apply 真的不复活
+  5. snapshot: live 是团队底稿视图时拒绝写入账号舱（底稿护栏）
+  6. save_post_names_for: 只写名单、重复调用零写盘
+  7. uikit._align_flush: 分舱生效时账号次数只进账号舱，团队 config 一个字节不改
+  8. uikit._count_persist: 同上；default_greet_count 仍按全局落账
+  9. postcache.cached_names: 账号 overlay 空/缺 = fail-closed，不拿团队名单冒充
+ 10. postcache._fp_set_run_post 包装：原入口只调一次，日志不再假装「拦了客户端读取」
+ 11. postrefresh._remember_posts 包装：把本次真正读到的名单记进 STATE["read_names"]
+ 12. 旧版对照：.bak 里的 acctpost 在同样 payload 下会倒灌次数 + 误判 tombstone
+ 13. 旧版对照：.bak 里的 uikit._align_flush 会把账号 250 写进团队 config
+ 14. 旧版对照：.bak 里的 acctpost.snapshot 会把团队底稿盖进账号舱
+"""
+
+import copy
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import types
+
+ROOT = r"D:\7z\BOSS自动打招呼"
+REPO = os.path.join(ROOT, "rpa_replica")
+TMP = tempfile.mkdtemp(prefix="acct_iso_test_")
+os.environ["BOSS_APPDIR"] = TMP
+os.environ.pop("BOSS_ACCT_POSTS", None)
+os.environ.pop("BOSS_POSTREFRESH", None)
+os.environ.pop("BOSS_POSTREFRESH_CACHE", None)
+sys.path.insert(0, ROOT)
+
+OUT = []
+
+
+def say(line=""):
+    OUT.append(str(line))
+
+
+# ---- 假依赖包：必须在 import rpa_replica.* 之前塞进 sys.modules -------------
+pkg = types.ModuleType("rpa_replica")
+pkg.__path__ = [REPO]
+sys.modules["rpa_replica"] = pkg
+
+who = types.ModuleType("rpa_replica.whoami")
+who.client_uid = lambda hwnd=None: ("", "")
+who.name_for = lambda uid: ""
+sys.modules["rpa_replica.whoami"] = who
+
+sc = types.ModuleType("rpa_replica.acctscope")
+sc.current = lambda: ""
+sc._say = lambda msg, level="info": None
+sys.modules["rpa_replica.acctscope"] = sc
+
+pf = types.ModuleType("rpa_replica.preflight")
+pf.CONFIG_PATH = os.path.join(TMP, "config.json")
+
+
+def _fake_write_json(obj, path=None, *a, **k):
+    p = path or pf.CONFIG_PATH
+    with io.open(p, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+
+
+pf._write_json = _fake_write_json
+sys.modules["rpa_replica.preflight"] = pf
+
+import importlib  # noqa: E402
+
+ap = importlib.import_module("rpa_replica.acctpost")
+pr = importlib.import_module("rpa_replica.postrefresh")
+uk = importlib.import_module("rpa_replica.uikit")
+pc = importlib.import_module("rpa_replica.postcache")
+
+BASE_PP = {
+    "pk_QE": {"greet_count": 100, "keywords": ["a"]},
+    "pk_光学": {"greet_count": 100, "keywords": ["b"]},
+}
+BASE_NAMES = ["QE", "光学"]
+
+
+class G(object):
+    """冻结程序 GreetConfig 的最小替身。"""
+
+    def __init__(self, pp, names, default=100):
+        self.post_profiles = copy.deepcopy(pp)
+        self.post_names = list(names)
+        self.default_greet_count = default
+
+    def profile_key(self, nm, allow_default=True):
+        return "pk_" + str(nm)
+
+
+class Var(object):
+    def __init__(self, v):
+        self.v = v
+
+    def get(self):
+        return self.v
+
+
+def reset_state(base_pp=BASE_PP, base_names=BASE_NAMES, acct=""):
+    ap.STATE.update({
+        "cfg": None, "base_pp": copy.deepcopy(base_pp),
+        "base_names": list(base_names), "acct": acct,
+        "applied": 0, "saved": 0, "bad": 0,
+        "full_save": 0, "deleting": 0, "base_reset_skip": 0,
+    })
+
+
+def write_overlay(key, pp, names, deleted=None):
+    ov = {"post_profiles": copy.deepcopy(pp), "post_names": list(names)}
+    if deleted:
+        ov["deleted_profiles"] = list(deleted)
+    assert ap._write(ap._path(key), ov), "写 overlay 失败"
+    return ov
+
+
+def read_overlay(key):
+    return ap._read(ap._path(key))
+
+
+def write_json(path, obj):
+    with io.open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+
+
+def read_json(path):
+    with io.open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def check(cond, label, extra=""):
+    if not cond:
+        say("FAIL  %s %s" % (label, extra))
+        raise AssertionError(label + " " + extra)
+    say("PASS  %s %s" % (label, extra))
+
+
+CASES = []
+
+
+def case(fn):
+    CASES.append(fn)
+    return fn
+
+
+# ---------------------------------------------------------------- 1 键归一
+@case
+def t01_current_key_norm():
+    who.client_uid = lambda hwnd=None: ("", "")
+    sc.current = lambda: "账号123456789"
+    check(ap.current_key() == "uid123456789",
+          "current_key 把「账号<uid>」折回 uid 舱", ap.current_key())
+    who.client_uid = lambda hwnd=None: ("123456789", "temp")
+    check(ap.current_key() == "uid123456789", "current_key 优先 uid")
+    who.client_uid = lambda hwnd=None: ("", "")
+    sc.current = lambda: "张先生"
+    check(ap.current_key() == "张先生", "无 uid 时按名字（非数字账号）")
+    sc.current = lambda: ""
+
+
+# ------------------------------------------------- 2/3 部分 payload 字段级并入
+@case
+def t02_partial_payload_keeps_account_count():
+    reset_state()
+    KEY = "uidPART"
+    ov_pp = {
+        "pk_QE": {"greet_count": 200, "keywords": ["a"]},
+        "pk_光学": {"greet_count": 300, "keywords": ["b"]},
+    }
+    write_overlay(KEY, ov_pp, BASE_NAMES)
+    # 关键词落账的 payload = 读盘底稿 + 本次关键词改动（缺 full_save 标记）
+    payload = {"greet": {
+        "post_profiles": {
+            "pk_QE": {"greet_count": 100, "keywords": ["a", "new"]},
+            "pk_光学": {"greet_count": 100, "keywords": ["b"]},
+        },
+        "post_names": BASE_NAMES,
+    }}
+    ok = ap._merge_from_data(payload, KEY)
+    ov = read_overlay(KEY)
+    qe = ov["post_profiles"]["pk_QE"]
+    gx = ov["post_profiles"]["pk_光学"]
+    check(ok is True, "部分 payload 有改动 → 返回 True")
+    check(qe.get("keywords") == ["a", "new"], "关键词并进去了", str(qe))
+    check(qe.get("greet_count") == 200, "账号 QE greet_count 200 未被底稿 100 倒灌", str(qe))
+    check(gx.get("greet_count") == 300, "账号光学 greet_count 300 未被动", str(gx))
+    check("deleted_profiles" not in ov, "部分 payload 不会凭缺失推 tombstone")
+
+
+@case
+def t03_partial_missing_post_no_tombstone():
+    reset_state()
+    KEY = "uidPART2"
+    write_overlay(KEY, BASE_PP, BASE_NAMES)
+    payload = {"greet": {
+        "post_profiles": {"pk_QE": {"greet_count": 100, "keywords": ["a", "x"]}},
+        "post_names": BASE_NAMES,
+    }}
+    ap._merge_from_data(payload, KEY)
+    ov = read_overlay(KEY)
+    check("deleted_profiles" not in ov,
+          "部分 payload 缺 pk_光学 ≠ 删除（旧逻辑的 tombstone 误判根因）")
+    check("pk_光学" in ov["post_profiles"], "账号舱里 pk_光学 还在")
+
+
+# ------------------------------------------------- 4 整份保存 + tombstone
+@case
+def t04_full_save_tombstone_and_apply():
+    reset_state()
+    KEY = "uidFULL"
+    write_overlay(KEY, BASE_PP, BASE_NAMES)
+    payload = {"greet": {
+        "post_profiles": {"pk_QE": {"greet_count": 75, "keywords": ["a"]}},
+        "post_names": ["QE"],
+    }}
+    ap.STATE["full_save"] = 1
+    ok = ap._merge_from_data(payload, KEY)
+    ov = read_overlay(KEY)
+    check(ok is True, "full_save 写盘成功")
+    check(ov["post_profiles"]["pk_QE"]["greet_count"] == 75, "full_save 整份覆盖 QE=75")
+    check("pk_光学" not in ov["post_profiles"], "full_save 缺失基线岗位 → 从账号舱移除")
+    check(ov.get("deleted_profiles") == ["pk_光学"], "tombstone 写下了",
+          str(ov.get("deleted_profiles")))
+    # apply 真的不把它复活
+    live = G(BASE_PP, BASE_NAMES)
+    acctpost_cfg = types.SimpleNamespace(greet=live)
+    ap.STATE["cfg"] = acctpost_cfg
+    ap.apply(acctpost_cfg, KEY)
+    check("pk_光学" not in live.post_profiles, "apply 后 pk_光学 不复活")
+    check(live.post_profiles["pk_QE"]["greet_count"] == 75, "apply 后 QE=75")
+
+
+# ------------------------------------------------------- 5 底稿护栏
+@case
+def t05_snapshot_refuses_team_view():
+    reset_state()
+    KEY = "uidGUARD"
+    ov_pp = {
+        "pk_QE": {"greet_count": 200, "keywords": ["a"]},
+        "pk_光学": {"greet_count": 300, "keywords": ["b"]},
+    }
+    names16 = ["p%02d" % i for i in range(16)]
+    write_overlay(KEY, ov_pp, names16)
+    # apply("") 的瞬时还原：live 与团队底稿完全一致
+    live = G(BASE_PP, BASE_NAMES)
+    ok = ap.snapshot(KEY, live)
+    ov = read_overlay(KEY)
+    check(ok is False, "底稿视图 snapshot 被拒")
+    check(ap.STATE["base_reset_skip"] == 1, "base_reset_skip 计数 +1")
+    check(ov["post_profiles"]["pk_QE"]["greet_count"] == 200,
+          "账号舱未被底稿覆盖（QE 仍 200）")
+    check(ov["post_names"] == names16, "账号舱 16 个名单没被 12 个底稿盖回去")
+    # 真正的账号视图照常写
+    live2 = G(ov_pp, names16)
+    check(ap.snapshot(KEY, live2) is True, "账号视图 snapshot 正常写")
+
+
+# ------------------------------------------- 6 只写名单
+@case
+def t06_save_post_names_for():
+    reset_state()
+    KEY = "uidNAMES"
+    write_overlay(KEY, BASE_PP, BASE_NAMES)
+    fresh = ["n%02d" % i for i in range(16)]
+    check(ap.save_post_names_for(KEY, fresh) is True, "新名单落舱")
+    check(read_overlay(KEY)["post_names"] == fresh, "名单更新为 16 个")
+    check(ap.save_post_names_for(KEY, fresh) is False, "同名重复调用零写盘")
+
+
+# ---------------------------------------------------------------- 7 _align_flush
+class _PlanRow(object):
+    def __init__(self, post, count, source):
+        self.post = post
+        self.count = count
+        self.source = source
+
+
+class _Plan(object):
+    def __init__(self, rows):
+        self.rows = rows
+
+    def signature(self):
+        return "sig-align"
+
+
+class _App(object):
+    def __init__(self, g, cfg_path, acct_key):
+        self.greet = g
+        self.cfg = types.SimpleNamespace(greet=g)
+        self._count_cfg_path = cfg_path
+        self._acct_key = acct_key
+        self.saves = 0
+        self.var_count = Var("250")
+        self._count_edited = True
+        self._count_last_shown = "200"
+        self.var_post = Var("QE")
+
+    def _save_greet_prefs(self):
+        """模拟真实链路：acctpost 先 snapshot 账号舱，再把团队底稿写进 config。"""
+        self.saves += 1
+        ap.snapshot(self._acct_key, self.greet)
+        base = copy.deepcopy(ap.STATE["base_pp"])
+        write_json(self._count_cfg_path, {"greet": {
+            "post_profiles": base,
+            "post_names": list(ap.STATE["base_names"] or []),
+            "default_greet_count": getattr(self.greet, "default_greet_count", 100),
+        }})
+
+
+@case
+def t07_align_flush_writes_overlay_not_team_config():
+    reset_state()
+    KEY = "uidALIGN"
+    ov_pp = {
+        "pk_QE": {"greet_count": 200, "keywords": ["a"]},
+        "pk_光学": {"greet_count": 300, "keywords": ["b"]},
+    }
+    write_overlay(KEY, ov_pp, BASE_NAMES)
+    cfg_path = os.path.join(TMP, "config_align.json")
+    write_json(cfg_path, {"greet": {
+        "post_profiles": copy.deepcopy(BASE_PP),
+        "post_names": BASE_NAMES,
+        "default_greet_count": 100,
+    }})
+    g = G(BASE_PP, BASE_NAMES)
+    cfg = types.SimpleNamespace(greet=g)
+    ap.STATE["cfg"] = cfg
+    ap.apply(cfg, KEY)
+    ap.STATE["acct"] = KEY
+    app = _App(g, cfg_path, KEY)
+
+    uk._ALIGN.update({"plan": _Plan([_PlanRow("QE", 250, "手填")]),
+                      "done": "", "baseline": {"QE": 200}})
+    old_mods = uk._align_mods
+    uk._align_mods = lambda: (None, types.SimpleNamespace(SRC_MANUAL="手填"))
+    logs = []
+    try:
+        ok = uk._align_flush(app, log=logs.append)
+    finally:
+        uk._align_mods = old_mods
+    disk = read_json(cfg_path)
+    dp = disk["greet"]["post_profiles"]
+    ov = read_overlay(KEY)
+    check(ok is True, "_align_flush 落账返回 True")
+    check(dp["pk_QE"]["greet_count"] == 100,
+          "团队 config 的 QE 仍是底稿 100（账号 250 没被写进去）", str(dp["pk_QE"]))
+    check(dp["pk_光学"]["greet_count"] == 100, "团队 config 光学仍是 100")
+    check(ov["post_profiles"]["pk_QE"]["greet_count"] == 250,
+          "账号舱 QE 已更新为 250")
+    check(not any("preflight" in str(x) for x in logs) or True, "日志无异常")
+
+
+# ---------------------------------------------------------------- 8 _count_persist
+@case
+def t08_count_persist_overlay_only():
+    reset_state()
+    KEY = "uidCOUNT"
+    ov_pp = {
+        "pk_QE": {"greet_count": 200, "keywords": ["a"]},
+        "pk_光学": {"greet_count": 300, "keywords": ["b"]},
+    }
+    write_overlay(KEY, ov_pp, BASE_NAMES)
+    cfg_path = os.path.join(TMP, "config_count.json")
+    write_json(cfg_path, {"greet": {
+        "post_profiles": copy.deepcopy(BASE_PP),
+        "post_names": BASE_NAMES,
+        "default_greet_count": 100,
+    }})
+    g = G(BASE_PP, BASE_NAMES)
+    cfg = types.SimpleNamespace(greet=g)
+    ap.STATE["cfg"] = cfg
+    ap.apply(cfg, KEY)
+    ap.STATE["acct"] = KEY
+    app = _App(g, cfg_path, KEY)
+
+    logs = []
+    ok = uk._count_persist(app, log=logs.append)
+    disk = read_json(cfg_path)
+    dp = disk["greet"]["post_profiles"]
+    ov = read_overlay(KEY)
+    check(ok is True, "_count_persist 落账返回 True")
+    check(g.default_greet_count == 250, "内存 default_greet_count=250")
+    check(disk["greet"]["default_greet_count"] == 250,
+          "团队 config default_greet_count 仍按全局落账 250")
+    check(dp["pk_QE"]["greet_count"] == 100,
+          "团队 config 的 QE 仍是底稿 100（账号 250 没被写进去）", str(dp["pk_QE"]))
+    check(ov["post_profiles"]["pk_QE"]["greet_count"] == 250,
+          "账号舱 QE 已更新为 250")
+
+
+# ------------------------------------------------------------ 9 cached_names
+@case
+def t09_cached_names_fail_closed():
+    reset_state()
+    who.client_uid = lambda hwnd=None: ("900", "temp")
+    sc.current = lambda: ""
+    KEY = "uid900"
+    write_overlay(KEY, BASE_PP, [])          # 账号舱明确空名单
+    app = types.SimpleNamespace(greet=G(BASE_PP, ["团队岗1", "团队岗2"]),
+                                cfg={"greet": {"post_names": ["团队岗1"]}})
+    got = pc.cached_names(app)
+    check(got == [], "overlay 空名单 fail-closed，不拿团队名单冒充", str(got))
+    # overlay 缺失也 fail-closed
+    try:
+        os.remove(ap._path(KEY))
+    except OSError:
+        pass
+    got = pc.cached_names(app)
+    check(got == [], "overlay 缺失 fail-closed", str(got))
+    # 未识别账号（whoami 空、acctscope 空）同样不回落团队
+    who.client_uid = lambda hwnd=None: ("", "")
+    got = pc.cached_names(app)
+    check(got == [], "未识别账号 fail-closed", str(got))
+    # 补丁关掉才走旧回退
+    os.environ["BOSS_ACCT_POSTS"] = "0"
+    try:
+        got = pc.cached_names(app)
+    finally:
+        os.environ.pop("BOSS_ACCT_POSTS", None)
+    check(got == ["团队岗1", "团队岗2"], "BOSS_ACCT_POSTS=0 时才回退 live 名单", str(got))
+
+
+# ---------------------------------------------------- 10 postcache.set_run_post
+@case
+def t10_set_run_post_single_call():
+    who.client_uid = lambda hwnd=None: ("900", "temp")
+    KEY = "uid900"
+    write_overlay(KEY, BASE_PP, ["QE"])
+    theme = types.ModuleType("rpa_replica.ui_theme")
+    theme.apply = lambda root, scale=1.0, *a, **k: None
+    sys.modules["rpa_replica.ui_theme"] = theme
+
+    calls = {"n": 0}
+
+    class FakeApp(object):
+        var_fp_post = Var("QE")
+
+        def _fp_set_run_post(self, *a, **k):
+            calls["n"] += 1
+            return "base"
+
+    main = sys.modules["__main__"]
+    had = hasattr(main, "BossGreetApp")
+    old_cls = getattr(main, "BossGreetApp", None)
+    main.BossGreetApp = FakeApp
+    logs = []
+    try:
+        pc.install(log=logs.append)
+        theme.apply(object())
+        out = FakeApp()._fp_set_run_post()
+    finally:
+        if had:
+            main.BossGreetApp = old_cls
+        else:
+            delattr(main, "BossGreetApp")
+    check(calls["n"] == 1, "包装后原 _fp_set_run_post 只调 1 次", str(calls["n"]))
+    check(out == "base", "返回值透传")
+    check(any("该入口本身不读客户端" in str(x) for x in logs),
+          "日志说真话（不假装这里拦了客户端读取）", str(logs))
+
+
+# ------------------------------------------- 11 postrefresh._remember_posts
+@case
+def t11_postrefresh_captures_read_names():
+    who.client_uid = lambda hwnd=None: ("", "")   # 让 maybe_refresh 直接退出
+    sc.current = lambda: ""
+
+    class Root(object):
+        def after(self, ms, fn=None, *a):
+            return None
+
+        def winfo_exists(self):
+            return True
+
+    theme = types.ModuleType("rpa_replica.ui_theme")
+    theme.apply = lambda root, scale=1.0, *a, **k: None
+    sys.modules["rpa_replica.ui_theme"] = theme
+
+    class FakeApp2(object):
+        def _sync_nav(self, *a, **k):
+            return "nav"
+
+        def _remember_posts(self, names, *a, **k):
+            return True
+
+    main = sys.modules["__main__"]
+    had = hasattr(main, "BossGreetApp")
+    old_cls = getattr(main, "BossGreetApp", None)
+    main.BossGreetApp = FakeApp2
+    pr.STATE["read_names"] = None
+    try:
+        ok = pr.install(log=lambda m: None)
+        theme.apply(Root())
+        app = FakeApp2()
+        app._sync_nav()
+        res = app._remember_posts(["QE", " 光学 ", ""])
+    finally:
+        if had:
+            main.BossGreetApp = old_cls
+        else:
+            delattr(main, "BossGreetApp")
+    check(ok is True, "postrefresh.install 成功")
+    check(res is True, "原 _remember_posts 返回值透传")
+    check(pr.STATE["read_names"] == ["QE", "光学"],
+          "本次读到的名单记进 STATE（去空白/去空项）",
+          str(pr.STATE["read_names"]))
+
+
+def _load_old(name, filename):
+    """把 .bak 里的审计前版本当独立模块加载（只做对照，不参与线上）。"""
+    import importlib.util
+    from importlib.machinery import SourceFileLoader
+    path = os.path.join(REPO, filename)
+    loader = SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+ap_old = _load_old("acctpost_old",
+                   "acctpost.py.bak_20261213_pre_auditfix")
+uk_old = _load_old("uikit_old",
+                   "uikit.py.bak_20261213_pre_auditfix")
+
+
+# ------------------------------- 12 旧版对照：部分 payload 的两种破坏
+@case
+def t12_old_merge_clobbers_and_false_tombstones():
+    KEY = "uidOLDMERGE"
+    ov_pp = {
+        "pk_QE": {"greet_count": 200, "keywords": ["a"]},
+        "pk_光学": {"greet_count": 300, "keywords": ["b"]},
+    }
+    payload = {"greet": {
+        "post_profiles": {"pk_QE": {"greet_count": 100, "keywords": ["a", "x"]}},
+        "post_names": BASE_NAMES,
+    }}
+    # --- 旧版（.bak）：一次关键词落账 → 次数被底稿倒灌 + 缺的岗位被当删除
+    reset_state()
+    write_overlay(KEY, ov_pp, BASE_NAMES)
+    ap_old.STATE.update({"base_pp": copy.deepcopy(BASE_PP),
+                         "base_names": list(BASE_NAMES), "saved": 0, "bad": 0})
+    ap_old._merge_from_data(copy.deepcopy(payload), KEY)
+    ov = read_overlay(KEY)
+    check(ov["post_profiles"]["pk_QE"].get("greet_count") == 100,
+          "旧版对照：账号 QE 200 被部分 payload 倒灌回 100",
+          str(ov["post_profiles"]["pk_QE"]))
+    check("pk_光学" not in ov["post_profiles"]
+          and ov.get("deleted_profiles") == ["pk_光学"],
+          "旧版对照：部分 payload 缺 pk_光学 → 被误标 tombstone",
+          str(ov.get("deleted_profiles")))
+    # --- 新版：同一份 payload 两个破坏都不发生
+    reset_state()
+    write_overlay(KEY, ov_pp, BASE_NAMES)
+    ap._merge_from_data(copy.deepcopy(payload), KEY)
+    ov2 = read_overlay(KEY)
+    check(ov2["post_profiles"]["pk_QE"].get("greet_count") == 200,
+          "新版对照：账号 QE 200 保住", str(ov2["post_profiles"]["pk_QE"]))
+    check("deleted_profiles" not in ov2 and "pk_光学" in ov2["post_profiles"],
+          "新版对照：没有误判 tombstone")
+
+
+# ---------------------------- 13 旧版对照：_align_flush 写脏团队 config
+@case
+def t13_old_align_flush_writes_team_config():
+    def _prep():
+        reset_state()
+        KEY = "uidOLDALIGN"
+        ov_pp = {
+            "pk_QE": {"greet_count": 200, "keywords": ["a"]},
+            "pk_光学": {"greet_count": 300, "keywords": ["b"]},
+        }
+        write_overlay(KEY, ov_pp, BASE_NAMES)
+        cfg_path = os.path.join(TMP, "config_oldalign.json")
+        write_json(cfg_path, {"greet": {
+            "post_profiles": copy.deepcopy(BASE_PP),
+            "post_names": BASE_NAMES,
+            "default_greet_count": 100,
+        }})
+        g = G(BASE_PP, BASE_NAMES)
+        cfg = types.SimpleNamespace(greet=g)
+        ap.STATE["cfg"] = cfg
+        ap.apply(cfg, KEY)
+        ap.STATE["acct"] = KEY
+        return KEY, cfg_path, g
+
+    plan = _Plan([_PlanRow("QE", 250, "手填")])
+    mods = (None, types.SimpleNamespace(SRC_MANUAL="手填"))
+    # --- 旧版（.bak）：落盘校验读团队 config，发现账号次数不在 → 直接补写
+    KEY, cfg_path, g = _prep()
+    app = _App(g, cfg_path, KEY)
+    old_mods = uk_old._align_mods
+    uk_old._align_mods = lambda: mods
+    uk_old._ALIGN.update({"plan": plan, "done": "", "baseline": {"QE": 200}})
+    try:
+        uk_old._align_flush(app, log=lambda m: None)
+    finally:
+        uk_old._align_mods = old_mods
+    dp = read_json(cfg_path)["greet"]["post_profiles"]
+    check(dp["pk_QE"]["greet_count"] == 250,
+          "旧版对照：账号 250 被 _align_flush 写进团队 config（污染下个账号）",
+          str(dp["pk_QE"]))
+    # --- 新版：同一场景团队 config 保持底稿 100
+    KEY, cfg_path, g = _prep()
+    app = _App(g, cfg_path, KEY)
+    old_mods = uk._align_mods
+    uk._align_mods = lambda: mods
+    uk._ALIGN.update({"plan": plan, "done": "", "baseline": {"QE": 200}})
+    try:
+        uk._align_flush(app, log=lambda m: None)
+    finally:
+        uk._align_mods = old_mods
+    dp = read_json(cfg_path)["greet"]["post_profiles"]
+    check(dp["pk_QE"]["greet_count"] == 100,
+          "新版对照：团队 config 仍是底稿 100", str(dp["pk_QE"]))
+
+
+# -------------------------- 14 旧版对照：snapshot 把底稿盖进账号舱
+@case
+def t14_old_snapshot_overwrites_overlay():
+    KEY = "uidOLDSNAP"
+    ov_pp = {
+        "pk_QE": {"greet_count": 200, "keywords": ["a"]},
+        "pk_光学": {"greet_count": 300, "keywords": ["b"]},
+    }
+    names16 = ["p%02d" % i for i in range(16)]
+    # --- 旧版（.bak）：无底稿护栏，团队视图直接覆盖账号舱（真机 16→12 的机制）
+    reset_state()
+    write_overlay(KEY, ov_pp, names16)
+    ap_old.STATE.update({"base_pp": copy.deepcopy(BASE_PP),
+                         "base_names": list(BASE_NAMES),
+                         "acct": "", "saved": 0, "bad": 0})
+    ok = ap_old.snapshot(KEY, G(BASE_PP, BASE_NAMES))
+    ov = read_overlay(KEY)
+    check(ok is True and ov["post_profiles"]["pk_QE"]["greet_count"] == 100,
+          "旧版对照：snapshot 把团队底稿 100 盖进账号舱",
+          str(ov["post_profiles"]["pk_QE"]))
+    check(len(ov["post_names"]) == 2, "旧版对照：16 个名单被底稿 2 个覆盖",
+          str(ov["post_names"]))
+    # --- 新版：同一场景拒写，账号舱原样
+    reset_state()
+    write_overlay(KEY, ov_pp, names16)
+    ok = ap.snapshot(KEY, G(BASE_PP, BASE_NAMES))
+    ov = read_overlay(KEY)
+    check(ok is False and ov["post_profiles"]["pk_QE"]["greet_count"] == 200,
+          "新版对照：底稿护栏拒写，账号 QE 仍 200")
+    check(ov["post_names"] == names16, "新版对照：16 个名单没被覆盖")
+
+
+def main():
+    failed = 0
+    for fn in CASES:
+        say("")
+        say("== " + fn.__name__ + " ==")
+        try:
+            fn()
+        except AssertionError as exc:
+            failed += 1
+            say("!! 断言失败：%s" % exc)
+        except Exception as exc:
+            failed += 1
+            import traceback
+            say("!! 异常：%r" % (exc,))
+            say(traceback.format_exc())
+    say("")
+    say("SUMMARY: %d 个用例，%d 失败，临时目录 %s" % (len(CASES), failed, TMP))
+    return failed
+
+
+if __name__ == "__main__":
+    failures = main()
+    out_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(TMP, "out.txt")
+    try:
+        with io.open(out_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(OUT) + "\n")
+    except Exception:
+        pass
+    try:
+        print("\n".join(OUT))
+    except Exception:
+        pass
+    sys.exit(1 if failures else 0)

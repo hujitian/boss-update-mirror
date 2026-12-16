@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.57",
- "build": 202612161202,
- "patch_stamp": "04ee43c9",
+ "version": "2.16.58",
+ "build": 202612162030,
+ "patch_stamp": "8d584fd4",
  "patches": 150,
- "created_at": "2026-12-16 12:03:22",
+ "created_at": "2026-12-16 20:31:37",
  "host": "Win10-2026JPCXK",
- "notes": "UI 统一：独立工具窗接入共享 ui_modern 外壳/DPI/字体，修复 Combobox 下拉字体解析，只读总服务台改局部 Desk.* 样式与小屏滚动条，工具导航补关键词命中排名；同步当前工作副本改动（必要词 N 选 K 硬闸门与体检、右切身份/面板打招呼按钮加固）。",
+ "notes": "2.16.58 UI 视觉收敛：统一浅色导航；首页冷灰工作区+居中白卡；右上角入口横排；滚动条自动收起；分区标题层级与按钮对比度整理。仅 UI 外壳，不改业务判定/词表/阈值/次数/登录态。",
  "files": [
   {
    "path": "boot.pyw",
@@ -863,9 +863,9 @@
   },
   {
    "path": "rpa_replica/splash.py",
-   "sha256": "885925d3fe683d962d872bcf0a86187d714f523169485b8adea64106199e80ee",
-   "size": 14553,
-   "mtime": 1797357519
+   "sha256": "020c8a7db8db98fe9321738e6fd828e23e040e60dd31c2de49d870161bb6d030",
+   "size": 14526,
+   "mtime": 1797402038
   },
   {
    "path": "rpa_replica/stallwatch.py",
@@ -917,9 +917,9 @@
   },
   {
    "path": "rpa_replica/toollaunch.py",
-   "sha256": "824f9f5150eec8c410f6105375e01b7540bd4436230f89cf03dbf5abdb5909be",
+   "sha256": "e6068cc4bdf22253eb5a0b726df179fb6ff91ae3167da1522a370dd520de484b",
    "size": 8572,
-   "mtime": 1797390570
+   "mtime": 1797402038
   },
   {
    "path": "rpa_replica/treealive.py",
@@ -977,9 +977,9 @@
   },
   {
    "path": "rpa_replica/uikit.py",
-   "sha256": "f90be900d08b192841e7496d82ba635c588081f62c2ac302ffb1145d790626b1",
-   "size": 122356,
-   "mtime": 1797358535
+   "sha256": "e9c6ed5b865a4254e93d33a696cfeaf3fa9dc13fff3d6b39dd9080310561640f",
+   "size": 137496,
+   "mtime": 1797423120
   },
   {
    "path": "rpa_replica/uinav.py",
@@ -1583,9 +1583,9 @@
   },
   {
    "path": "关键词命中排名.pyw",
-   "sha256": "87a963f2f1f8eb267f837a4c2166e689ba6bdb8629d2618fff9ec3d3d163b262",
-   "size": 44992,
-   "mtime": 1797390632
+   "sha256": "4e47352fe1a2026227f70aeab49b9f7a1609f34c3edb9d2f7004abb80830f804",
+   "size": 45010,
+   "mtime": 1797402051
   },
   {
    "path": "卸载.pyw",
@@ -1703,9 +1703,9 @@
   },
   {
    "path": "符合度排名.pyw",
-   "sha256": "583b0cbbd2ccfc33e006956942a7805dd077fec0e36cbdcaaae17a770406babe",
-   "size": 59735,
-   "mtime": 1797390570
+   "sha256": "e315ad7bd2fcf1bf481572487890f501bdb31987297f121829ad5cb2fd1999ee",
+   "size": 59752,
+   "mtime": 1797402045
   },
   {
    "path": "自动巡检.pyw",
@@ -1913,7 +1913,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612161202,
+ "min_build": 202612162030,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1928,12 +1928,12 @@
  ],
  "expires": "2027-03-16",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.57.exe",
-  "sha256": "4b5fa3e080f5bb94200a4ddaa69ac3413a0926ff59931fb5deb137ccad384f2d",
-  "size": 55814016,
-  "version": "2.16.57",
-  "build": 202612161202
+  "path": "setup/BOSS-Setup-v2.16.58.exe",
+  "sha256": "115e6573d5e0ad3651f86dd2fb353d22bae75dc4bc129420afa30f33056cc5e8",
+  "size": 55819922,
+  "version": "2.16.58",
+  "build": 202612162030
  },
- "sig_ed": "e2e27ad9364dfdd86c72cb1647af7d192b9e777099eb579f1d0bb80c3c4f2f66a6b0ef22f4fa081a4548e6e2223316f3f4c9069a75f233b19e0a5f28eb863604",
- "sig": "3e3c6ab450a4ad39b3f13f3be56fa74fb4b86eb74959daa97a48cd4edd815483"
+ "sig_ed": "3b3d6df9eb5058a70632528d38d88b200d027db97ac8dc77271f56b14c5cba8d1fce49b5597f47ca2f26e862032a137b065517d57b4abe181dfbe741c27fb302",
+ "sig": "95f54995d1e89c14fc812e2ee9e3e8c248e19c99c1df8a5d77ab43e727cd2155"
 }

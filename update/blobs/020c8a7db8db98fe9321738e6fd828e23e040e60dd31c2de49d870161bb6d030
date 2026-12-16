@@ -1,0 +1,422 @@
+# -*- coding: utf-8 -*-
+"""splash.py —— 启动状态小窗（2026-12-01，纯 Win32，不用 tkinter）。
+
+为什么：装好的机器每次启动都要先查更新（最多 60 秒预算）再装 69 个补丁，
+这期间桌面**一点反应都没有**；用户以为没启动、再双击一次，第二下撞上单实例
+保护弹框，看起来更像卡死。
+
+这里弹一个 470x148 的小窗：写清「第几步、在干什么、大概多久」，点一下自己关，
+主界面出来后自动关。BOSS_SPLASH=0 可关。任何异常都吞掉 —— 绝不影响启动。
+
+为什么不用 tkinter：Tk 的 Tcl 解释器必须在建它的线程里销毁。放在子线程里弹窗、
+退出时由主线程收尾，实测会打 "Tcl_AsyncDelete: async handler deleted by the
+wrong thread" 并直接 abort（进程退出码 0x80000003）。Win32 窗口没这个毛病：
+窗口在哪个线程 CreateWindow，就在哪个线程 DestroyWindow。
+"""
+import ctypes
+import os
+import queue
+import threading
+import time
+from ctypes import wintypes
+
+_OFF = ("0", "off", "false", "no")
+_MAIN_HINTS = ("招聘助手", "BOSS自动打招呼", "BOSS招聘")
+
+_user32 = ctypes.windll.user32
+_gdi32 = ctypes.windll.gdi32
+_k32 = ctypes.windll.kernel32
+
+WM_DESTROY = 0x0002
+WM_CLOSE = 0x0010
+WM_TIMER = 0x0113
+WM_LBUTTONDOWN = 0x0201
+WM_CTLCOLORSTATIC = 0x0138
+WS_POPUP = 0x80000000
+WS_VISIBLE = 0x10000000
+WS_CHILD = 0x40000000
+WS_EX_TOPMOST = 0x00000008
+WS_EX_TOOLWINDOW = 0x00000080
+DT_LEFT = 0x0000
+TRANSPARENT = 1
+FW_BOLD = 700
+
+WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
+                             wintypes.WPARAM, wintypes.LPARAM)
+
+# 64 位下 WPARAM/LPARAM 是 UINT_PTR/LONG_PTR：不声明原型，ctypes 会把 lParam
+# 当 32 位 int 传，长指针直接 OverflowError（实测每条窗口消息都炸一遍）。
+_LRESULT = ctypes.c_ssize_t
+_WPARAM = ctypes.c_size_t
+_LPARAM = ctypes.c_ssize_t
+
+
+def _proto():
+    _user32.DefWindowProcW.restype = _LRESULT
+    _user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                       _WPARAM, _LPARAM]
+    _user32.CreateWindowExW.restype = wintypes.HWND
+    _user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p]
+    _user32.SendMessageW.restype = _LRESULT
+    _user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                     _WPARAM, _LPARAM]
+    _user32.SetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
+    _user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t,
+                                 wintypes.UINT, ctypes.c_void_p]
+    _user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+    _user32.GetMessageW.argtypes = [ctypes.c_void_p, wintypes.HWND,
+                                    wintypes.UINT, wintypes.UINT]
+    _user32.DispatchMessageW.argtypes = [ctypes.c_void_p]
+    _user32.SetWindowPos.argtypes = [wintypes.HWND, ctypes.c_void_p] + \
+        [ctypes.c_int] * 4 + [wintypes.UINT]
+
+
+try:
+    _proto()
+except Exception:
+    pass
+
+# EnumWindows 的 argtypes 是进程级共享的：装好的程序里 w32u/win32 也设过，
+# 用 ctypes.windll.user32 会撞上「expected WinFunctionType instance instead of
+# WinFunctionType」（同一个原型类被建了两次）。这里单独开一个 user32 句柄，
+# 只给自己的回调用，互不影响。
+WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p,
+                                 ctypes.c_void_p)
+try:
+    _u32_enum = ctypes.WinDLL("user32")
+    _u32_enum.EnumWindows.argtypes = [WNDENUMPROC, ctypes.c_void_p]
+    _u32_enum.EnumWindows.restype = ctypes.c_int
+    _u32_enum.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    _u32_enum.IsWindowVisible.restype = ctypes.c_int
+    # GetWindowTextW 不设原型：直接传 create_unicode_buffer 的数组，ctypes 自己转
+except Exception:
+    _u32_enum = None
+
+# 启动窗与主窗口同一套冷白工作区 + 浅色导航。
+_BG = (0xfb, 0xf9, 0xf7)          # BGR：#f7f9fb
+_FG = (0x20, 0x18, 0x10)          # #101820
+_SUB = (0x73, 0x66, 0x5a)          # #5a6673
+_DIM = (0xa2, 0x95, 0x8a)          # #8a95a2
+
+_CLS = "BossSplashWnd"
+_LOCK = threading.Lock()
+_WIN = {"hwnd": None, "alive": False, "brush": None, "cls_ok": False,
+        "proc": None, "sp": None, "lbl": None}
+_SRV = {"thread": None}
+_REQ = queue.Queue()
+_DBG = {"on": str(os.environ.get("BOSS_SPLASH_DEBUG", "")).strip() not in
+        ("", "0", "off", "false", "no")}
+
+
+def _dbg(text):
+    """BOSS_SPLASH_DEBUG=1 时把启动窗的时间线写 %TEMP%\\boss_splash.log。"""
+    if not _DBG["on"]:
+        return
+    try:
+        p = os.path.join(os.environ.get("TEMP") or ".", "boss_splash.log")
+        with open(p, "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (time.strftime("%H:%M:%S"), text))
+    except Exception:
+        pass
+
+
+def _rgb(t):
+    return t[2] | (t[1] << 8) | (t[0] << 16)
+
+
+def _dpi():
+    try:
+        dc = _user32.GetDC(None)
+        v = _gdi32.GetDeviceCaps(dc, 90)          # LOGPIXELSY
+        _user32.ReleaseDC(None, dc)
+        return int(v) if v else 96
+    except Exception:
+        return 96
+
+
+def _ver_line(appdir):
+    try:
+        import io
+        import json
+        d = json.load(io.open(os.path.join(appdir, "版本.json"),
+                              encoding="utf-8"))
+        v = str(d.get("version") or "")
+        s = str(d.get("patch_stamp") or "")
+        if v:
+            return "版本 %s%s" % (v, (" · 补丁戳 " + s) if s else "")
+    except Exception:
+        pass
+    return ""
+
+
+def _titles():
+    """可见顶层窗口标题（自带一份，不依赖 rpa_replica.win32）。"""
+    out = []
+    u = _u32_enum
+    if u is None:
+        return out
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+
+        def cb(hwnd, _lp):
+            try:
+                if u.IsWindowVisible(hwnd) and u.GetWindowTextW(hwnd, buf, 512):
+                    out.append(buf.value)
+            except Exception as exc:
+                _dbg("titles: cb 异常 %r" % (exc,))
+            return True
+
+        r = u.EnumWindows(WNDENUMPROC(cb), None)
+        if not out:
+            _dbg("titles: EnumWindows 返回 %r，0 个可见窗口" % (r,))
+    except Exception as exc:
+        _dbg("titles 异常：%r" % (exc,))
+    return out
+
+
+class Splash(object):
+    def __init__(self):
+        self.q = queue.Queue()
+        self.alive = False
+
+    def step(self, text):
+        try:
+            self.q.put_nowait(text)
+        except Exception:
+            pass
+
+    def done(self):
+        try:
+            self.q.put_nowait(None)
+        except Exception:
+            pass
+
+
+def _wndproc(hwnd, msg, wp, lp):
+    try:
+        if msg == WM_TIMER:
+            sp = _WIN.get("sp")
+            if sp is not None:
+                while True:
+                    try:
+                        m = sp.q.get_nowait()
+                    except queue.Empty:
+                        break
+                    except Exception:
+                        break
+                    if m is None:
+                        _dbg("timer: got None -> DestroyWindow")
+                        _user32.DestroyWindow(hwnd)
+                        return 0
+                    try:
+                        _user32.SetWindowTextW(_WIN.get("lbl") or hwnd, m)
+                    except Exception:
+                        pass
+            return 0
+        if msg in (WM_LBUTTONDOWN, WM_CLOSE):
+            _user32.DestroyWindow(hwnd)
+            return 0
+        if msg == WM_CTLCOLORSTATIC:
+            try:
+                _gdi32.SetBkMode(wintypes.HDC(int(lp)), TRANSPARENT)
+                _gdi32.SetTextColor(wintypes.HDC(int(lp)), _rgb(_SUB))
+            except Exception:
+                pass
+            return int(_WIN.get("brush") or 0)
+        if msg == WM_DESTROY:
+            _dbg("WM_DESTROY")
+            _WIN["alive"] = False
+            _WIN["hwnd"] = None
+            try:
+                _user32.KillTimer(hwnd, 1)
+            except Exception:
+                pass
+            try:
+                _user32.PostQuitMessage(0)
+            except Exception:
+                pass
+            return 0
+    except Exception:
+        pass
+    return _user32.DefWindowProcW(hwnd, msg, wp, lp)
+
+
+def _register():
+    if _WIN.get("cls_ok"):
+        return True
+    try:
+        _WIN["proc"] = WNDPROC(_wndproc)        # 必须留住引用，否则被 GC 掉
+        brush = _gdi32.CreateSolidBrush(_rgb(_BG))
+        _WIN["brush"] = brush
+
+        class WNDCLASS(ctypes.Structure):
+            _fields_ = [("style", wintypes.UINT),
+                        ("lpfnWndProc", WNDPROC),
+                        ("cbClsExtra", ctypes.c_int),
+                        ("cbWndExtra", ctypes.c_int),
+                        ("hInstance", wintypes.HINSTANCE),
+                        ("hIcon", wintypes.HICON),
+                        ("hCursor", wintypes.HANDLE),
+                        ("hbrBackground", wintypes.HBRUSH),
+                        ("lpszMenuName", wintypes.LPCWSTR),
+                        ("lpszClassName", wintypes.LPCWSTR)]
+
+        wc = WNDCLASS()
+        wc.lpfnWndProc = _WIN["proc"]
+        wc.hInstance = _k32.GetModuleHandleW(None)
+        wc.hCursor = _user32.LoadCursorW(None, ctypes.c_void_p(32512))
+        wc.hbrBackground = brush
+        wc.lpszClassName = _CLS
+        _user32.RegisterClassW(ctypes.byref(wc))
+        _WIN["cls_ok"] = True
+        return True
+    except Exception:
+        return False
+
+
+def _mkfont(pt, dpi, bold=False):
+    try:
+        h = -int(round(pt * dpi / 72.0))
+        return _gdi32.CreateFontW(h, 0, 0, 0, FW_BOLD if bold else 400, 0, 0, 0,
+                                  1, 0, 0, 0, 0, "Microsoft YaHei UI")
+    except Exception:
+        return None
+
+
+def _run_one(sp, first, ver):
+    dpi = _dpi()
+    k = dpi / 96.0
+
+    def px(v):
+        return int(round(v * k))
+
+    w, h = px(470), px(158)
+    sw = _user32.GetSystemMetrics(0)
+    sh = _user32.GetSystemMetrics(1)
+    x = max(0, (sw - w) // 2)
+    y = max(0, int(sh * 0.58))
+    hwnd = _user32.CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW, _CLS, "BOSS 正在启动",
+        WS_POPUP | WS_VISIBLE, x, y, w, h, None, None,
+        _k32.GetModuleHandleW(None), None)
+    if not hwnd:
+        return
+    _WIN["hwnd"] = hwnd
+    _WIN["sp"] = sp
+    _WIN["alive"] = True
+    sp.alive = True
+    ft = _mkfont(11, dpi, bold=True)
+    fs = _mkfont(9, dpi)
+    fh = _mkfont(8, dpi)
+    try:
+        t1 = _user32.CreateWindowExW(0, "STATIC", "BOSS招聘助手 正在启动…",
+                                     WS_CHILD | WS_VISIBLE | DT_LEFT,
+                                     px(16), px(12), px(438), px(24), hwnd,
+                                     None, _k32.GetModuleHandleW(None), None)
+        _user32.SendMessageW(t1, 0x0030, ft, 1)        # WM_SETFONT
+        y2 = px(38)
+        if ver:
+            _user32.CreateWindowExW(0, "STATIC", ver,
+                                    WS_CHILD | WS_VISIBLE, px(16), y2,
+                                    px(438), px(18), hwnd, None,
+                                    _k32.GetModuleHandleW(None), None)
+            y2 = px(60)
+        lbl = _user32.CreateWindowExW(0, "STATIC", first,
+                                      WS_CHILD | WS_VISIBLE, px(16), y2,
+                                      px(438), px(44), hwnd, None,
+                                      _k32.GetModuleHandleW(None), None)
+        _user32.SendMessageW(lbl, 0x0030, fs, 1)
+        _WIN["lbl"] = lbl
+        t4 = _user32.CreateWindowExW(0, "STATIC",
+                                     "这个窗会自己消失；点一下也可以关掉。",
+                                     WS_CHILD | WS_VISIBLE, px(16), px(118),
+                                     px(438), px(18), hwnd, None,
+                                     _k32.GetModuleHandleW(None), None)
+        _user32.SendMessageW(t4, 0x0030, fh, 1)
+        try:
+            _user32.SetWindowPos(hwnd, ctypes.c_void_p(-1), x, y, w, h, 0x0040)
+        except Exception:
+            pass
+        _user32.SetTimer(hwnd, 1, 150, None)
+        msg = wintypes.MSG()
+        while _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            _user32.TranslateMessage(ctypes.byref(msg))
+            _user32.DispatchMessageW(ctypes.byref(msg))
+    except Exception:
+        pass
+    finally:
+        sp.alive = False
+        _WIN["alive"] = False
+        _WIN["lbl"] = None
+        _WIN["sp"] = None
+        for f in (ft, fs, fh):
+            try:
+                if f:
+                    _gdi32.DeleteObject(f)
+            except Exception:
+                pass
+
+
+def _server():
+    while True:
+        try:
+            req = _REQ.get()
+        except Exception:
+            return
+        if req is None:
+            return
+        sp, first, ver = req
+        try:
+            _run_one(sp, first, ver)
+        except Exception:
+            pass
+
+
+def _ensure_server():
+    with _LOCK:
+        th = _SRV.get("thread")
+        if th is None or not th.is_alive():
+            th = threading.Thread(target=_server, name="splash", daemon=True)
+            th.start()
+            _SRV["thread"] = th
+
+
+def _watch(sp, timeout):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        time.sleep(0.7)
+        if not sp.alive:
+            _dbg("watch: sp.alive False -> 退出")
+            return
+        try:
+            ts = _titles()
+            hit = [t for t in ts if any(k in t for k in _MAIN_HINTS)]
+            _dbg("watch: %d 个窗口, 命中=%r" % (len(ts), hit[:2]))
+            if hit:
+                time.sleep(0.3)          # 让主界面先画出来
+                sp.done()
+                _dbg("watch: 已 post done")
+                return
+        except Exception as exc:
+            _dbg("watch 异常：%s" % exc)
+    sp.done()
+
+
+def show(appdir, first="第 1 步 / 3：检查更新（最多 60 秒，别重复双击）",
+         timeout=300.0):
+    sp = Splash()
+    if str(os.environ.get("BOSS_SPLASH", "1")).strip().lower() in _OFF:
+        return sp
+    try:
+        if not _register():
+            return sp
+        _ensure_server()
+        _REQ.put((sp, first, _ver_line(appdir)))
+        threading.Thread(target=_watch, args=(sp, timeout),
+                         name="splash-watch", daemon=True).start()
+    except Exception:
+        pass
+    return sp

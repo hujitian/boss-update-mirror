@@ -1,0 +1,250 @@
+# -*- coding: utf-8 -*-
+"""toollaunch.py —— 把自建工具窗挂进主程序左侧导航栏（2026-11-22）。
+
+用户原话：「你这个符合度排名为什么不跟那个本来的程序做在一起？」
+「对啊，你就是不能做到一个程序里面吗？」
+
+主程序是字节码，往它的页面里塞东西动不了；但 uikit 已经证明
+BossGreetApp._sync_nav / app.nava（左侧导航栏）可以 monkey-patch。
+这里做的是：每次 _sync_nav 重建导航行之后，在导航栏底部追加一个「工具」区：
+
+    ─────────────
+    工具
+    › 符合度排名
+    › 招呼总览
+    › 城市筛选
+
+点击行为：对应窗口已经开着 → 前置聚焦（不再开第二份）；没开 → 用同一个
+pythonw 起独立进程。工具窗是独立进程而不是主窗内的 Toplevel，是故意的：
+跑批硬闸（batchguard）会杀 boot 主窗占单实例锁，同进程的工具窗会陪葬；
+独立进程在跑批期间照常能看数据。
+
+挂载点：包 ui_theme.apply（和 uikit 同一个口子），restyle 跑完、类已定义
+之后再包 _sync_nav，主程序零字节改动。
+"""
+import ctypes
+import os
+import subprocess
+import sys
+import tkinter as tk
+
+FONT = "Microsoft YaHei UI"
+# 与主窗口浅色导航保持一致，工具区不再像一块独立的旧深色菜单。
+NAV_BG = "#f7f9fb"
+NAV_HOVER = "#eef3f8"
+NAV_TEXT = "#334155"
+NAV_ICON = "#64748b"
+LINE = "#dfe5eb"
+
+SW_RESTORE = 9
+_NO_WIN = 0x08000000
+
+TOOLS = (
+    ("招呼看板", "招呼看板.pyw"),
+    ("符合度排名", "符合度排名.pyw"),
+    ("关键词命中排名", "关键词命中排名.pyw"),
+    ("招呼总览", "招呼总览.pyw"),
+    ("城市筛选", "城市筛选.pyw"),
+)
+
+
+def _appdir():
+    return os.environ.get("BOSS_APPDIR") or os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__)))
+
+
+# ---------------------------------------------------------------- 窗口操作
+def _enum_windows():
+    out = []
+    try:
+        from rpa_replica import w32u
+    except Exception:
+        from . import w32u
+    u32 = w32u.u32()
+
+    @w32u.WNDENUMPROC
+    def _cb(hwnd, _lp):
+        if not u32.IsWindowVisible(hwnd):
+            return True
+        n = u32.GetWindowTextLengthW(hwnd)
+        if n <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(n + 1)
+        u32.GetWindowTextW(hwnd, buf, n + 1)
+        pid = ctypes.c_ulong(0)
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        out.append((hwnd, buf.value or "", int(pid.value)))
+        return True
+
+    try:
+        w32u.enum(_cb)
+    except Exception:
+        pass
+    return out
+
+
+def find_tool_window(title):
+    """按标题片段找工具窗（只认可见的顶层窗）。返回 hwnd 或 0。"""
+    for hwnd, text, _pid in _enum_windows():
+        if title in text and "确认" not in text:
+            return hwnd
+    return 0
+
+
+def force_front(hwnd):
+    """把窗口带到前台（SetForegroundWindow 单独调会被系统拦）。"""
+    u = ctypes.windll.user32
+    try:
+        if u.IsIconic(hwnd):
+            u.ShowWindow(hwnd, SW_RESTORE)
+        fg = u.GetForegroundWindow()
+        pid = ctypes.c_ulong(0)
+        tid_fg = u.GetWindowThreadProcessId(fg, ctypes.byref(pid)) if fg else 0
+        tid_me = u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if fg and fg != hwnd and tid_fg and tid_me:
+            u.AttachThreadInput(tid_me, tid_fg, True)
+        try:
+            u.SetForegroundWindow(hwnd)
+            u.BringWindowToTop(hwnd)
+        finally:
+            if fg and fg != hwnd and tid_fg and tid_me:
+                u.AttachThreadInput(tid_me, tid_fg, False)
+    except Exception:
+        pass
+
+
+def open_tool(pyw, title, log=print):
+    """开对应工具窗；已经开着就前置，别开第二份。"""
+    hwnd = find_tool_window(title)
+    if hwnd:
+        force_front(hwnd)
+        log("[工具] %s 已开着，直接前置" % title)
+        return
+    here = _appdir()
+    exe = sys.executable or ""
+    pyw_exe = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    if not os.path.isfile(pyw_exe):
+        pyw_exe = exe
+    try:
+        subprocess.Popen([pyw_exe, os.path.join(here, pyw)], cwd=here,
+                         close_fds=True, creationflags=_NO_WIN)
+        log("[工具] 已启动 %s" % pyw)
+    except Exception as exc:
+        log("[工具] %s 启动失败：%s" % (title, exc))
+
+
+# ---------------------------------------------------------------- 导航行
+def _add_rows(app, log=print):
+    """在导航栏底部追加「工具」区。_sync_nav 每次重建行后都会调到这里。
+
+    _sync_nav 会被调多次（构建早期行还没建、每次切页…），块的位置会乱。
+    所以这里每次先把旧的整块拆掉，再在容器末尾重建 —— 保证永远只有一份、
+    永远垫在主程序自己的行下面。
+    """
+    rail = getattr(app, "nava", None)
+    if rail is None:
+        return
+    # 行的真正容器：优先用主程序自己的行的 master（万一 rail 只是外框）
+    master = rail
+    for _t, row in (getattr(app, "nava_rows", None) or {}).items():
+        try:
+            master = row.master
+        except Exception:
+            pass
+        break
+    # 拆旧块
+    for w in list(master.winfo_children()):
+        if getattr(w, "_toollaunch_w", False):
+            try:
+                w.destroy()
+            except Exception:
+                pass
+
+    k = 1.0
+    try:
+        k = max(float(getattr(app, "scale", 1.0) or 1.0), 1.0)
+    except Exception:
+        pass
+
+    sep = tk.Frame(master, bg=LINE, height=1)
+    sep.pack(fill="x", padx=_px(k, 10), pady=(_px(k, 12), _px(k, 8)))
+    cap = tk.Label(master, text="工 具", bg=NAV_BG, fg=NAV_ICON,
+                   font=(FONT, int(9 * k), "bold"), anchor="w")
+    cap.pack(fill="x", padx=_px(k, 16), pady=(0, _px(k, 2)))
+    for title, pyw in TOOLS:
+        row = tk.Frame(master, bg=NAV_BG, cursor="hand2")
+        row.pack(fill="x")
+        arrow = tk.Label(row, text="›", bg=NAV_BG, fg=NAV_ICON,
+                         font=(FONT, int(12 * k)))
+        arrow.pack(side="left", padx=(_px(k, 18), 0))
+        lbl = tk.Label(row, text=title, bg=NAV_BG, fg=NAV_TEXT,
+                       font=(FONT, int(11 * k)), padx=_px(k, 8),
+                       pady=_px(k, 8))
+        lbl.pack(side="left")
+        for w in (sep, cap, row, arrow, lbl):
+            w._toollaunch_w = True
+        ws = (row, arrow, lbl)
+        for w in ws:
+            w.bind("<Button-1>", lambda _e, p=pyw, t=title: open_tool(p, t, log=log))
+        for w in ws:
+            w.bind("<Enter>", lambda _e, ws=ws: _hover(ws, True))
+            w.bind("<Leave>", lambda _e, ws=ws: _hover(ws, False))
+
+
+def _px(k, base):
+    return max(1, int(round(base * max(1.0, float(k or 1.0)))))
+
+
+def _hover(ws, on):
+    bg = NAV_HOVER if on else NAV_BG
+    for w in ws:
+        try:
+            w.configure(bg=bg)
+        except Exception:
+            pass
+
+
+def _patch_tools(log=print):
+    """包 BossGreetApp._sync_nav：每次导航重建行后追加工具区。幂等。"""
+    mod = sys.modules.get("__main__")
+    cls = getattr(mod, "BossGreetApp", None) if mod is not None else None
+    if cls is None or getattr(cls, "_toollaunch_nav", False):
+        return
+    orig = getattr(cls, "_sync_nav", None)
+    if orig is None:
+        log("[工具] 没找到 _sync_nav（版本对不上？），导航不挂工具行")
+        return
+
+    def sync_nav(self, *a, **k):
+        out = orig(self, *a, **k)
+        try:
+            _add_rows(self, log=log)
+        except Exception as exc:
+            log("[工具] 工具行追加失败（不影响主程序）：%s" % exc)
+        return out
+
+    cls._sync_nav = sync_nav
+    cls._toollaunch_nav = True
+    log("[工具] 导航栏工具行已挂：符合度排名 / 关键词命中排名 / 招呼总览 / 城市筛选")
+
+
+def install(log=print):
+    """挂在 ui_theme.apply 后面（和 uikit 同一个口子）。幂等。"""
+    from rpa_replica import ui_theme
+
+    if getattr(ui_theme, "_toollaunch_wrapped", False):
+        return False
+    orig = ui_theme.apply
+
+    def apply2(root, scale=1.0, *a, **k):
+        out = orig(root, scale, *a, **k)
+        try:
+            _patch_tools(log=log)
+        except Exception as exc:
+            log("[工具] 挂载失败（不影响主程序）：%s" % exc)
+        return out
+
+    ui_theme.apply = apply2
+    ui_theme._toollaunch_wrapped = True
+    log("[工具] toollaunch 已挂到 ui_theme.apply")
+    return True

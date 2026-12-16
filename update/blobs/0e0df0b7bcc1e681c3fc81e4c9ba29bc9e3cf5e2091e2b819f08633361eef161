@@ -1,0 +1,361 @@
+# -*- coding: utf-8 -*-
+"""pooldry.py —— 池子见底：先降活跃度一档，再降一档，最后薪资改「不限」。
+
+用户原话（12-01 10:0x）
+    「你看要是池子搜干净了也可以这样去，就是放宽活跃时间，可以往下放宽一个，
+      另外就是实在放宽没办法的话就是最后可以放宽薪资，你看看怎么实现这个」
+
+为什么加
+--------
+`scrollgate` + 字节码的 `_list_exhausted` 语义是「列表滚到底 → 本岗位收工」。
+`bigbatch` 已经会在到底时换页签/F5 再搜一轮，但**条件一点没松**：如果这一岗
+的人确实被「3日内活跃 / 10-20K」筛干净了，刷新多少遍都是同一批人。
+`relax` 有临时放宽，但它的第 1 档是「活跃度 +1 且薪资→不限」一起放；
+`gainstop` 只在「连续 120 人 / 12 分钟零放行」时才叫它 —— 列表直接到底的
+情况根本走不到。
+
+本补丁补的就是这个缺口：**只要这一岗列表到底、目标还没打够、用户没停**，
+就按用户说的顺序一档一档松，每放一档都重搜一次（2026-12-10 改成走完整条
+活跃度梯子，不再只放两格）：
+
+    活跃度：刚刚活跃 → 今日活跃 → 3日内活跃 → 本周活跃 → 本月活跃
+            （每档只挪一格，封顶 BOSS_RELAX_ACTIVE_MAX，默认本月活跃）
+    薪资：活跃度放到头之后，才把薪资待遇改成「不限」
+    其余筛选行：薪资也不限之后，再逐行放「学历要求→经验要求→求职状态→
+                跳槽频率→是否与同事交换简历→近期没有看过」到「不限」
+                （性别/专业/院校不动；BOSS_POOLDRY_EXTRA=0 可关，
+                 BOSS_POOLDRY_EXTRA_DIMS 可改名单）
+
+    例如现在 3日内活跃 + 10-20K：
+      第 1 档 本周活跃 → 搜
+      第 2 档 本月活跃 → 搜
+      第 3 档 薪资 → 不限 → 搜
+    活跃度本来就是「不限」的岗位：直接从薪资那一档开始。
+
+全部只活在这次批次、只在这个岗位：放宽后的 spec 只在 `_resolve_filter_spec`
+这一次的返回值里，`config.json` / `post_profiles` 一个字节不改；
+批次结束 `relax` 会按默认方案把筛选点回去（换岗则不点，避免串岗）。
+
+边界
+----
+* 只在 `_list_exhausted=True` 且 `post_stop_reason` 为空时触发；
+* 用户停止 / dry-run / `_gs_state.stop` → 不碰；
+* 每档都要真换成一批人才算数；改不动（已到顶 / 已是不限）就跳下一档；
+* 三档试完还打不够，按列表到底收工，本批结果照实报差；
+* 词表、`keywords_must`、阈值、判定口径、点击节奏、每岗目标次数 —— 全不碰；
+* 和 `bigbatch` 叠加：bigbatch 先刷新再搜，pooldry 在它之后才放宽；
+* 和 `relax` 叠加：复用 relax 的 `build_staged` / `_rl_apply_spec` / 增量切档。
+
+开关 / 回滚
+-----------
+`BOSS_POOLDRY=0` 关掉；`BOSS_POOLDRY_STAGES` 改最多几档（默认 9：整条活跃度梯子 + 薪资 1 档）；
+`BOSS_POOLDRY_MAX_MIN` 单岗放宽预算（默认 20 分钟，0=不限）。
+回滚：从 `bootstrap.PATCHES` 删 `"pooldry"`（文件留着）；
+`bootstrap.py` 改动前原件 `bootstrap.py.bak_20261201_pooldry`。
+"""
+import os
+import time
+
+APP_DIR = os.environ.get("BOSS_APPDIR") or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))
+
+
+def _env_int(name, default):
+    try:
+        v = int(str(os.environ.get(name, "")).strip())
+        return v if v >= 0 else default
+    except Exception:
+        return default
+
+
+def _on():
+    return str(os.environ.get("BOSS_POOLDRY", "1")).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _stages():
+    # 2026-12-10：活跃度按真实阶梯一格格放（刚刚→今日→3日内→本周→本月），
+    # 放到头再放薪资，档位上限要覆盖整条梯子（最多 5 格 + 薪资 1 档）。
+    return _env_int("BOSS_POOLDRY_STAGES", 9)
+
+
+def _max_min():
+    return _env_int("BOSS_POOLDRY_MAX_MIN", 20)
+
+
+def _say(log, level, fmt, *args):
+    try:
+        from . import boss_greet
+        glog = getattr(boss_greet, "log", None)
+        if glog is not None:
+            getattr(glog, level)(fmt, *args)
+            return
+    except Exception:
+        pass
+    try:
+        log((fmt % args) if args else fmt)
+    except Exception:
+        pass
+
+
+def _stopped(runner):
+    try:
+        s = getattr(runner, "summary", None)
+        if s is not None and getattr(s, "aborted", False):
+            return True
+    except Exception:
+        pass
+    try:
+        gs = getattr(runner, "_gs_state", None)
+        if isinstance(gs, dict) and gs.get("stop"):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _post_name(post):
+    if post is None:
+        return ""
+    if isinstance(post, str):
+        return post.strip()
+    return str(getattr(post, "post_name", "") or "").strip()
+
+
+def _state(runner, pname):
+    st = getattr(runner, "_pd_state", None)
+    if not isinstance(st, dict) or st.get("post") != pname:
+        st = {"post": pname, "stage": 0, "spec": None, "t0": time.time()}
+        runner._pd_state = st
+    return st
+
+
+def make_paged_wrapper(orig, log=print, stages=None, max_min=None):
+    """包 `_greet_paged`（装在 bigbatch 外面）：列表到底还没打够就分档放宽再搜。"""
+    stages_fixed = stages
+    max_min_fixed = max_min
+
+    def _greet_paged_pool(self, post, target, *a, **k):
+        # 2026-12-17 stopctl：未显式固定时每次调用现读 env，设置即时生效。
+        stages = _stages() if stages_fixed is None else stages_fixed
+        max_min = _max_min() if max_min_fixed is None else max_min_fixed
+        pname = _post_name(post) or "（当前岗）"
+        done = getattr(self, "_pd_done", None)
+        if not isinstance(done, set):
+            done = set()
+            try:
+                self._pd_done = done
+            except Exception:
+                pass
+        if pname in done:
+            _say(log, "info",
+                 "[放宽再搜] 岗位「%s」本批已确认到底（放宽阶梯/词表都用尽），"
+                 "不再重进 —— 直接跳过", pname)
+            return 0
+        total = int(orig(self, post, target, *a, **k) or 0)
+        if not _on() or stages <= 0:
+            return total
+        try:
+            tgt = int(target)
+        except Exception:
+            tgt = 0
+
+        def _need_more():
+            if tgt and total >= tgt:
+                return False
+            if getattr(self, "dry_run", False):
+                return False
+            if _stopped(self):
+                return False
+            if str(getattr(self, "_post_stop_reason", "") or ""):
+                return False
+            if not getattr(self, "_list_exhausted", False):
+                return False
+            if max_min and st["t0"] and (time.time() - st["t0"]) >= max_min * 60:
+                done.add(pname)
+                _say(log, "warning",
+                     "[放宽再搜] 岗位「%s」放宽预算 %d 分钟已到 —— 按列表到底收工"
+                     "（本岗 %d/%d；本批不再重进）", pname, max_min, total, tgt or -1)
+                return False
+            return True
+
+        st = _state(self, pname)
+        while st["stage"] < stages:
+            if not _need_more():
+                break
+            try:
+                get_spec = getattr(self, "_rl_get_spec", None)
+                apply_spec = getattr(self, "_rl_apply_spec", None)
+                if not callable(get_spec) or not callable(apply_spec):
+                    _say(log, "warning", "[放宽再搜] relax 补丁没装，放不了 "
+                                         "（只能刷新重搜）")
+                    done.add(pname)
+                    break
+                base = st["spec"]
+                if not isinstance(base, dict) or not base:
+                    base, _src = get_spec(post)
+                if not isinstance(base, dict) or not base:
+                    _say(log, "info", "[放宽再搜] 岗位「%s」没有筛选方案，"
+                                      "放不了（只能靠刷新）", pname)
+                    done.add(pname)
+                    break
+                from . import relax
+                if not st.get("base0"):
+                    # 阶梯只在「原始方案」上算一次，之后每轮只多走一格；
+                    # 拿不断变化的 base 重算会一口气跳好几档（实测过的坑）。
+                    st["base0"] = base
+                    try:
+                        st["total"] = len(relax.ladder_ops(base))
+                    except Exception:
+                        st["total"] = stages
+                new, notes = relax.build_level(st["base0"], st["stage"] + 1)
+                step_kind = ""
+                for _sec in (new or {}):
+                    if (new.get(_sec) or []) != (base.get(_sec) or []):
+                        step_kind = _sec
+                        break
+            except Exception as exc:
+                _say(log, "info", "[放宽再搜] 准备放宽失败（按到底收工）：%s", exc)
+                done.add(pname)
+                break
+            if not new:
+                _say(log, "info",
+                     "[放宽再搜] 岗位「%s」整条阶梯都放完了（活跃度到「%s」、薪资不限、"
+                     "其余筛选行也放了）—— 仍打不够的话，下一个闸门是关键词门槛"
+                     "（keywords_must / min_hits，程序不擅自降）",
+                     pname, relax._live_cap())
+                if _need_more():
+                    done.add(pname)
+                break
+            # 上一档没点上时基准没变，下一档会算出「和上次一模一样」的改动；
+            # 再点一遍没有意义，直接跳过（避免同一档反复重试）。
+            if new in (st.get("failed") or []):
+                _say(log, "info",
+                     "[放宽再搜] 岗位「%s」第 %d 档和上次没点上的改动一样，跳过",
+                     pname, st["stage"] + 1)
+                st["stage"] += 1
+                st["spec"] = base
+                continue
+
+            nxt = st["stage"] + 1
+            left = max(1, tgt - total) if tgt else int(target)
+            _say(log, "warning",
+                 "[放宽再搜] 岗位「%s」列表到底，只打成 %d/%d —— 第 %d/%d 档"
+                 "临时放宽（%s）：%s（还剩 %d 个，只这一次，配置不改）",
+                 pname, total, tgt or -1, nxt, st.get("total", stages),
+                 step_kind, notes, left)
+            try:
+                ok = bool(apply_spec(post, base, new,
+                                     lambda lv, fmt, *aa: _say(log, lv, fmt, *aa)))
+            except Exception as exc:
+                if type(exc).__name__ == "Aborted":
+                    raise
+                _say(log, "warning", "[放宽再搜] 第 %d 档点筛选失败：%s", nxt, exc)
+                ok = False
+            if not ok:
+                _say(log, "warning",
+                     "[放宽再搜] 第 %d 档没点上（%s）—— 往下一档", nxt, notes)
+                st.setdefault("failed", []).append(new)
+                st["stage"] = nxt
+                st["spec"] = base
+                continue
+
+            st["stage"] = nxt
+            st["spec"] = new
+            try:
+                self._list_exhausted = False
+            except Exception:
+                pass
+            if _stopped(self):
+                break
+            try:
+                add = int(orig(self, post, left, *a, **k) or 0)
+            except Exception as exc:
+                if type(exc).__name__ == "Aborted":
+                    raise
+                _say(log, "warning", "[放宽再搜] 第 %d 档重搜出错（按已打收工）：%s",
+                     nxt, exc)
+                break
+            total += add
+            if add > 0:
+                _say(log, "info",
+                     "[放宽再搜] 岗位「%s」第 %d 档生效：+%d，累计 %d/%d",
+                     pname, nxt, add, total, tgt or -1)
+                # 打够了，或者列表没到底（说明这档还有得挖）→ 不再往下放
+                if (tgt and total >= tgt) or not getattr(self, "_list_exhausted", False):
+                    break
+            else:
+                _say(log, "info",
+                     "[放宽再搜] 岗位「%s」第 %d 档换出来还是 0 个新人 —— 看下一档",
+                     pname, nxt)
+        else:
+            if _need_more():
+                done.add(pname)
+                _say(log, "warning",
+                     "[放宽再搜] 岗位「%s」%d 档全放完仍没打够（%d/%d）—— "
+                     "按列表到底收工，本批不再重进，结果照实报差",
+                     pname, stages, total, tgt or -1)
+        return total
+
+    _greet_paged_pool.__name__ = "_greet_paged"
+    _greet_paged_pool.__doc__ = getattr(orig, "__doc__", None)
+    _greet_paged_pool._pooldry = True
+    return _greet_paged_pool
+
+
+def _wrap_run_all(cls, log=print):
+    """每批开跑清空「本批已枯竭岗位」集合，跨批不锁。"""
+    orig = getattr(cls, "_run_all", None)
+    if orig is None or getattr(orig, "_pooldry_runall", False):
+        return False
+
+    def run_all_pooldry(self, *a, **k):
+        try:
+            self._pd_done = set()
+        except Exception:
+            pass
+        return orig(self, *a, **k)
+
+    run_all_pooldry.__name__ = "_run_all"
+    run_all_pooldry.__doc__ = getattr(orig, "__doc__", None)
+    run_all_pooldry._pooldry_runall = True
+    cls._run_all = run_all_pooldry
+    return True
+
+
+def wrap_runner(cls, log=print, stages=None, max_min=None):
+    if getattr(cls, "_pooldry_paged", False):
+        return True
+    orig = getattr(cls, "_greet_paged", None)
+    if not callable(orig):
+        return False
+    setattr(cls, "_greet_paged", make_paged_wrapper(orig, log=log, stages=stages,
+                                                    max_min=max_min))
+    cls._pooldry_paged = True
+    return True
+
+
+def install(log=print):
+    # 2026-12-17 stopctl：即使启动时 BOSS_POOLDRY=0 也装上（包装器每次调用
+    # 现读 _on()/stages），设置界面从关闭改回开启时立即生效，不必重启。
+    if not _on():
+        log("[放宽再搜] BOSS_POOLDRY=0，当前关闭；包装器仍装上，设置开启后即时生效")
+    try:
+        from . import boss_greet
+    except Exception as exc:
+        log("[放宽再搜] 拿不到 boss_greet（不装）：%s" % exc)
+        return False
+    cls = getattr(boss_greet, "GreetRunner", None)
+    if cls is None:
+        log("[放宽再搜] 找不到 GreetRunner（版本对不上？）")
+        return False
+    ok = wrap_runner(cls, log=log)
+    try:
+        _wrap_run_all(cls, log=log)
+    except Exception as exc:
+        _say(log, "info", "[放宽再搜] 包 _run_all 失败（不影响放宽）：%s", exc)
+    if ok:
+        log("[放宽再搜] 已装：列表到底还没打够 → 活跃度 +1 → 再 +1 → 薪资不限，"
+            "每档重搜一次（≤%d 档；只这一次、配置不改；BOSS_POOLDRY=0 可关）"
+            % _stages())
+    return ok

@@ -1,0 +1,654 @@
+# -*- coding: utf-8 -*-
+"""postpopup.py —— 岗位下拉「点了不展开」的硬兜底（2026-11-25）。
+
+用户原话：「这个岗位条件设置只有这一个岗位啊，我尝试读取了也只有这一个，
+帮我先代码修复一下」（截图：岗位设置页 ① 岗位，框里只有
+「激光工程师（生产部） _ 深圳 10-13K」，下面写着「作为默认方案…」）。
+
+launcher.log 已经有 postpick 留下的实测证据（2026-11-25 09:0x）：
+
+    [选岗位] 点下拉：state=normal values=23 框里='激光工程师（生产部） _ 深圳 10-13K'
+    [选岗位] 弹层：mapped=0 geometry=200x200+0+0 行数=-1      ← 连点 8 次都一样
+
+结论先摆清楚，免得再走弯路：
+
+· 候选人不是 1 个，是 **23 个**（config.json 的 greet.post_names 16 条 +
+  方案表里的键）。名单一个字都没丢，`读取岗位` 也不该救这个 —— 它本来就不缺。
+· 下拉框 state=normal，没被 disable，候选也真的填进去了。
+· 真正坏的是 ttk 那层弹层：`PopdownWindow` 建出来了，但 `winfo ismapped` 是 0，
+  几何还是没摆过的默认 200x200+0+0。也就是「点了，Tk 也收到了，弹层就是不出现」。
+  这台机器 96→144 DPI、tk scaling 2.0，章节钮也出过同类毛病（fpui 就是为那个写的
+  兜底），大概率同一个根。
+
+所以这里不猜 ttk，两层一起上：
+
+① 根因那一条在 `uikit.py:597` 已经修掉了（字体族名要大括号），ttk 自己的弹层
+   现在能正常 Post / map —— 修完之后点下拉就是原生的那个列表。
+② 真兜底还留着：点完 260ms 回头问一次 `PopdownWindow` 是否 ismapped。还是没上屏，
+   就先看有没有别的窗赖着 grab（占着 grab 时 ttk Post 也会中途死），再不行就自己
+   弹一个列表（可搜索、✓ 标已存方案、单击/回车选中），选中后
+   `var_fp_post.set(名字)` 再调原生 `_fp_load_post()` —— 和从下拉里选走同一条
+   载入链路。11:2x 那次「本地列表弹不出来：expected integer but got "YaHei"」
+   也是同一条字体规则打到了我们的 tk.Listbox，修掉之后一起好了；这里再补一层
+   最简版弹窗，就算以后又有谁往 option DB 里塞非法字体，列表也照样能出来。
+
+红线照旧：只读 config、只调 GUI 自己的载入函数，不碰客户端、不写 config、
+不发任何数据出去；不抢跑批的点击（弹窗只由真人点了才开）。
+"""
+import sys
+import traceback
+import tkinter as tk
+from tkinter import ttk
+
+STATE = {"open": 0, "fallback": 0, "ro": 0, "warned": 0, "win": None}
+
+# 2026-11-27：用户实测「岗位下拉列表鼠标滑轮不生效」。
+# ttk 的 ComboBox 弹层里是一个 Tk Listbox（路径 ...PopdownWindow.f.l），
+# Tk 8.6 在 Windows 上没有给 Listbox 类绑 <MouseWheel>；我们自己补上。
+# 绑在 Listbox 类上：ttk 弹层、postpick「选岗位…」、postpopup 本地列表
+# 全都是 Listbox，一处接管全部生效。
+WHEEL_STEP = 3
+_WHEEL_TK = None
+
+
+def _wheel_units(e):
+    """把 Windows 的 delta=±120 / X11 的 Button-4/5 统一成「行数」。"""
+    d = getattr(e, "delta", 0) or 0
+    if d:
+        n = int(d / 120)
+        if n == 0:
+            n = 1 if d > 0 else -1
+        return -n * WHEEL_STEP
+    num = getattr(e, "num", 0) or 0
+    if num == 4:
+        return -WHEEL_STEP
+    if num == 5:
+        return WHEEL_STEP
+    return 0
+
+
+def _on_listbox_wheel(e):
+    """类绑定派发时 e.widget 可能是字符串路径（Tk 3.10 实测），
+    所以统一按 Tcl 路径滚，不走控件方法。"""
+    w = getattr(e, "widget", None)
+    path = w if isinstance(w, str) else str(w or "")
+    u = _wheel_units(e)
+    if path and u and _WHEEL_TK is not None:
+        try:
+            _WHEEL_TK.call(path, "yview", "scroll", u, "units")
+        except Exception:
+            pass
+    return "break"
+
+
+def _scroll_popdown(cb, units):
+    """把滚轮转给已展开的 ttk 弹层列表；没展开就返回 False。"""
+    try:
+        pop = _one(cb.tk.call("ttk::combobox::PopdownWindow", cb._w))
+        if not pop:
+            return False
+        if not int(cb.tk.call("winfo", "ismapped", pop)):
+            return False
+        cb.tk.call(pop + ".f.l", "yview", "scroll", units, "units")
+        return True
+    except Exception:
+        return False
+
+
+def _bind_wheel(cb):
+    """幂等：把 Listbox 类的滚轮绑定接管一次（覆盖默认绑定，避免双滚）。"""
+    global _WHEEL_TK
+    if getattr(cb, "_wheel_bound", False):
+        return
+    cb._wheel_bound = True
+    _WHEEL_TK = cb.tk
+    for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+        try:
+            cb.bind_class("Listbox", seq, _on_listbox_wheel)
+        except Exception:
+            pass
+
+    # Windows 上滚轮按焦点派发：焦点常在 Combobox 本身，弹层列表收不到。
+    # 这里在 Combobox 上再接一道，弹层展开了就替它滚。
+    def on_combo_wheel(e):
+        u = _wheel_units(e)
+        if u and _scroll_popdown(cb, u):
+            return "break"
+        return None
+
+    for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+        try:
+            cb.bind(seq, on_combo_wheel, add="+")
+        except Exception:
+            pass
+
+# 测试开关：True 时弹窗不上屏、不抢焦点、不 grab。
+# 跑单元测试时用，免得在正跑批的机器上抢走焦点导致点空。
+TEST_QUIET = False
+
+
+def install(log=print):
+    from rpa_replica import ui_theme
+
+    if getattr(ui_theme, "_postpopup_wrapped", False):
+        return False
+    orig = ui_theme.apply
+
+    def apply2(root, scale=1.0, *a, **k):
+        out = orig(root, scale, *a, **k)
+        try:
+            mod = sys.modules.get("__main__")
+            cls = getattr(mod, "BossGreetApp", None) if mod is not None else None
+            if cls is None:
+                return out
+            if not getattr(cls, "_postpopup", False):
+                base = getattr(cls, "_sync_nav", None)
+                if base is not None:
+                    def sync_nav(self, *a2, **k2):
+                        res = base(self, *a2, **k2)
+                        try:
+                            _arm(self, log)
+                        except Exception as exc:
+                            try:
+                                log("[岗弹] 没装上（不影响主程序）：%s" % exc)
+                            except Exception:
+                                pass
+                        return res
+
+                    cls._sync_nav = sync_nav
+                cls._postpopup = True
+                log("[岗弹] 已挂：弹层不上屏（或 grab 被赖着）就自己弹一个列表；"
+                    "不擅自改 state，只读 config，不碰客户端")
+        except Exception as exc:
+            try:
+                log("[岗弹] 挂载失败（不影响主程序）：%s" % exc)
+            except Exception:
+                pass
+        return out
+
+    ui_theme.apply = apply2
+    ui_theme._postpopup_wrapped = True
+    return True
+
+
+# ---------------------------------------------------------------- 装上
+def _arm(app, log):
+    cb = getattr(app, "cb_fp_post", None)
+    if cb is None:
+        return
+    if getattr(cb, "_postpopup_armed", False):
+        return
+    cb._postpopup_armed = True
+    _bind_wheel(cb)
+
+    # ① 不再动 state。11:2x 实测：改成 readonly 之后 ttk 弹层照样 mapped=0，
+    #    而这台机器上 readonly 只是把「在下拉框里打字新建方案」这条路堵掉 —— 不划算。
+    #    真正让弹层上屏的是 uikit.py:597 那条字体规则（见文件头）。
+    # ② 弹层没上屏就自己弹
+    def after_click(_e=None):
+        # 点下去、ttk 原生弹层展开之前先把 live 候选同步过来
+        try:
+            _values(cb, app)
+        except Exception:
+            pass
+        try:
+            cb.after(260, lambda: _check(cb, app, log, "点击"))
+        except Exception:
+            pass
+
+    def on_key(_e=None):
+        try:
+            _values(cb, app)
+        except Exception:
+            pass
+        try:
+            cb.after(120, lambda: _check(cb, app, log, "键盘"))
+        except Exception:
+            pass
+        return None
+
+    for seq in ("<Button-1>", "<ButtonRelease-1>"):
+        try:
+            cb.bind(seq, after_click, add="+")
+        except Exception:
+            pass
+    for seq in ("<Down>", "<F4>", "<space>"):
+        try:
+            cb.bind(seq, on_key, add="+")
+        except Exception:
+            pass
+
+    # 装上时只报一句候选数，绝不主动弹窗（开程序不该自己弹一个列表出来）
+    try:
+        log("[岗弹] 现在候选 %d 个；下拉展不开时点一下框，会自动弹本地列表"
+            % len(_values(cb, app)))
+    except Exception:
+        pass
+
+
+def _one(v):
+    """Tk 有时把单个结果也包成 tuple（grab current 就是），统一成一条字符串。"""
+    if isinstance(v, (tuple, list)):
+        return str(v[0]).strip() if v else ""
+    return str(v or "").strip()
+
+
+def _popdown_mapped(cb):
+    try:
+        pop = _one(cb.tk.call("ttk::combobox::PopdownWindow", cb._w))
+    except Exception:
+        return False
+    if not pop:
+        return False
+    try:
+        return bool(int(cb.tk.call("winfo", "ismapped", pop)))
+    except Exception:
+        return False
+
+
+def _grab_current(cb):
+    """问 Tk：现在谁把 grab 占着（返回控件路径，没有就是空串）。"""
+    try:
+        return _one(cb.tk.call("grab", "current"))
+    except Exception:
+        return ""
+
+
+def _retry_native(cb, log, why):
+    """先把不该占着的 grab 放掉，再让 ttk 自己 Post 一次。
+
+    ttk::combobox::Post 里要给自己上 grab；要是别的窗（旧弹窗/遮罩层/对话框没退干净）
+    还占着 grab，Post 会中途抛异常，弹层建了但永远不 mapped —— 就是线上
+    `mapped=0 geometry=200x200+0+0` 那个样子。放掉再试，多数情况 ttk 自己就活了。
+    """
+    g = _grab_current(cb)
+    if not g or "popdown" in g or g == str(cb._w):
+        return False
+    log("[岗弹] %s：grab 被 %s 占着 —— ttk 弹层就是被它挡的，先放掉再试" % (why, g))
+    try:
+        cb.tk.call("grab", "release", g)
+    except Exception as exc:
+        log("[岗弹] 放 grab 失败（接着自己弹）：%s" % exc)
+        return False
+    try:
+        cb.tk.call("ttk::combobox::Post", cb._w)
+    except Exception as exc:
+        log("[岗弹] 放掉 grab 后 ttk 还是 Post 失败：%s" % exc)
+        return False
+    if _popdown_mapped(cb):
+        log("[岗弹] 放掉 grab 后 ttk 弹层正常展开（%d 个候选）"
+            % len(_values(cb, None)))
+        return True
+    return False
+
+
+def _values(cb, app):
+    try:
+        old = [str(v) for v in cb.cget("values")]
+    except Exception:
+        old = []
+    fresh = []
+    if app is not None:
+        for fn in ("_fp_post_choices", "_post_choices"):
+            try:
+                raw = getattr(app, fn)()
+            except Exception:
+                raw = None
+            if raw:
+                for v in raw:
+                    s = str(v).strip()
+                    if s and s not in fresh:
+                        fresh.append(s)
+                if fresh:
+                    break
+    old_clean = []
+    for v in old:
+        v = str(v).strip()
+        if v and v not in old_clean:
+            old_clean.append(v)
+    vals = old_clean
+    if fresh:
+        # 旧候选是实时名单的子集（典型：切账号后漏了新岗位）就用实时名单；
+        # 如果旧候选里有实时名单没有的手填项，保留旧候选，别把手填项吞掉。
+        if not old_clean or all(v in fresh for v in old_clean):
+            vals = fresh
+    out = []
+    for v in vals:
+        v = str(v).strip()
+        if v and v not in out:
+            out.append(v)
+    if out and out != old:
+        try:
+            cb["values"] = out
+        except Exception:
+            pass
+    return out
+
+
+def _check(cb, app, log, why=""):
+    if STATE["open"]:
+        return
+    try:
+        if not cb.winfo_exists():
+            return
+    except Exception:
+        return
+    if _popdown_mapped(cb):
+        return
+    # 先给原版 ttk 一次机会：多半是别的窗赖着 grab
+    try:
+        if _retry_native(cb, log, why):
+            return
+    except Exception as exc:
+        log("[岗弹] 试原生弹层时出错（接着自己弹）：%s" % exc)
+    names = _values(cb, app)
+    if not names:
+        return
+    STATE["fallback"] += 1
+    if STATE["fallback"] <= 6:
+        log("[岗弹] %s：ttk 弹层没上屏，改弹本地列表（%d 个候选）" % (why, len(names)))
+    try:
+        _popup(cb, app, log, names)
+    except Exception as exc:
+        log("[岗弹] 本地列表弹不出来：%s" % exc)
+
+
+# ---------------------------------------------------------------- 本地列表
+def _popup(cb, app, log, names):
+    """先弹花哨版；它被打死（比如谁往 option DB 塞了非法字体）就退回最简版。"""
+    try:
+        return _popup_rich(cb, app, log, names)
+    except Exception as exc:
+        _kill_partial()
+        if not STATE["warned"]:
+            STATE["warned"] = 1
+            log("[岗弹] 花哨版弹不出来（%s），退回最简版。完整栈：\n%s"
+                % (exc, traceback.format_exc()))
+        else:
+            log("[岗弹] 花哨版又失败（%s），退回最简版" % exc)
+        return _popup_plain(cb, app, log, names)
+
+
+def _kill_partial():
+    w = STATE.pop("win", None)
+    STATE["open"] = 0
+    try:
+        if w is not None and w.winfo_exists():
+            w.destroy()
+    except Exception:
+        pass
+
+
+def _safe_font(win, size):
+    """取一个必然合法的字体对象；拿不到就返回 None（让 Tk 用默认）。"""
+    try:
+        from tkinter import font as tkfont
+        f = tkfont.nametofont("TkDefaultFont", root=win).copy()
+        f.configure(size=size)
+        return f
+    except Exception:
+        return None
+
+
+def _popup_plain(cb, app, log, names):
+    """最简版：一个 Listbox + 滚动条，不带字体/搜索/边距，能选就行。"""
+    root = cb.winfo_toplevel()
+    win = tk.Toplevel(root)          # 挂在顶层窗下，别挂在 combobox 底下
+    STATE["open"] = 1
+    STATE["win"] = win
+    try:
+        win.withdraw()
+    except Exception:
+        pass
+    win.overrideredirect(True)
+
+    f = _safe_font(win, 11)
+    lst = tk.Listbox(win, height=min(len(names), 12), exportselection=False)
+    if f is not None:
+        try:
+            lst.configure(font=f)
+        except Exception:
+            pass
+    sb = tk.Scrollbar(win, command=lst.yview)
+    lst.configure(yscrollcommand=sb.set)
+    lst.pack(side="left", fill="both", expand=True)
+    sb.pack(side="right", fill="y")
+    for n in names:
+        lst.insert("end", n)
+
+    closed = {"v": False}
+
+    def close(*_a):
+        if closed["v"]:
+            return
+        closed["v"] = True
+        _kill_partial()
+
+    def take(*_a):
+        sel = list(lst.curselection())
+        if not sel:
+            return
+        name = names[sel[0]]
+        close()
+        try:
+            app.var_fp_post.set(name)
+        except Exception:
+            pass
+        log("[岗弹] 简版选中「%s」→ 调原生 _fp_load_post()" % name)
+        try:
+            app._fp_load_post()
+        except Exception as exc:
+            log("[岗弹] 载入方案出错：%s" % exc)
+
+    lst.bind("<ButtonRelease-1>", take)
+    lst.bind("<Return>", take)
+    win.bind("<Escape>", lambda _e: close())
+    for w in (win, lst):
+        w.bind("<Button-1>", lambda e: _maybe_close(e, lst, close))
+
+    _place(win, cb, lst, len(names))
+    try:
+        win.deiconify()
+    except Exception:
+        return win
+    if TEST_QUIET:
+        try:
+            win.geometry("+10000+10000")
+        except Exception:
+            pass
+        return win
+    try:
+        win.lift()
+        win.attributes("-topmost", True)
+        win.grab_set()
+        lst.focus_set()
+    except Exception:
+        pass
+    try:
+        win.bind("<FocusOut>", lambda _e: win.after(300, _focus_gone(win, close)))
+    except Exception:
+        pass
+    return win
+
+
+def _popup_rich(cb, app, log, names):
+    cur = ""
+    try:
+        cur = str(app.var_fp_post.get() or "").strip()
+    except Exception:
+        pass
+    have = set()
+    try:
+        have = set(str(x) for x in app._fp_all_keys())
+    except Exception:
+        pass
+
+    # 关键：挂在顶层窗下，不挂在 combobox 底下 —— 否则
+    # `*TCombobox*Listbox.font` 这条 option DB 规则会连我们自己的 Listbox 一起打到
+    # （11:2x 就是这么炸的：expected integer but got "YaHei"）
+    root = cb.winfo_toplevel()
+    win = tk.Toplevel(root)
+    STATE["open"] = 1
+    STATE["win"] = win
+    try:
+        win.withdraw()
+    except Exception:
+        pass
+    win.overrideredirect(True)
+    win.configure(bg="#dfe6f3")
+
+    shell = tk.Frame(win, bg="#ffffff", bd=1, relief="solid")
+    shell.pack(fill="both", expand=True, padx=1, pady=1)
+
+    top = tk.Frame(shell, bg="#f6f8fc")
+    top.pack(fill="x", padx=4, pady=(4, 2))
+    tk.Label(top, text="搜：", bg="#f6f8fc",
+             font=("Microsoft YaHei UI", 9)).pack(side="left")
+    var_q = tk.StringVar()
+    ent = ttk.Entry(top, textvariable=var_q, font=("Microsoft YaHei UI", 10))
+    ent.pack(side="left", fill="x", expand=True, padx=(2, 0))
+
+    body = tk.Frame(shell, bg="#ffffff")
+    body.pack(fill="both", expand=True, padx=4, pady=(0, 4))
+    lst = tk.Listbox(body, font=("Microsoft YaHei UI", 11), activestyle="none",
+                     exportselection=False, height=12, bd=0, highlightthickness=0,
+                     selectbackground="#dbeafe", selectforeground="#1e3a8a")
+    vsb = ttk.Scrollbar(body, orient="vertical", command=lst.yview)
+    lst.configure(yscrollcommand=vsb.set)
+    lst.pack(side="left", fill="both", expand=True)
+    vsb.pack(side="right", fill="y")
+
+    rows = []          # [(显示文字, 真正要写进 var_fp_post 的值, 是否「手填」行)]
+    closed = {"v": False}
+
+    def close(*_a):
+        if closed["v"]:
+            return
+        closed["v"] = True
+        _kill_partial()
+
+    def refill(*_a):
+        raw = var_q.get().strip()
+        q = raw.lower()
+        rows.clear()
+        lst.delete(0, "end")
+        for n in names:
+            if q and q not in n.lower():
+                continue
+            rows.append((("✓ " if n in have else "   ") + n, n, False))
+        # 名单里没有的，允许直接用输入的这一串（=原来在下拉框里打字新建方案）
+        if raw and not any(n.lower() == q for n in names):
+            rows.append(("＋ 用「%s」这个词（不在名单里）" % raw, raw, True))
+        for label, _val, _man in rows:
+            lst.insert("end", label)
+        for i, (_label, val, _man) in enumerate(rows):
+            if val == cur:
+                lst.selection_clear(0, "end")
+                lst.selection_set(i)
+                lst.see(i)
+                break
+        if rows:
+            h = min(len(rows), 12)
+            lst.configure(height=h)
+            _place(win, cb, shell, h)
+
+    def take(*_a):
+        sel = list(lst.curselection())
+        if not sel:
+            sel = [0] if rows else []
+        if not sel:
+            return
+        idx = sel[0]
+        if idx >= len(rows):
+            return
+        _label, name, manual = rows[idx]
+        close()
+        try:
+            app.var_fp_post.set(name)
+        except Exception:
+            pass
+        log("[岗弹] %s「%s」→ 调原生 _fp_load_post()"
+            % ("手填" if manual else "选中", name))
+        try:
+            app._fp_load_post()
+        except Exception as exc:
+            log("[岗弹] 载入方案出错：%s" % exc)
+
+    try:
+        var_q.trace_add("write", refill)
+    except Exception:
+        try:
+            var_q.trace("w", refill)
+        except Exception:
+            pass
+
+    lst.bind("<ButtonRelease-1>", take)
+    lst.bind("<Return>", take)
+    ent.bind("<Return>", take)
+    win.bind("<Escape>", lambda _e: close())
+    for w in (win, shell, body):
+        w.bind("<Button-1>", lambda e: _maybe_close(e, lst, close))
+
+    refill()
+    try:
+        win.deiconify()
+    except Exception:
+        return win
+    if TEST_QUIET:
+        # 测试用：摆到屏幕外，不上焦点、不 grab，键盘/鼠标事件照样能派到控件上
+        try:
+            win.geometry("+10000+10000")
+        except Exception:
+            pass
+        return win
+    try:
+        win.deiconify()
+        win.lift()
+        win.attributes("-topmost", True)
+        win.grab_set()
+        ent.focus_set()
+    except Exception:
+        pass
+    # 丢掉焦点的兜底关闭：有人点到别处也不算死窗
+    try:
+        win.bind("<FocusOut>", lambda _e: win.after(300, _focus_gone(win, close)))
+    except Exception:
+        pass
+    return win
+
+
+def _place(win, cb, shell, rows):
+    try:
+        win.update_idletasks()
+        x = cb.winfo_rootx()
+        y = cb.winfo_rooty() + cb.winfo_height() + 2
+        w = max(cb.winfo_width() + 60, 420)
+        h = shell.winfo_reqheight() + 4
+        sh = win.winfo_screenheight()
+        if y + h > sh - 40:
+            y = max(0, cb.winfo_rooty() - h - 2)
+        win.geometry("%dx%d+%d+%d" % (w, h, x, y))
+    except Exception:
+        pass
+
+
+def _maybe_close(e, lst, close):
+    """点在列表外的空白（含弹窗外面，有 grab 时也会派到这儿）就关。"""
+    try:
+        x, y = e.x, e.y
+        lx = lst.winfo_rootx() - lst.winfo_toplevel().winfo_rootx()
+        ly = lst.winfo_rooty() - lst.winfo_toplevel().winfo_rooty()
+        inside = (lx <= x <= lx + lst.winfo_width()
+                  and ly <= y <= ly + lst.winfo_height())
+        if not inside:
+            close()
+    except Exception:
+        close()
+
+
+def _focus_gone(win, close):
+    try:
+        if win.focus_displayof() is None:
+            close()
+    except Exception:
+        pass

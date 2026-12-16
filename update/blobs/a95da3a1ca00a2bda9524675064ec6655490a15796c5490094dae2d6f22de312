@@ -1,0 +1,4184 @@
+# -*- coding: utf-8 -*-
+"""uikit.py —— 在主程序原有主题上再压一层「现代扁平」样式（2026-11-22）。
+
+用户原话：「还是像 Windows XP 的那种软件，你给我做好看一点流行一点，搞得像
+一个现代软件一样」，「那些选项一些条条框框的东西做的还是很丑」。
+
+为什么要在外面再包一层：主程序是字节码，布局动不了；但 ttk 样式是全局的，
+`ui_theme.apply()` 跑完之后再覆盖一遍同名样式，就能把「XP 味」最重的几样东西
+一次性换掉：
+
+  1. 按钮：去掉 1px 实线描边和焦点虚线框；改成浅灰色块（主操作蓝块），
+     四角留白加大，悬停变色。
+  2. 勾选框/单选框：去掉焦点虚线和双色斜边。
+  3. 滚动条（ttk）：压细、浅灰滑块浮在近白槽里。
+  4. 表格：表头更淡（灰字白底）、行高 32、无边框。
+  5. 老式 tk 控件（Spinbox / Entry / Text / Scrollbar / Listbox / Menu）：
+     ttk 管不到它们，走 option 数据库统一压平 —— 这是「条条框框」的主要来源。
+  6. 左侧导航：行高、字号、图标、选中态重画一遍（每次切页 _sync_nav 重建，
+     所以包一层 _sync_nav，建完再刷）。
+
+只改样式，不碰布局、不碰业务逻辑、不加控件。装法见 install()：
+把 ui_theme.apply 包一层，原主题先跑，我们再盖上去。
+
+例外（2026-11-26）：150% 缩放下页面按 scale 乘出来的宽度超出屏幕，右侧被切，
+所以 install() 还会顺手把主程序拿到的 scale 夹到上限，并把 tk-scaling 收窄
+（见 install_scale_clamp / normalize_scaling）。低 DPI 机器上这两个是空操作。
+"""
+
+import ctypes
+import os
+import shutil
+import sys
+import time
+import tkinter as tk
+from tkinter import ttk
+
+FONT = "Microsoft YaHei UI"
+# 视觉 token：与新 UI 原型保持同一套冷白工作区/浅色导航/钴蓝状态语义。
+# 这里只控制 Tk/ttk 呈现，不参与岗位、关键词、次数或跑批状态判断。
+BG = "#edf0f3"
+CARD = "#ffffff"
+LINE = "#dfe5eb"
+INK = "#101820"
+MUTED = "#5a6673"
+FAINT = "#8a95a2"
+ACCENT = "#2457f5"
+ACCENT_DARK = "#1b45cd"
+ACCENT_SOFT = "#eaf0ff"
+SOFT = "#f7f9fb"
+SOFT_HOVER = "#eef3f8"
+RED = "#c23a32"
+RED_SOFT = "#fdf0ee"
+DISABLED_BG = "#f2f4f6"
+
+# 2026-12-13 前台布局收敛（uiv2）：只动样式和控件几何，不碰业务流程。
+REPEAT_TEXT = "重复率设置"
+REPEAT_ROW_HINTS = ("下载简历", "看简历库")   # 首页「其它（平时不用动）」那一行
+_UI2 = {"scheduled": set()}
+
+
+def _px(scale, base):
+    try:
+        k = max(1.0, float(scale or 1.0))
+    except Exception:
+        k = 1.0
+    return max(1, int(round(base * k)))
+
+
+# ---------------------------------------------------------------------------
+# 老式 tk 控件（ttk 管不到的）
+# ---------------------------------------------------------------------------
+
+def _classic_defaults(root, scale):
+    """给经典 tk 控件压默认值。
+
+    这些控件（Entry / Text / Spinbox / Checkbutton / Radiobutton / Scrollbar /
+    Listbox / Menu）不认 ttk.Style，屏幕上那些「条条框框 + 3D 斜边」全是它们
+    自带的。唯一的口子是 option 数据库：控件创建时没显式指定的选项才吃这里的
+    默认值，所以业务上特意染色的控件不会被盖掉。
+
+    必须在建控件之前调用 —— restyle() 是在 ui_theme.apply() 里跑的，那时
+    _build() 才刚开始，后面的页签都还没建。
+    """
+    font10 = (FONT, 11)   # 2026-11-22 用户反馈字小：正文 10 -> 11
+    font9 = (FONT, 10)    # 说明性小字 9 -> 10
+    opts = [
+        # ---- 经典按钮 / 分组框 ----
+        ("*Button.background", SOFT),
+        ("*Button.foreground", INK),
+        ("*Button.activeBackground", SOFT_HOVER),
+        ("*Button.activeForeground", INK),
+        ("*Button.disabledForeground", FAINT),
+        ("*Button.relief", "flat"),
+        ("*Button.borderWidth", 0),
+        ("*Button.highlightThickness", 0),
+        ("*Button.padX", _px(scale, 16)),
+        ("*Button.padY", _px(scale, 9)),
+        ("*Button.font", font10),
+        ("*LabelFrame.background", CARD),
+        ("*LabelFrame.foreground", INK),
+        ("*LabelFrame.highlightBackground", LINE),
+        ("*LabelFrame.highlightColor", "#93c5fd"),
+        ("*LabelFrame.relief", "flat"),
+        ("*LabelFrame.borderWidth", 1),
+        ("*LabelFrame.highlightThickness", 0),
+        ("*LabelFrame.font", (FONT, 10, "bold")),
+        # ---- 单行输入 ----
+        ("*Entry.background", CARD),
+        ("*Entry.foreground", INK),
+        ("*Entry.relief", "flat"),
+        ("*Entry.borderWidth", 0),
+        ("*Entry.highlightThickness", 1),
+        ("*Entry.highlightBackground", LINE),
+        ("*Entry.highlightColor", "#93c5fd"),
+        ("*Entry.insertBackground", INK),
+        ("*Entry.selectBackground", ACCENT_SOFT),
+        ("*Entry.selectForeground", INK),
+        ("*Entry.font", font10),
+        # ---- 多行文本 / 日志框 ----
+        ("*Text.background", CARD),
+        ("*Text.foreground", INK),
+        ("*Text.relief", "flat"),
+        ("*Text.borderWidth", 0),
+        ("*Text.highlightThickness", 1),
+        ("*Text.highlightBackground", LINE),
+        ("*Text.highlightColor", "#93c5fd"),
+        ("*Text.insertBackground", INK),
+        ("*Text.selectBackground", ACCENT_SOFT),
+        ("*Text.selectForeground", INK),
+        ("*Text.padX", _px(scale, 8)),
+        ("*Text.padY", _px(scale, 4)),
+        ("*Text.font", font10),
+        # ---- 数字输入：原来带一对 XP 立体上下箭头 ----
+        ("*Spinbox.background", CARD),
+        ("*Spinbox.foreground", INK),
+        ("*Spinbox.buttonBackground", SOFT),
+        ("*Spinbox.buttonCursor", "hand2"),
+        ("*Spinbox.relief", "flat"),
+        ("*Spinbox.borderWidth", 0),
+        ("*Spinbox.highlightThickness", 1),
+        ("*Spinbox.highlightBackground", LINE),
+        ("*Spinbox.highlightColor", "#93c5fd"),
+        ("*Spinbox.insertBackground", INK),
+        ("*Spinbox.selectBackground", ACCENT_SOFT),
+        ("*Spinbox.selectForeground", INK),
+        ("*Spinbox.font", font10),
+        # ---- 勾选 / 单选 ----
+        ("*Checkbutton.background", CARD),
+        ("*Checkbutton.foreground", INK),
+        ("*Checkbutton.activeBackground", CARD),
+        ("*Checkbutton.activeForeground", INK),
+        ("*Checkbutton.selectColor", ACCENT_SOFT),
+        ("*Checkbutton.borderWidth", 0),
+        ("*Checkbutton.relief", "flat"),
+        ("*Checkbutton.highlightThickness", 0),
+        ("*Checkbutton.padX", _px(scale, 4)),
+        ("*Checkbutton.padY", _px(scale, 6)),
+        ("*Checkbutton.font", font10),
+        ("*Radiobutton.background", CARD),
+        ("*Radiobutton.foreground", INK),
+        ("*Radiobutton.activeBackground", CARD),
+        ("*Radiobutton.activeForeground", INK),
+        ("*Radiobutton.selectColor", ACCENT_SOFT),
+        ("*Radiobutton.borderWidth", 0),
+        ("*Radiobutton.relief", "flat"),
+        ("*Radiobutton.highlightThickness", 0),
+        ("*Radiobutton.padX", _px(scale, 4)),
+        ("*Radiobutton.padY", _px(scale, 6)),
+        ("*Radiobutton.font", font10),
+        # ---- 滚动条：细、无刻面、无箭头浮层 ----
+        ("*Scrollbar.background", "#cbd5e1"),
+        ("*Scrollbar.troughColor", "#f8fafc"),
+        ("*Scrollbar.activeBackground", "#94a3b8"),
+        ("*Scrollbar.relief", "flat"),
+        ("*Scrollbar.borderWidth", 0),
+        ("*Scrollbar.elementBorderWidth", 0),
+        ("*Scrollbar.highlightThickness", 0),
+        ("*Scrollbar.width", _px(scale, 8)),
+        # ---- 列表 ----
+        ("*Listbox.background", CARD),
+        ("*Listbox.foreground", INK),
+        ("*Listbox.selectBackground", ACCENT_SOFT),
+        ("*Listbox.selectForeground", "#1e3a8a"),
+        ("*Listbox.relief", "flat"),
+        ("*Listbox.borderWidth", 0),
+        ("*Listbox.highlightThickness", 1),
+        ("*Listbox.highlightBackground", LINE),
+        ("*Listbox.highlightColor", "#93c5fd"),
+        ("*Listbox.font", font10),
+        # ---- 菜单 ----
+        ("*Menu.background", CARD),
+        ("*Menu.foreground", INK),
+        ("*Menu.activeBackground", ACCENT_SOFT),
+        ("*Menu.activeForeground", ACCENT),
+        ("*Menu.activeBorderWidth", 0),
+        ("*Menu.borderWidth", 1),
+        ("*Menu.relief", "flat"),
+        ("*Menu.font", font9),
+        # ---- 弹窗 ----
+        ("*Toplevel.background", BG),
+    ]
+    for pattern, value in opts:
+        try:
+            root.option_add(pattern, value)
+        except Exception:
+            continue
+
+
+# ---------------------------------------------------------------------------
+# 左侧导航：行高 / 字号 / 图标 / 选中态
+# ---------------------------------------------------------------------------
+
+NAV_BG = "#0d151e"
+NAV_ACTIVE = "#16263d"
+NAV_HOVER = "#13202b"
+NAV_TEXT = "#b7c3cf"
+NAV_ICON = "#7f8fa1"
+NAV_ACTIVE_TEXT = "#ffffff"
+NAV_ACTIVE_ICON = "#9bb6ff"
+NAV_ACTIVE_BAR = "#6d93ff"
+
+
+def _patch_nav():
+    """把 _sync_nav 包一层：每次重建导航行之后再刷样式。幂等。"""
+    mod = sys.modules.get("__main__")
+    cls = getattr(mod, "BossGreetApp", None) if mod is not None else None
+    if cls is None or getattr(cls, "_uikit_nav", False):
+        return False
+    orig = cls._sync_nav
+
+    def sync_nav(self):
+        out = orig(self)
+        try:
+            tune_nav(self)
+        except Exception:
+            pass
+        # 导航每次切页都会重建，重复率入口可能被连带清掉；这里保证它一直在。
+        try:
+            _ensure_repeat_entry(_root_of(self))
+        except Exception:
+            pass
+        return out
+
+    cls._sync_nav = sync_nav
+    cls._uikit_nav = True
+    return True
+
+
+def tune_nav(app):
+    """重画导航行。_sync_nav 每次切页都会销毁重建行，所以绑定也一起重绑。"""
+    rail = getattr(app, "nava", None)
+    if rail is None:
+        return
+    try:
+        k = max(float(app.scale or 1.0), 1.0)
+    except Exception:
+        k = 1.0
+    try:
+        rail.configure(background=NAV_BG)
+    except Exception:
+        return
+    try:
+        cur = app.nb.select()
+    except Exception:
+        cur = ""
+
+    for tab, row in (getattr(app, "nava_rows", None) or {}).items():
+        active = tab == cur
+        try:
+            row.configure(background=NAV_ACTIVE if active else NAV_BG)
+        except Exception:
+            continue
+        parts = []
+        for w in row.winfo_children():
+            try:
+                kind = w.winfo_class()
+            except Exception:
+                continue
+            parts.append(w)
+            if kind == "Frame":
+                try:
+                    # 每行左侧的窄条是唯一的 active 指示，不让整行变成高饱和色块。
+                    w.configure(background=NAV_ACTIVE_BAR if active else NAV_BG)
+                except Exception:
+                    pass
+                continue
+            try:
+                txt = str(w.cget("text"))
+            except Exception:
+                txt = ""
+            try:
+                if len(txt) <= 1:  # 图标字形
+                    w.configure(background=NAV_ACTIVE if active else NAV_BG,
+                                foreground=NAV_ACTIVE_ICON if active else NAV_ICON,
+                                font=("Segoe MDL2 Assets", 13))
+                else:
+                    # 字号用固定磅值：磅值随 tk-scaling 自动放大，再乘 scale 会双重放大
+                    w.configure(background=NAV_ACTIVE if active else NAV_BG,
+                                foreground=NAV_ACTIVE_TEXT if active else NAV_TEXT,
+                                font=(FONT, 12,
+                                      "bold" if active else "normal"),
+                                padx=int(10 * k), pady=int(9 * k))
+            except Exception:
+                pass
+
+        # 悬停：覆盖掉 _sync_nav 里那套老配色（不覆盖的话离开时会被染回旧底色）
+        for w in parts:
+            try:
+                if active:
+                    w.bind("<Enter>", lambda _e=None: None)
+                    w.bind("<Leave>", lambda _e=None: None)
+                else:
+                    w.bind("<Enter>", lambda _e=None, ws=tuple(parts):
+                           [x.configure(background=NAV_HOVER) for x in ws])
+                    w.bind("<Leave>", lambda _e=None, ws=tuple(parts):
+                           [x.configure(background=NAV_BG) for x in ws])
+            except Exception:
+                pass
+    try:
+        _style_sidebar_extras(app, rail, k)
+    except Exception:
+        pass
+
+
+def _ensure_sidebar_brand(app, rail, k=1.0):
+    """按新 UI 原型给深色侧栏加品牌区和本机工作区卡片（幂等）。"""
+    old = getattr(rail, "_uikit_brand_box", None)
+    try:
+        if old is not None and old.winfo_exists():
+            return old
+    except Exception:
+        pass
+    try:
+        first = None
+        for c in rail.winfo_children():
+            first = c
+            break
+        box = tk.Frame(rail, bg=NAV_BG, highlightthickness=0, bd=0)
+        head = tk.Frame(box, bg=NAV_BG)
+        head.pack(fill="x", padx=(10, 8), pady=(8, 0))
+        icon = tk.Frame(head, bg=ACCENT, width=36, height=36)
+        icon.pack(side="left")
+        icon.pack_propagate(False)
+        tk.Label(icon, text="B", bg=ACCENT, fg="#ffffff",
+                 font=(FONT, 15, "bold")).pack(expand=True)
+        txt = tk.Frame(head, bg=NAV_BG)
+        txt.pack(side="left", fill="x", expand=True, padx=(10, 0))
+        tk.Label(txt, text="BOSS 招聘助手", bg=NAV_BG, fg="#e9eff5",
+                 font=(FONT, 11, "bold"), anchor="w").pack(fill="x")
+        tk.Label(txt, text="RECRUITING DESK", bg=NAV_BG, fg="#8d9cab",
+                 font=(FONT, 7), anchor="w").pack(fill="x")
+        ws = tk.Frame(box, bg="#13202b", highlightbackground="#22303d",
+                      highlightthickness=1, bd=0)
+        ws.pack(fill="x", padx=(10, 10), pady=(10, 4))
+        tk.Label(ws, text="●", bg="#13202b", fg="#22c55e",
+                 font=(FONT, 8)).pack(side="left", padx=(8, 4), pady=6)
+        wtxt = tk.Frame(ws, bg="#13202b")
+        wtxt.pack(side="left", fill="x", expand=True, pady=5)
+        tk.Label(wtxt, text="本机工作区", bg="#13202b", fg="#e9eff5",
+                 font=(FONT, 9, "bold"), anchor="w").pack(fill="x")
+        try:
+            sw = int(app.root.winfo_screenwidth())
+            sh = int(app.root.winfo_screenheight())
+        except Exception:
+            sw, sh = 1920, 1080
+        tk.Label(wtxt, text="Win10 · %d×%d" % (sw, sh), bg="#13202b",
+                 fg="#8d9cab", font=(FONT, 7), anchor="w").pack(fill="x")
+        if first is not None:
+            box.pack(side="top", fill="x", before=first)
+        else:
+            box.pack(side="top", fill="x")
+        rail._uikit_brand_box = box
+        return box
+    except Exception:
+        return None
+
+
+def _style_sidebar_extras(app, rail, k=1.0):
+    """深色侧栏里的工具分组、分隔线和工具入口统一配色。"""
+    brand = _ensure_sidebar_brand(app, rail, k)
+    main_rows = set()
+    try:
+        main_rows = set((getattr(app, "nava_rows", None) or {}).values())
+    except Exception:
+        pass
+    for w in rail.winfo_children():
+        if brand is not None and w is brand:
+            continue
+        try:
+            cls = w.winfo_class()
+        except Exception:
+            continue
+        if cls == "Label":
+            txt = _text_of(w)
+            if "工" in txt and "具" in txt:
+                try:
+                    w.configure(bg=NAV_BG, fg="#6f8091",
+                                font=(FONT, 9, "bold"))
+                except Exception:
+                    pass
+            continue
+        if cls != "Frame" or w in main_rows:
+            continue
+        try:
+            kids = w.winfo_children()
+        except Exception:
+            continue
+        if not kids:
+            try:
+                w.configure(bg="#22303d")
+            except Exception:
+                pass
+            continue
+        texts = [_text_of(x) for x in kids]
+        if len(kids) == 2 and "›" in texts:
+            parts = [w] + list(kids)
+            for x in parts:
+                try:
+                    x.configure(bg=NAV_BG)
+                except Exception:
+                    pass
+            for x in kids:
+                try:
+                    if _text_of(x) == "›":
+                        x.configure(fg="#5f7183", font=(FONT, 11))
+                    else:
+                        x.configure(fg="#a9b7c6", font=(FONT, 11))
+                except Exception:
+                    pass
+            for x in parts:
+                try:
+                    x.bind("<Enter>", lambda _e=None, ws=tuple(parts):
+                           [y.configure(bg=NAV_HOVER) for y in ws])
+                    x.bind("<Leave>", lambda _e=None, ws=tuple(parts):
+                           [y.configure(bg=NAV_BG) for y in ws])
+                except Exception:
+                    pass
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-13 前台布局收敛（uiv2）
+# ---------------------------------------------------------------------------
+# 现场的 UI 装配：boot -> ui_theme.apply（字节码 _build）-> uikit.restyle。
+# 页面本体（Notebook 8 页 + 左侧导航 + 首页三大按钮）都在 boss_greet_app.pyc 里，
+# 源码改不动；所以这里只做「事后整理」：
+#   1. 按工作区（扣任务栏）夹主窗口和 minsize，小屏不再把底部按钮顶到屏幕外；
+#   2. 小屏/高 DPI 时收窄导航、缩小页签和首页按钮的 padding，信息密度降一档；
+#   3. 首页「③ 设置筛选 / 下载简历」这类横排按钮排不下时自动两列换行，避免被切；
+#   4. 在首页「其它」行加「重复率设置」入口，调用 dupkey.show_repeat_settings(root)。
+# 全部只是几何/样式和新增一个按钮，原有按钮、命令、页签一个不删。
+
+def _root_of(app):
+    """从 BossGreetApp 实例拿 Tk 主窗口；拿不到返回 None。"""
+    for attr in ("root", "nava", "nb", "tab_home"):
+        w = getattr(app, attr, None)
+        try:
+            if w is not None:
+                return w.winfo_toplevel()
+        except Exception:
+            continue
+    return None
+
+
+def _walk(widget):
+    yield widget
+    try:
+        kids = widget.winfo_children()
+    except Exception:
+        return
+    for child in kids:
+        for item in _walk(child):
+            yield item
+
+
+def _text_of(widget):
+    try:
+        return str(widget.cget("text"))
+    except Exception:
+        return ""
+
+
+def _work_area(root=None):
+    """当前窗口所在显示器的工作区（物理像素，可为负）。
+
+    2026-12-13 主审：原来只读 SPI_GETWORKAREA（永远是主屏），副屏负坐标会被
+    当成 0 挪回主屏。现在先用 MonitorFromWindow 取窗口所在屏，读不到才退回主屏。
+    """
+    try:
+        from ctypes import wintypes
+
+        class _Rect(ctypes.Structure):
+            _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG),
+                        ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
+
+        class _MonitorInfo(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD),
+                        ("rcMonitor", _Rect), ("rcWork", _Rect),
+                        ("dwFlags", wintypes.DWORD)]
+
+        hwnd = 0
+        if root is not None:
+            try:
+                hwnd = int(root.winfo_id())
+            except Exception:
+                hwnd = 0
+        if hwnd:
+            try:
+                mon = ctypes.windll.user32.MonitorFromWindow(hwnd, 2)  # NEAREST
+                mi = _MonitorInfo()
+                mi.cbSize = ctypes.sizeof(_MonitorInfo)
+                if mon and ctypes.windll.user32.GetMonitorInfoW(
+                        mon, ctypes.byref(mi)):
+                    r = mi.rcWork
+                    if r.right > r.left and r.bottom > r.top:
+                        return r.left, r.top, r.right, r.bottom
+            except Exception:
+                pass
+        rect = _Rect()
+        if ctypes.windll.user32.SystemParametersInfoW(
+                0x0030, 0, ctypes.byref(rect), 0):      # SPI_GETWORKAREA
+            if rect.right > rect.left and rect.bottom > rect.top:
+                return rect.left, rect.top, rect.right, rect.bottom
+    except Exception:
+        pass
+    try:
+        if root is not None:
+            return 0, 0, int(root.winfo_screenwidth()), int(root.winfo_screenheight())
+    except Exception:
+        pass
+    return 0, 0, 1920, 1080
+
+
+def _fit_geometry(w, h, avail_w, avail_h, min_w=960, min_h=600):
+    """纯函数：把窗口和最小尺寸夹进可用工作区。返回 (w,h,min_w,min_h)。"""
+    avail_w = max(1, int(avail_w))
+    avail_h = max(1, int(avail_h))
+    nw = min(max(1, int(w)), avail_w)
+    nh = min(max(1, int(h)), avail_h)
+    nmw = min(max(1, int(min_w)), avail_w)
+    nmh = min(max(1, int(min_h)), avail_h)
+    return nw, nh, nmw, nmh
+
+
+def _clamp_xy(x, y, w, h, wl, wt, wr, wb):
+    """纯函数：把窗口左上角夹进工作区；保留工作区原点（副屏可为负）。"""
+    wl, wt, wr, wb = int(wl), int(wt), int(wr), int(wb)
+    w, h = max(1, int(w)), max(1, int(h))
+    hi_x = max(wl, wr - w)
+    hi_y = max(wt, wb - h)
+    nx = min(max(int(x), wl), hi_x)
+    ny = min(max(int(y), wt), hi_y)
+    return nx, ny
+
+
+def _compact_plan(avail_w, avail_h, scale=1.0):
+    """纯函数：按工作区和缩放决定紧凑档参数。"""
+    try:
+        k = max(1.0, float(scale or 1.0))
+    except Exception:
+        k = 1.0
+    logical_w = avail_w / k
+    logical_h = avail_h / k
+    # 1366x768（常见小笔记本）和 150% 缩放下的 1920 屏都算紧凑档；
+    # 1600x860（1920 屏 + 125%）仍按常规排，避免“大屏也缩”。
+    compact = logical_w < 1400 or logical_h < 780
+    return {
+        "compact": compact,
+        # 深色导航需要一点横向留白，避免中文标题贴边；仍保留紧凑屏降档。
+        "nav_w": 176 if compact else 204,
+        "tab_pad": (16, 8) if compact else (24, 11),
+        "big_pad": (16, 12) if compact else (22, 16),
+        "main_font": 13 if compact else 14,
+        "main_pad": (16, 14) if compact else (22, 20),
+        "stop_pad": (14, 9) if compact else (20, 13),
+        "small_pad": (12, 7) if compact else (16, 9),
+        "button_pad": (14, 8) if compact else (18, 10),
+    }
+
+
+def _apply_compact_style(root, plan, scale=1.0):
+    """小屏时把页签/首页按钮收一档；大屏保持参数不变。"""
+    if not plan.get("compact"):
+        return False
+    try:
+        k = max(1.0, float(scale or 1.0))
+    except Exception:
+        k = 1.0
+    try:
+        st = ttk.Style(root)
+        st.configure("TNotebook.Tab",
+                     padding=(_px(k, plan["tab_pad"][0]), _px(k, plan["tab_pad"][1])))
+        try:
+            st.configure("Panel.TNotebook.Tab",
+                         padding=(_px(k, plan["tab_pad"][0]), _px(k, plan["tab_pad"][1])))
+        except Exception:
+            pass
+        st.configure("TButton",
+                     padding=(_px(k, plan["button_pad"][0]), _px(k, plan["button_pad"][1])))
+        st.configure("HomeBig.TButton",
+                     padding=(_px(k, plan["big_pad"][0]), _px(k, plan["big_pad"][1])),
+                     font=(FONT, 13))
+        st.configure("HomeBigMain.TButton",
+                     padding=(_px(k, plan["main_pad"][0]), _px(k, plan["main_pad"][1])),
+                     font=(FONT, plan["main_font"], "bold"))
+        st.configure("HomeBigStop.TButton",
+                     padding=(_px(k, plan["stop_pad"][0]), _px(k, plan["stop_pad"][1])),
+                     font=(FONT, 11))
+        st.configure("HomeSmall.TButton",
+                     padding=(_px(k, plan["small_pad"][0]), _px(k, plan["small_pad"][1])),
+                     font=(FONT, 11))
+        return True
+    except Exception:
+        return False
+
+
+def _find_row(root, hints):
+    """找直接子控件里同时出现 hints 文本的那个 Frame。"""
+    need = set(hints)
+    if root is None:
+        return None
+    for w in _walk(root):
+        try:
+            kids = w.winfo_children()
+        except Exception:
+            continue
+        got = set()
+        for kid in kids:
+            t = _text_of(kid)
+            if t in need:
+                got.add(t)
+        if need.issubset(got):
+            return w
+    return None
+
+
+def _row_by_anchor(root, text):
+    """找包含指定按钮文字的父 Frame。"""
+    if root is None:
+        return None
+    for w in _walk(root):
+        try:
+            if _text_of(w) == text:
+                return w.master
+        except Exception:
+            continue
+    return None
+
+
+def _find_nav_rail(root):
+    """首页导航标签 -> row -> rail（_build_nav_rail 建的固定宽 Frame）。"""
+    if root is None:
+        return None
+    for w in _walk(root):
+        if _text_of(w) != "首页":
+            continue
+        try:
+            return w.master.master
+        except Exception:
+            return None
+    return None
+
+
+def _open_repeat_settings(root, importer=None, warner=None, log=None):
+    """点「重复率设置」：调 dupkey.show_repeat_settings(Tk 主窗口)。
+
+    失败（模块没装、方法还没实现、弹窗自己抛错）一律给出可见提示，不静默。
+    """
+    try:
+        if importer is None:
+            from rpa_replica import dupkey as importer
+        fn = getattr(importer, "show_repeat_settings", None)
+        if not callable(fn):
+            raise RuntimeError("dupkey.show_repeat_settings 还没有实现")
+        fn(root)
+        return True
+    except Exception as exc:
+        msg = "打不开「重复率」设置：%s" % exc
+        try:
+            if callable(log):
+                log("[重复率] " + msg)
+        except Exception:
+            pass
+        try:
+            if warner is None:
+                from tkinter import messagebox
+                messagebox.showwarning("重复率", msg, parent=root)
+            else:
+                warner(msg)
+        except Exception:
+            pass
+        return False
+
+
+def _ensure_repeat_entry(root, make_button=None):
+    """在首页「其它」行补一个「重复率设置」按钮；幂等。"""
+    if root is None:
+        return False
+    old = getattr(root, "_uiv2_repeat_btn", None)
+    try:
+        if old is not None and old.winfo_exists():
+            return True
+    except Exception:
+        pass
+    row = _find_row(root, REPEAT_ROW_HINTS)
+    if row is None:
+        return False
+    try:
+        if make_button is None:
+            def make_button(parent):
+                return ttk.Button(parent, text=REPEAT_TEXT,
+                                  style="HomeSmall.TButton",
+                                  command=lambda: _open_repeat_settings(root))
+        btn = make_button(row)
+        btn.pack(side="left", padx=(8, 0))
+        root._uiv2_repeat_btn = btn
+        return True
+    except Exception:
+        return False
+
+
+def _row_avail(row, fallback):
+    """横排控件实际可用宽度；控件还没映射到屏幕时返回 0，等切页后再折。"""
+    try:
+        if not row.winfo_viewable():
+            return 0
+    except Exception:
+        return 0
+    try:
+        rw = int(row.winfo_width())
+        if rw > 80:
+            return min(int(fallback), rw)
+    except Exception:
+        pass
+    try:
+        pw = int(row.master.winfo_width())
+        if pw > 80:
+            return min(int(fallback), pw)
+    except Exception:
+        pass
+    return 0
+
+
+def _reflow_row(row, avail, gap=8):
+    """横排控件太宽时按行折排；说明标签另起一行，绝不裁字或丢按钮。"""
+    if row is None or avail <= 0:
+        return False
+    try:
+        kids = [w for w in row.winfo_children()
+                if str(w.winfo_manager()) == "pack"]
+    except Exception:
+        return False
+    if len(kids) < 2:
+        return False
+    try:
+        total = sum(int(w.winfo_reqwidth()) + gap for w in kids)
+    except Exception:
+        return False
+    if total <= avail:
+        return False
+
+    # 先把每个控件原来的 pack 参数记下来；中途任何一步失败都按快照还原。
+    keep = ("side", "fill", "expand", "anchor", "padx", "pady", "ipadx", "ipady")
+    snapshots = []
+    for w in kids:
+        info = {}
+        try:
+            raw = w.pack_info() or {}
+            info = dict((k, raw[k]) for k in keep if k in raw)
+        except Exception:
+            info = {}
+        snapshots.append((w, info))
+
+    labels = []
+    controls = list(kids)
+    # 只把排在最后的说明/状态标签挪到下一行；像「搜索：」这种前置标签
+    # 必须留在输入框旁边，不能被拆散。
+    while controls:
+        try:
+            cls = str(controls[-1].winfo_class())
+        except Exception:
+            cls = ""
+        if cls in ("TLabel", "Label"):
+            labels.insert(0, controls.pop())
+        else:
+            break
+
+    # 交互控件按可用宽度贪心分行；标签统一放到控件下方单独成行，
+    # 避免状态文字把按钮挤到右侧被裁掉，也避免按钮被折成多列高墙。
+    rows = []
+    cur = []
+    cur_w = 0
+    for w in controls:
+        try:
+            ww = int(w.winfo_reqwidth()) + gap
+        except Exception:
+            ww = 80 + gap
+        if cur and cur_w + ww > avail:
+            rows.append(cur)
+            cur = []
+            cur_w = 0
+        cur.append(w)
+        cur_w += ww
+    if cur:
+        rows.append(cur)
+    if not rows and labels:
+        rows.append([])
+
+    maxcols = max([len(r) for r in rows] or [1])
+    moved = []
+    try:
+        # Tk 不允许同一容器混用 pack/grid：先把原 pack 全撤掉，再统一切 grid。
+        for w in kids:
+            w.pack_forget()
+            moved.append(w)
+        for r, rwlist in enumerate(rows):
+            for c, w in enumerate(rwlist):
+                w.grid(row=r, column=c, sticky="w",
+                       padx=(0, gap), pady=2)
+        for j, w in enumerate(labels):
+            w.grid(row=len(rows) + j, column=0, columnspan=maxcols,
+                   sticky="w", padx=(0, gap), pady=(2, 2))
+        return True
+    except Exception:
+        for w in moved:
+            try:
+                w.grid_forget()
+            except Exception:
+                pass
+        for w, info in snapshots:
+            try:
+                w.pack(**info)
+            except Exception:
+                pass
+        return False
+
+
+def _fit_screen(root, plan, scale, log=print):
+    """把主窗口、最小尺寸、导航宽度夹进工作区。"""
+    if root is None:
+        return False
+    _wl, _wt, wr, wb = _work_area(root)
+    avail_w, avail_h = max(1, wr - _wl), max(1, wb - _wt)
+    try:
+        x = int(root.winfo_rootx())
+        y = int(root.winfo_rooty())
+        w = int(root.winfo_width())
+        h = int(root.winfo_height())
+    except Exception:
+        return False
+    if w < 200 or h < 150:
+        return False
+    nw, nh, nmw, nmh = _fit_geometry(w, h, avail_w, avail_h)
+    try:
+        root.maxsize(avail_w, avail_h)
+    except Exception:
+        pass
+    try:
+        mw, mh = root.minsize()
+        if int(mw) > avail_w or int(mh) > avail_h:
+            root.minsize(nmw, nmh)
+    except Exception:
+        pass
+    # 关键：以工作区原点为基准夹，副屏负坐标不能被当成 0 挪回主屏。
+    nx, ny = _clamp_xy(x, y, nw, nh, _wl, _wt, wr, wb)
+    if (nw, nh) != (w, h) or (nx, ny) != (x, y):
+        try:
+            root.geometry("%dx%d+%d+%d" % (nw, nh, nx, ny))
+        except Exception:
+            pass
+    rail = _find_nav_rail(root)
+    if rail is not None:
+        try:
+            k = max(1.0, float(scale or 1.0))
+            rail.configure(width=max(120, int(plan["nav_w"] * k)))
+        except Exception:
+            pass
+    return True
+
+
+def _home_sections(root):
+    """只重排冻结首页的静态说明，不改按钮命令、绑定变量或动态状态。"""
+    row = _row_by_anchor(root, '③ 设置岗位筛选要求')
+    if row is None:
+        return
+    try:
+        home = row.master
+        if getattr(home, '_sections_ready', False):
+            return
+        titles = {'每天就两步：': '运行控制', '提前筛人（': '岗位筛选',
+                  '其它（平时不用动）': '简历与重复率'}
+        style = ttk.Style(root)
+        style.configure('HomeSection.TLabel', foreground=INK, font=(FONT, 13, 'bold'))
+        for w in home.winfo_children():
+            text = _text_of(w)
+            heading = next((v for k, v in titles.items() if text.startswith(k)), None)
+            if heading and isinstance(w, ttk.Label):
+                w.configure(text=heading, style='HomeSection.TLabel')
+                w.pack_configure(pady=(14, 8))
+            elif text.startswith('显示高级功能（'):
+                w.configure(text='显示高级功能：记录、AI 辅助与日志')
+            elif text.startswith('下面的「现在正在干什么」'):
+                w.configure(text='运行进度见下方状态栏')
+        for w in row.winfo_children():
+            if isinstance(w, ttk.Checkbutton) and _text_of(w).startswith('每个岗位开始前'):
+                w.configure(text='每岗暂停，手动筛选后继续')
+        for w in _walk(home):
+            try:
+                if w.winfo_class() == 'TButton' and _text_of(w).startswith('去打招呼页改'):
+                    w.configure(text='去打招呼页改 →')
+            except Exception:
+                pass
+        home._sections_ready = True
+    except (AttributeError, tk.TclError):
+        return
+
+
+def _find_home_card(root):
+    """找到首页滚动 Canvas 和里面那张居中的主卡片 Frame。"""
+    if root is None:
+        return None, None
+    for w in _walk(root):
+        try:
+            if w.winfo_class() != "Canvas":
+                continue
+        except Exception:
+            continue
+        try:
+            kids = w.winfo_children()
+        except Exception:
+            continue
+        for kid in kids:
+            try:
+                if str(kid.winfo_manager()) != "canvas":
+                    continue
+            except Exception:
+                continue
+            for d in _walk(kid):
+                if _text_of(d) == "运行控制":
+                    return w, kid
+    return None, None
+
+
+def _style_page_canvases(root):
+    """页面滚动 Canvas 统一用工作区底色，避免白画布里再套灰块。"""
+    if root is None:
+        return False
+    changed = False
+    for w in _walk(root):
+        try:
+            if w.winfo_class() != "Canvas":
+                continue
+        except Exception:
+            continue
+        try:
+            bg = str(w.cget("bg")).strip().lower()
+            if bg not in ("#ffffff", "#fff", "white"):
+                continue
+            kids = w.winfo_children()
+        except Exception:
+            continue
+        if not any(str(k.winfo_manager()) == "canvas" for k in kids):
+            continue
+        try:
+            w.configure(bg=BG, highlightthickness=0, bd=0)
+            changed = True
+        except Exception:
+            pass
+    return changed
+
+
+def _style_header_status(root):
+    """顶部状态条：默认 TLabel 是灰底，和白色顶栏对齐。"""
+    if root is None:
+        return False
+    for w in _walk(root):
+        try:
+            if w.winfo_class() not in ("Frame", "TFrame"):
+                continue
+        except Exception:
+            continue
+        try:
+            kids = w.winfo_children()
+        except Exception:
+            continue
+        texts = {}
+        for k in kids:
+            t = _text_of(k)
+            if t:
+                texts[t] = k
+        if "客户端：" not in texts or "登录人：" not in texts:
+            continue
+        try:
+            st = ttk.Style(root)
+            st.configure("Header.TLabel", background=CARD, foreground=MUTED,
+                         font=(FONT, 10))
+            st.configure("HeaderValue.TLabel", background=CARD, foreground=INK,
+                         font=(FONT, 10, "bold"))
+        except Exception:
+            pass
+        try:
+            w.configure(bg=CARD)
+        except Exception:
+            pass
+        for k in kids:
+            t = _text_of(k)
+            if not t:
+                continue
+            try:
+                if t.endswith("："):
+                    k.configure(style="Header.TLabel")
+                elif k.winfo_class() == "TLabel":
+                    k.configure(style="HeaderValue.TLabel")
+            except Exception:
+                pass
+        return True
+    return False
+
+
+def _style_home_card(root):
+    """首页：白画布+灰块 -> 冷灰工作区 + 白色主卡片。"""
+    canvas, card = _find_home_card(root)
+    if canvas is None or card is None:
+        return False
+    try:
+        st = ttk.Style(root)
+        st.configure("HomeCardOuter.TFrame", background=CARD, borderwidth=1,
+                     relief="solid", bordercolor=LINE, lightcolor=LINE,
+                     darkcolor=LINE)
+        st.configure("HomeCard.TFrame", background=CARD)
+        st.configure("HomeCard.TLabel", background=CARD, foreground=INK,
+                     font=(FONT, 11))
+        st.configure("HomeCardSection.TLabel", background=CARD, foreground=INK,
+                     font=(FONT, 13, "bold"))
+        st.configure("HomeCard.TSeparator", background="#e5ebf1")
+    except Exception:
+        pass
+    try:
+        canvas.configure(bg=BG, highlightthickness=0, bd=0)
+        card.configure(style="HomeCardOuter.TFrame", padding=(34, 24))
+    except Exception:
+        pass
+    for w in _walk(card):
+        if w is card:
+            continue
+        try:
+            cls = w.winfo_class()
+        except Exception:
+            continue
+        try:
+            if cls == "TFrame":
+                w.configure(style="HomeCard.TFrame")
+            elif cls == "TLabel":
+                cur = str(w.cget("style") or "")
+                txt = _text_of(w)
+                is_head = (txt in ("运行控制", "岗位筛选", "简历与重复率")
+                           or txt.startswith("每天就两步")
+                           or txt.startswith("提前筛人")
+                           or txt.startswith("其它（平时不用动")
+                           or cur in ("HomeSection.TLabel", "HomeCardSection.TLabel"))
+                if is_head:
+                    w.configure(style="HomeCardSection.TLabel", foreground=INK)
+                else:
+                    w.configure(style="HomeCard.TLabel")
+            elif cls == "TCheckbutton":
+                w.configure(style="Card.TCheckbutton")
+            elif cls == "TSeparator":
+                w.configure(style="HomeCard.TSeparator")
+            elif cls == "Frame":
+                w.configure(bg=CARD)
+            elif cls == "Label":
+                w.configure(bg=CARD)
+        except Exception:
+            pass
+    return True
+
+
+def _set_home_scrollbar(canvas, needed):
+    """首页内容装得下时收起右侧滚动条，避免白边上多一根灰条。"""
+    try:
+        parent = canvas.master
+        sb = None
+        for sib in parent.winfo_children():
+            try:
+                if sib is not canvas and sib.winfo_class() in ("TScrollbar", "Scrollbar"):
+                    sb = sib
+                    break
+            except Exception:
+                continue
+        if sb is None:
+            return
+        shown = bool(sb.winfo_manager())
+        if needed:
+            if not shown:
+                try:
+                    sb.pack(side="right", fill="y", before=canvas)
+                except Exception:
+                    sb.pack(side="right", fill="y")
+        elif shown:
+            sb.pack_forget()
+    except Exception:
+        pass
+
+
+def _layout_home_card(root, scale=1.0):
+    """把首页主卡片加宽并居中，消除两侧大片空白。"""
+    canvas, card = _find_home_card(root)
+    if canvas is None or card is None:
+        return False
+    try:
+        canvas.update_idletasks()
+        cw, ch = int(canvas.winfo_width()), int(canvas.winfo_height())
+    except Exception:
+        return False
+    if cw < 200 or ch < 120:
+        return False
+    item = None
+    try:
+        for it in canvas.find_all():
+            if canvas.type(it) != "window":
+                continue
+            try:
+                if str(canvas.itemcget(it, "window")) == str(card):
+                    item = it
+                    break
+            except Exception:
+                pass
+    except Exception:
+        pass
+    if item is None:
+        return False
+    try:
+        k = max(1.0, float(scale or 1.0))
+    except Exception:
+        k = 1.0
+    margin = int(40 * k)
+    card_w = min(cw - 2 * margin, int(1040 * k), int(cw * 0.80))
+    card_w = max(min(int(720 * k), cw - 32), min(card_w, cw - 32))
+    if card_w > cw - 32:
+        card_w = max(320, cw - 32)
+    x = max(16, (cw - card_w) // 2)
+    try:
+        card.update_idletasks()
+        ih = max(int(card.winfo_reqheight()), int(560 * k))
+    except Exception:
+        ih = 620
+    # 内容高于视口时让首页 Canvas 自己滚，不能把卡片高度裁到视口内
+    # （那样子控件会被 Frame 直接截掉，底部按钮看不到）。
+    ih = min(ih, 2400)
+    y = max(12, (ch - ih) // 2) if ch > ih + 24 else 12
+    try:
+        canvas.coords(item, x, y)
+        canvas.itemconfigure(item, width=card_w, height=ih)
+        canvas.configure(scrollregion=(0, 0, cw, max(ch, y + ih + 16)))
+    except Exception:
+        return False
+    try:
+        _set_home_scrollbar(canvas, (y + ih) > ch + 2)
+    except Exception:
+        pass
+    try:
+        if not getattr(canvas, "_uikit_home_bound", False):
+            canvas._uikit_home_bound = True
+            state = {"after": None}
+
+            def _on_cfg(_e=None):
+                try:
+                    if state["after"]:
+                        canvas.after_cancel(state["after"])
+                except Exception:
+                    pass
+
+                def _run():
+                    state["after"] = None
+                    try:
+                        _layout_home_card(root, scale)
+                    except Exception:
+                        pass
+
+                try:
+                    state["after"] = canvas.after(120, _run)
+                except Exception:
+                    pass
+
+            canvas.bind("<Configure>", _on_cfg, add="+")
+    except Exception:
+        pass
+    return True
+
+
+def _find_header_actions(root):
+    """主窗口右上角用 place 挂的账号胶囊/更新/诊断/设置标签。"""
+    found = {}
+    try:
+        slaves = root.place_slaves()
+    except Exception:
+        return found
+    for w in slaves:
+        try:
+            if w.winfo_class() != "Label":
+                continue
+            t = str(w.cget("text") or "")
+        except Exception:
+            continue
+        if "账号：" in t and "交接卡" in t:
+            found["acct"] = w
+        elif t.startswith("检查更新") or "有新版本待应用" in t:
+            found["update"] = w
+        elif t.startswith("导出诊断"):
+            found["diag"] = w
+        elif t.strip() == "更新设置":
+            found["settings"] = w
+    return found
+
+
+def _style_header_action_label(w, bold=False):
+    try:
+        w.configure(bg=CARD, highlightthickness=1, highlightbackground=LINE,
+                    highlightcolor=ACCENT, relief="flat", borderwidth=0,
+                    font=(FONT, 9, "bold") if bold else (FONT, 9),
+                    padx=10, pady=3)
+    except Exception:
+        pass
+    try:
+        w.bind("<Enter>", lambda _e=None, w=w: w.configure(bg="#eef3f8"))
+        w.bind("<Leave>", lambda _e=None, w=w: w.configure(bg=CARD))
+    except Exception:
+        pass
+
+
+def _place_header_label(w, right_px, rw, y):
+    try:
+        xoff = -(int(rw) - int(right_px))
+        info = w.place_info()
+        try:
+            same = (abs(float(info.get("x", 0) or 0) - xoff) < 0.5
+                    and abs(float(info.get("y", 0) or 0) - y) < 0.5
+                    and str(info.get("anchor", "")) == "ne"
+                    and abs(float(info.get("relx", 0) or 0) - 1.0) < 0.001)
+        except Exception:
+            same = False
+        if not same:
+            w.place_configure(relx=1.0, x=xoff, y=int(y), anchor="ne")
+    except Exception:
+        pass
+
+
+def _layout_header_actions(root, scale=1.0):
+    """把右上角 4 个 place 标签排成一行，避免竖着叠到页签上。"""
+    if root is None:
+        return False
+    try:
+        if getattr(root, "_uikit_hdr_busy", False):
+            return False
+        root._uikit_hdr_busy = True
+    except Exception:
+        pass
+    try:
+        labels = _find_header_actions(root)
+        if not labels:
+            return False
+        for key, w in labels.items():
+            _style_header_action_label(w, bold=(key == "acct"))
+        try:
+            root.update_idletasks()
+            rw = int(root.winfo_width())
+        except Exception:
+            rw = 1520
+        if rw < 400:
+            return False
+        order = [labels[k] for k in ("update", "diag", "settings", "acct")
+                 if k in labels]
+        widths = []
+        for w in order:
+            try:
+                widths.append(int(w.winfo_reqwidth()))
+            except Exception:
+                widths.append(120)
+        gap = 8
+        total = sum(widths) + gap * max(0, len(widths) - 1) + 6
+        # 左侧留出导航 + 标题的区域；挤不下时账号胶囊放顶栏、其余放状态条右侧。
+        single = (rw - 14 - total) >= (205 + 370)
+        if single:
+            right = rw - 14
+            for w, wd in zip(reversed(order), reversed(widths)):
+                try:
+                    h = max(26, int(w.winfo_reqheight()))
+                except Exception:
+                    h = 28
+                y = max(8, (58 - h) // 2)
+                _place_header_label(w, right, rw, y)
+                right -= wd + gap
+        else:
+            if "acct" in labels:
+                _place_header_label(labels["acct"], rw - 14, rw, 6)
+            acts = [labels[k] for k in ("update", "diag", "settings")
+                    if k in labels]
+            if acts:
+                widths2 = []
+                for w in acts:
+                    try:
+                        widths2.append(int(w.winfo_reqwidth()))
+                    except Exception:
+                        widths2.append(120)
+                right = rw - 14
+                for w, wd in zip(reversed(acts), reversed(widths2)):
+                    _place_header_label(w, right, rw, 62)
+                    right -= wd + gap
+        if not getattr(root, "_uikit_hdr_bound", False):
+            root._uikit_hdr_bound = True
+            state = {"after": None}
+
+            def _on_cfg(_e=None):
+                if getattr(root, "_uikit_hdr_busy", False):
+                    return
+                try:
+                    if state["after"]:
+                        root.after_cancel(state["after"])
+                except Exception:
+                    pass
+
+                def _run():
+                    state["after"] = None
+                    try:
+                        _layout_header_actions(root, scale)
+                    except Exception:
+                        pass
+
+                try:
+                    state["after"] = root.after(160, _run)
+                except Exception:
+                    pass
+
+            for w in order:
+                try:
+                    w.bind("<Configure>", _on_cfg, add="+")
+                except Exception:
+                    pass
+            try:
+                root.bind("<Configure>", lambda e: (
+                    _on_cfg() if (e is not None and e.widget is root) else None),
+                    add="+")
+            except Exception:
+                pass
+        return True
+    finally:
+        try:
+            root._uikit_hdr_busy = False
+        except Exception:
+            pass
+
+
+def _pad2(v):
+    """把 Tk 的 padx/pady 统一成 (前, 后) 两个整数。"""
+    if isinstance(v, (tuple, list)):
+        if len(v) >= 2:
+            try:
+                return int(float(v[0])), int(float(v[1]))
+            except Exception:
+                return 0, 0
+        if len(v) == 1:
+            try:
+                n = int(float(v[0]))
+                return n, n
+            except Exception:
+                return 0, 0
+        return 0, 0
+    try:
+        n = int(float(v))
+        return n, n
+    except Exception:
+        return 0, 0
+
+
+def _airy_orig(w, mgr):
+    """记录控件第一次被整理前的原始 padx/pady，重复调用不累加。"""
+    cache = getattr(w, "_uikit_airy_orig", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        try:
+            setattr(w, "_uikit_airy_orig", cache)
+        except Exception:
+            return None
+    if mgr not in cache:
+        try:
+            info = w.pack_info() if mgr == "pack" else w.grid_info()
+            cache[mgr] = (_pad2(info.get("padx", 0)),
+                          _pad2(info.get("pady", 0)),
+                          str(info.get("side", "")))
+        except Exception:
+            return None
+    return cache[mgr]
+
+
+def _airy_tree(page, scale=1.0, inside_lf=False):
+    """给一页里的控件加呼吸感：只改 padding/字号，不动命令、变量和布局顺序。
+
+    冻结字节码里表单行 pady=1、分组框 pady=(0,4)、按钮间距 4px，排出来像
+    一张密表。这里按控件类型在原始 padding 上叠加固定留白（用 _uikit_airy_orig
+    缓存原始值，重复调用不会越加越大）。
+    """
+    if page is None:
+        return False
+    try:
+        k = max(1.0, float(scale or 1.0))
+    except Exception:
+        k = 1.0
+    changed = False
+    try:
+        kids = list(page.winfo_children())
+    except Exception:
+        kids = []
+    for w in kids:
+        try:
+            cls = str(w.winfo_class())
+        except Exception:
+            continue
+        is_lf = cls in ("TLabelframe", "Labelframe")
+        try:
+            if is_lf:
+                if cls == "TLabelframe":
+                    pad = (18, 15) if not inside_lf else (12, 10)
+                    w.configure(padding=(_px(k, pad[0]), _px(k, pad[1])))
+                else:
+                    pad = (14, 12) if not inside_lf else (10, 8)
+                    w.configure(padx=_px(k, pad[0]), pady=_px(k, pad[1]))
+                changed = True
+        except Exception:
+            pass
+        mgr = ""
+        try:
+            mgr = str(w.winfo_manager())
+        except Exception:
+            pass
+        if mgr in ("pack", "grid") and cls not in ("TScrollbar", "Scrollbar",
+                                                    "Canvas"):
+            orig = _airy_orig(w, mgr)
+            if orig is not None:
+                ox, oy, side = orig
+                if is_lf:
+                    ex, top, bot = (4, 4, 10) if not inside_lf else (2, 2, 6)
+                elif cls in ("TFrame", "Frame", "TNotebook", "Notebook"):
+                    ex, top, bot = (2, 4, 8) if not inside_lf else (2, 2, 5)
+                elif cls in ("TLabel", "Label"):
+                    ex, top, bot = 1, 2, 4
+                elif cls in ("TButton", "Button", "TCheckbutton", "TRadiobutton",
+                             "Checkbutton", "Radiobutton", "TEntry", "Entry",
+                             "TCombobox", "TSpinbox", "Spinbox", "TMenubutton",
+                             "Menubutton"):
+                    ex, top, bot = 2, 2, 4
+                elif cls in ("TSeparator", "Separator"):
+                    ex, top, bot = 0, 4, 6
+                else:
+                    ex, top, bot = 1, 2, 3
+                if mgr == "grid":
+                    ex = 0
+                if mgr == "pack" and side in ("left", "right"):
+                    ex = 0
+                    top, bot = 2, 2
+                try:
+                    nx = (ox[0] + _px(k, ex), ox[1] + _px(k, ex))
+                    ny = (oy[0] + _px(k, top), oy[1] + _px(k, bot))
+                    if mgr == "pack":
+                        w.pack_configure(padx=nx, pady=ny)
+                    else:
+                        w.grid_configure(padx=nx, pady=ny)
+                    changed = True
+                except Exception:
+                    pass
+        _airy_tree(w, k, inside_lf=(inside_lf or is_lf))
+    return changed
+
+
+def _find_main_notebook(root):
+    """找到主窗口那个含「首页 / 岗位设置」的 TNotebook。"""
+    if root is None:
+        return None
+    for w in _walk(root):
+        try:
+            if w.winfo_class() != "TNotebook":
+                continue
+            texts = [str(w.tab(t, "text")) for t in w.tabs()]
+        except Exception:
+            continue
+        if any("首页" in x for x in texts) and any("岗位设置" in x for x in texts):
+            return w
+    return None
+
+
+def _page_avail_width(root, page, scale=1.0):
+    """页面内容可用的横向宽度（滚动 Canvas 宽度减边距，找不到就用主窗口估）。"""
+    w = page
+    for _ in range(12):
+        if w is None:
+            break
+        try:
+            if w.winfo_class() == "Canvas":
+                cw = int(w.winfo_width())
+                if cw > 120:
+                    return max(320, cw - 40)
+        except Exception:
+            pass
+        w = getattr(w, "master", None)
+    try:
+        k = max(1.0, float(scale or 1.0))
+        return max(320, int(root.winfo_width()) - int(204 * k) - 64)
+    except Exception:
+        return 700
+
+
+def _wrap_long_labels(root, page, scale=1.0):
+    """给长说明标签补 wraplength，避免把整页 Request 宽度撑出视口被裁。
+
+    冻结字节码里大量说明标签没设 wraplength（或设成 900+），在 1366/150%
+    这类屏上会把页面 Canvas 的内容宽度顶到 1300~1550，右边直接被切。
+    这里按页面可用宽度给标签一个上限；短标签不会换行，长说明自动折行。
+    """
+    if page is None:
+        return 0
+    avail = _page_avail_width(root, page, scale)
+    if avail < 220:
+        return 0
+    changed = 0
+    try:
+        nodes = list(_walk(page))
+    except Exception:
+        return 0
+    for w in nodes:
+        try:
+            cls = str(w.winfo_class())
+        except Exception:
+            continue
+        if cls not in ("TLabel", "Label"):
+            continue
+        try:
+            txt = str(w.cget("text") or "")
+        except Exception:
+            txt = ""
+        try:
+            tv = str(w.cget("textvariable") or "")
+        except Exception:
+            tv = ""
+        if not txt.strip() and not tv:
+            continue
+        try:
+            cur = int(float(w.cget("wraplength") or 0))
+        except Exception:
+            cur = 0
+        target = max(200, avail - 64)
+        try:
+            mgr = str(w.winfo_manager())
+        except Exception:
+            mgr = ""
+        if mgr == "grid":
+            try:
+                gi = w.grid_info()
+                col = int(gi.get("column", 0))
+                span = int(gi.get("columnspan", 1))
+                cols = set()
+                for sib in w.master.grid_slaves():
+                    try:
+                        cols.add(int(sib.grid_info().get("column", 0)))
+                    except Exception:
+                        pass
+                ncols = len(cols)
+            except Exception:
+                col, span, ncols = 0, 1, 1
+            if ncols >= 3:
+                if span >= 2:
+                    target = max(220, int(avail * 0.55))
+                elif col == 0:
+                    target = max(110, int(avail * 0.14))
+                else:
+                    target = max(160, int(avail * 0.20))
+        if cur == 0 or cur > target:
+            try:
+                w.configure(wraplength=target)
+                changed += 1
+            except Exception:
+                pass
+    return changed
+
+
+def _tighten_row(row, scale=1.0):
+    """把挤不下的横排按钮换成横向收窄版样式（纵向留白不变）。"""
+    if row is None:
+        return 0
+    changed = 0
+    for c in row.winfo_children():
+        try:
+            cls = str(c.winfo_class())
+            st = str(c.cget("style") or "")
+        except Exception:
+            continue
+        new = None
+        if cls == "TButton":
+            if st == "Primary.TButton":
+                new = "Tight.Primary.TButton"
+            elif st == "Danger.TButton":
+                new = "Tight.Danger.TButton"
+            elif st == "Accent.TButton":
+                new = "Tight.Accent.TButton"
+            elif st in ("", "TButton", "Tight.TButton"):
+                new = "Tight.TButton"
+        elif cls == "TMenubutton":
+            if st in ("", "TMenubutton", "Tight.TMenubutton"):
+                new = "Tight.TMenubutton"
+        if new and new != st:
+            try:
+                c.configure(style=new)
+                changed += 1
+            except Exception:
+                pass
+    if changed:
+        try:
+            row.update_idletasks()
+        except Exception:
+            pass
+    return changed
+
+
+def _wrap_wide_rows(page, avail_w, scale=1.0, log=None):
+    """横排控件总宽超过页面可用宽度时先收窄按钮，仍超宽再折成两列。"""
+    if page is None or avail_w <= 0:
+        return 0
+    wrapped = 0
+    try:
+        nodes = list(_walk(page))
+    except Exception:
+        return 0
+    for w in nodes:
+        try:
+            if getattr(w, "_uikit_wrapped", False):
+                continue
+            kids = list(w.winfo_children())
+            if len(kids) < 2:
+                continue
+            mgrs = [str(c.winfo_manager()) for c in kids]
+            if any(m != "pack" for m in mgrs):
+                continue
+            sides = [str(c.pack_info().get("side", "")) for c in kids]
+            if any(s not in ("left", "right") for s in sides):
+                continue
+            row_avail = _row_avail(w, avail_w)
+            if row_avail <= 0:
+                continue
+            total = sum(int(c.winfo_reqwidth()) for c in kids) + 10 * (len(kids) - 1)
+            if total <= row_avail:
+                continue
+            if _tighten_row(w, scale):
+                total = sum(int(c.winfo_reqwidth()) for c in kids) + 10 * (len(kids) - 1)
+                if total <= row_avail:
+                    w._uikit_wrapped = True
+                    wrapped += 1
+                    if callable(log):
+                        log("[界面] 横排工具条已收窄：%s（%d 个控件，宽 %d ≤ %d）"
+                            % (_text_of(w)[:20] or str(w), len(kids), total, row_avail))
+                    continue
+            if _reflow_row(w, row_avail, gap=6):
+                w._uikit_wrapped = True
+                wrapped += 1
+                if callable(log):
+                    log("[界面] 横排太宽已折行：%s（%d 个控件，宽 %d > %d）"
+                        % (_text_of(w)[:20] or str(w), len(kids), total, row_avail))
+        except Exception:
+            continue
+    return wrapped
+
+
+def _fit_one_canvas(canvas, log=None):
+    """滚动页 Canvas 里的内容宽度跟视口对齐，防止右侧 90px 被切掉。"""
+    if canvas is None:
+        return False
+    try:
+        if getattr(canvas, "_uikit_home_bound", False):
+            return False
+        items = [it for it in canvas.find_all() if canvas.type(it) == "window"]
+        if len(items) != 1:
+            return False
+        it = items[0]
+        child_path = str(canvas.itemcget(it, "window"))
+        if not child_path:
+            return False
+        child = canvas.nametowidget(child_path)
+        cw = int(canvas.winfo_width())
+        ch = int(canvas.winfo_height())
+        if cw < 120 or ch < 60:
+            return False
+        child.update_idletasks()
+        req = int(child.winfo_reqwidth())
+        avail = max(240, cw - 2)
+        if req > avail + 2:
+            # 内容自己收不下来时保持原宽并留痕，不硬裁。
+            try:
+                canvas.configure(scrollregion=canvas.bbox("all"))
+            except Exception:
+                pass
+            return False
+        cur_w = 0
+        try:
+            cur_w = int(float(canvas.itemcget(it, "width") or 0))
+        except Exception:
+            cur_w = 0
+        coords = canvas.coords(it)
+        if cur_w != avail or not coords or int(coords[0]) != 0 or int(coords[1]) != 0:
+            canvas.itemconfigure(it, width=avail)
+            canvas.coords(it, 0, 0)
+        try:
+            rh = int(child.winfo_reqheight())
+            canvas.configure(scrollregion=(0, 0, avail, max(ch, rh)))
+        except Exception:
+            pass
+        if not getattr(canvas, "_uikit_fit_bound", False):
+            canvas._uikit_fit_bound = True
+            state = {"after": None}
+
+            def _on_cfg(_e=None):
+                try:
+                    if state["after"]:
+                        canvas.after_cancel(state["after"])
+                except Exception:
+                    pass
+
+                def _run():
+                    state["after"] = None
+                    try:
+                        _fit_one_canvas(canvas, log)
+                    except Exception:
+                        pass
+
+                try:
+                    state["after"] = canvas.after(80, _run)
+                except Exception:
+                    pass
+
+            try:
+                canvas.bind("<Configure>", _on_cfg, add="+")
+            except Exception:
+                pass
+        return True
+    except Exception:
+        return False
+
+
+def _fit_page_canvases(root, page, scale=1.0, log=None):
+    if page is None:
+        return 0
+    n = 0
+    try:
+        nodes = list(_walk(page))
+    except Exception:
+        return 0
+    for w in nodes:
+        try:
+            if w.winfo_class() == "Canvas" and _fit_one_canvas(w, log):
+                n += 1
+        except Exception:
+            continue
+    return n
+
+
+def _airy_home(root, scale=1.0):
+    """首页卡片内部留白：区块之间、按钮行、说明文字都松一档。"""
+    canvas, card = _find_home_card(root)
+    if canvas is None or card is None:
+        return False
+    try:
+        k = max(1.0, float(scale or 1.0))
+    except Exception:
+        k = 1.0
+    try:
+        kids = list(card.winfo_children())
+    except Exception:
+        return False
+    for w in kids:
+        try:
+            cls = str(w.winfo_class())
+            txt = _text_of(w)
+            if cls == "TLabel":
+                if txt in ("运行控制", "岗位筛选", "简历与重复率"):
+                    w.pack_configure(pady=(_px(k, 10), _px(k, 6)))
+                elif txt.startswith("运行进度见下方"):
+                    w.pack_configure(pady=(_px(k, 4), 0))
+                else:
+                    w.pack_configure(pady=(_px(k, 2), _px(k, 6)))
+            elif cls == "TSeparator":
+                w.pack_configure(pady=(_px(k, 4), _px(k, 8)))
+            elif cls == "TFrame":
+                sub = list(w.winfo_children())
+                is_act = any(_text_of(c).startswith("① 打开并检查") for c in sub)
+                if is_act:
+                    w.pack_configure(pady=(_px(k, 4), _px(k, 6)))
+                    for c in sub:
+                        try:
+                            if c.winfo_class() == "TButton":
+                                c.grid_configure(pady=(0, _px(k, 10)))
+                            elif c.winfo_class() == "TFrame":
+                                c.grid_configure(pady=(0, _px(k, 6)))
+                        except Exception:
+                            pass
+                else:
+                    w.pack_configure(pady=(_px(k, 4), _px(k, 8)))
+                    for c in sub:
+                        try:
+                            if str(c.winfo_manager()) != "pack":
+                                continue
+                            info = c.pack_info()
+                            if str(info.get("side", "")) != "left":
+                                continue
+                            px = _pad2(info.get("padx", 0))
+                            py = _pad2(info.get("pady", 0))
+                            c.pack_configure(padx=(px[0], max(px[1], _px(k, 8))),
+                                             pady=(py[0] + _px(k, 2),
+                                                   py[1] + _px(k, 2)))
+                        except Exception:
+                            pass
+            elif cls == "TCheckbutton":
+                if txt.startswith("显示高级功能"):
+                    w.pack_configure(pady=(_px(k, 8), _px(k, 2)))
+                else:
+                    w.pack_configure(pady=(_px(k, 4), _px(k, 4)))
+        except Exception:
+            pass
+    return True
+
+
+def _airy_tabs(root, scale=1.0, log=None):
+    """对主 Notebook 的所有页做留白整理；当前页再做横排折行和画布对齐。"""
+    nb = _find_main_notebook(root)
+    if nb is None:
+        return False
+    pages = []
+    try:
+        for t in nb.tabs():
+            try:
+                pages.append(nb.nametowidget(str(t)))
+            except Exception:
+                pass
+    except Exception:
+        return False
+    for page in pages:
+        try:
+            _airy_tree(page, scale)
+            _wrap_long_labels(root, page, scale)
+            try:
+                page.update_idletasks()
+            except Exception:
+                pass
+            _wrap_wide_rows(page, _page_avail_width(root, page, scale), scale, log)
+        except Exception:
+            pass
+    try:
+        cur = nb.select()
+        if cur:
+            page = nb.nametowidget(str(cur))
+            _fit_page_canvases(root, page, scale, log)
+    except Exception:
+        pass
+    if not getattr(nb, "_uikit_airy_bound", False):
+        try:
+            nb._uikit_airy_bound = True
+
+            def _on_tab(_e=None):
+                def _run():
+                    try:
+                        cur = nb.select()
+                        if not cur:
+                            return
+                        page = nb.nametowidget(str(cur))
+                        _airy_tree(page, scale)
+                        _wrap_long_labels(root, page, scale)
+                        _wrap_wide_rows(page, _page_avail_width(root, page, scale),
+                                        scale, log)
+                        _fit_page_canvases(root, page, scale, log)
+                        _airy_home(root, scale)
+                        _layout_home_card(root, scale)
+                    except Exception:
+                        pass
+
+                try:
+                    root.after(120, _run)
+                except Exception:
+                    pass
+
+            nb.bind("<<NotebookTabChanged>>", _on_tab, add="+")
+        except Exception:
+            pass
+    # 页面里还有嵌套 Notebook（岗位设置的内页、候选人简历/对话页签）：
+    # 内页切出来时同样按真实容器宽度做横排折行，避免隐藏时测不到宽度。
+    try:
+        for w in _walk(root):
+            if w is nb:
+                continue
+            try:
+                if w.winfo_class() != "TNotebook":
+                    continue
+            except Exception:
+                continue
+            if getattr(w, "_uikit_inner_airy_bound", False):
+                continue
+            w._uikit_inner_airy_bound = True
+
+            def _mk_inner(nb2):
+                def _on_inner(_e=None):
+                    def _run():
+                        try:
+                            cur2 = nb2.select()
+                            if not cur2:
+                                return
+                            p2 = nb2.nametowidget(str(cur2))
+                            _airy_tree(p2, scale)
+                            _wrap_long_labels(root, p2, scale)
+                            _wrap_wide_rows(
+                                p2, _page_avail_width(root, p2, scale), scale, log)
+                            _fit_page_canvases(root, p2, scale, log)
+                        except Exception:
+                            pass
+
+                    try:
+                        root.after(120, _run)
+                    except Exception:
+                        pass
+
+                return _on_inner
+
+            w.bind("<<NotebookTabChanged>>", _mk_inner(w), add="+")
+    except Exception:
+        pass
+    return True
+
+
+def _polish_layout(root, scale, log=print):
+    """一次性的前台整理：紧凑样式 -> 夹窗口 -> 重复率入口 -> 横排换行。"""
+    if root is None:
+        return False
+    try:
+        root.configure(bg=BG)
+    except Exception:
+        pass
+    _wl, _wt, wr, wb = _work_area(root)
+    plan = _compact_plan(wr - _wl, wb - _wt, scale)
+    _apply_compact_style(root, plan, scale)
+    _fit_screen(root, plan, scale, log)
+    _ensure_repeat_entry(root)
+    _home_sections(root)
+    _style_page_canvases(root)
+    _style_header_status(root)
+    _layout_header_actions(root, scale)
+    if not getattr(root, "_uikit_hdr_retry", False):
+        root._uikit_hdr_retry = True
+        for _ms in (3300, 3900, 4700, 5600):
+            try:
+                root.after(_ms, lambda s=scale: _layout_header_actions(root, s))
+            except Exception:
+                pass
+    _style_home_card(root)
+    try:
+        _airy_tabs(root, scale, log)
+        _airy_home(root, scale)
+    except Exception as exc:
+        try:
+            if callable(log):
+                log("[界面] 留白整理跳过（不影响使用）：%s" % exc)
+        except Exception:
+            pass
+    _layout_home_card(root, scale)
+    try:
+        k = max(1.0, float(scale or 1.0))
+        w = int(root.winfo_width())
+        content_w = max(280, w - int(plan["nav_w"] * k) - 56)
+    except Exception:
+        content_w = 700
+    changed = []
+    for text in ("③ 设置岗位筛选要求", "下载简历"):
+        row = _row_by_anchor(root, text)
+        if row is not None and _reflow_row(row, content_w):
+            changed.append(text)
+    if callable(log):
+        log("[界面] 前台整理：%s，导航 %dpx，可用 %dx%d%s"
+            % ("紧凑" if plan["compact"] else "常规", plan["nav_w"],
+               wr - _wl, wb - _wt,
+               ("，横排换行：" + "/".join(changed)) if changed else ""))
+    root._uiv2_polished = True
+    return True
+
+
+def _schedule_polish(root, scale, log=print):
+    """等主程序/winbig/winclamp 都摆完再整理；两次，第二次兜晚到的几何。"""
+    try:
+        key = id(root)
+    except Exception:
+        key = None
+    if key is not None and key in _UI2["scheduled"]:
+        return False
+    if key is not None:
+        _UI2["scheduled"].add(key)
+
+    def once(_attempt=0):
+        if getattr(root, "_uiv2_polished", False) and _attempt == 0:
+            return
+        try:
+            _polish_layout(root, scale, log)
+        except Exception as exc:
+            try:
+                if callable(log):
+                    log("[界面] 前台整理跳过（不影响使用）：%s" % exc)
+            except Exception:
+                pass
+
+    try:
+        root.after(800, lambda: once(0))
+        root.after(1600, lambda: once(1))
+    except Exception:
+        once(0)
+    return True
+
+
+def _smooth_scroll_classes(root, log=print):
+    """全局滚轮路由器（2026-11-22 重写）。
+
+    规则：滚轮永远滚「光标下第一个真正能滚的控件」；滚到头就冒泡给外层
+    容器（比如岗位设置页的 canvas）；谁也滚不了就不动。Spinbox / 下拉框
+    不再被滚轮误改值。
+
+    为什么重写：pyc 里每页自己 bind_all('<MouseWheel>') 滚页面 canvas，
+    只在悬着空白/标签时好使 —— 悬在输入框、列表、文本框上就失灵（列表/
+    文本框被各自的类绑定吃掉，页面 canvas 收不到）。用户反馈的
+    「岗位设置滑不动」就是这批控件陷阱。这里统一成一个路由器，类绑定 +
+    bind_all 全指到它，pyc 原来那两个 bind_all 处理器直接被顶掉。
+
+    合帧保留：滚轮事件攒 ~20ms 一帧再滚，触摸板小步刷事件不一顿一顿。
+
+    2026-11-27 补：用户「岗位画像里面，我滑都滑不动」。⑤ 画像 那个「其它」
+    备注框是 tk.Text(height=2)，没有自己的滚动条，内容一超长 yview 就不是
+    全量视图，路由器按「先滚光标下能滚的控件」把它自己滚了 —— 2 行高的框
+    里滚几行谁看得出来，外层页面一动不动。现在按有没有自带滚动条分流：
+      · 有 yscrollcommand 的 Text（日志/JD/历史/记录详情）＝阅读窗，先滚它；
+      · 没有的（画像备注、候选人备注这类表单框）＝不吃滚轮，直接交给外层页面；
+      · 表格/列表/阅读窗滚到头，一样冒泡给外层；
+      · 一路爬上去都没有能滚的容器（弹出的小窗口里的 Text），才滚 Text 自己。
+    """
+    per_w = {}
+
+    def smooth(w, units):
+        q = per_w.setdefault(w, {"n": 0.0, "job": None})
+        q["n"] += units
+        if q["job"] is None:
+            def flush():
+                q["job"] = None
+                n = int(q["n"])
+                if n:
+                    try:
+                        w.yview_scroll(n, "units")
+                    except Exception:
+                        pass
+                    q["n"] -= n
+            try:
+                q["job"] = root.after(20, flush)
+            except Exception:
+                q["n"] = 0.0
+
+    def _pending(w):
+        """还有多少单位排在那 20ms 的帧里没滚出去（判断「到头了」时要算上）。"""
+        q = per_w.get(w)
+        try:
+            return int(q["n"]) if q else 0
+        except Exception:
+            return 0
+
+    def _can_move(w, d):
+        """这个控件按 d 方向还能不能滚（算上攒在队列里的量）。"""
+        if _pending(w) * d > 0:
+            return True
+        try:
+            f0, f1 = w.yview()
+        except Exception:
+            return False
+        return (d < 0 and f0 > 0.0001) or (d > 0 and f1 < 0.999)
+
+    def _text_owns_scroll(w):
+        """Text 自带滚动条（yscrollcommand 非空）才算阅读窗，否则是表单框。"""
+        try:
+            return bool(str(w.cget("yscrollcommand")).strip())
+        except Exception:
+            return False
+
+    def router(event):
+        d = -1 if event.delta > 0 else 1
+        try:
+            node = root.winfo_containing(root.winfo_pointerx(),
+                                         root.winfo_pointery())
+        except Exception:
+            node = None
+        hit_text = None          # 光标下那个「表单 Text」，最后兜底用
+        depth = 0
+        while node is not None and depth < 30:
+            depth += 1
+            try:
+                cls = node.winfo_class()
+            except Exception:
+                return "break"
+            if cls in ("Treeview", "Listbox"):
+                if _can_move(node, d):
+                    smooth(node, d * 3)
+                    return "break"
+                # 到头了：冒泡给外层（页面 canvas）
+            elif cls == "Text":
+                if _text_owns_scroll(node):
+                    if _can_move(node, d):
+                        smooth(node, d * 3)
+                        return "break"
+                    # 阅读窗滚到头：交给外层页面
+                else:
+                    # 表单备注框（⑤ 画像「其它」、候选人备注…）：不吃滚轮。
+                    # 2 行高的框自己滚等于没滚，用户看到的就是「滑不动」。
+                    hit_text = node
+            elif cls == "Canvas":
+                sr = ""
+                try:
+                    sr = str(node.cget("scrollregion")).strip()
+                except Exception:
+                    sr = ""
+                if sr and sr != "0 0 0 0" and _can_move(node, d):
+                    try:
+                        inc = float(node.cget("yscrollincrement") or 0)
+                    except Exception:
+                        inc = 0
+                    # yscrollincrement 没设时 1 unit ≈ 1/10 视口 ——
+                    # 一格只滚一成，岗位设置那种几屏长的页面要滚 30 格，
+                    # 体感就是「卡卡的」；改成 3 单位 ≈ 30% 视口/格
+                    smooth(node, d * 3 if inc <= 0 else d * 100.0 / inc)
+                    return "break"
+                # 空 scrollregion / 已到底 / 内容没溢出（年龄滑轨、⑥ 的内层
+                # 画布之类）：冒泡，别把滚轮吃死
+            try:
+                parent = node.winfo_parent()
+                node = root.nametowidget(parent) if parent else None
+            except Exception:
+                node = None
+        # 爬到头也没找到能滚的容器：光标下要真是溢出的 Text，就滚它自己
+        # （open_screen_window 那种独立小窗里的文本，没有页面 canvas 可交）。
+        if hit_text is not None and _can_move(hit_text, d):
+            smooth(hit_text, d * 3)
+        return "break"
+
+    for cls in ("Treeview", "Text", "Listbox", "Canvas", "TSpinbox",
+                "TCombobox", "TEntry", "TFrame", "TLabel", "TLabelframe",
+                "TNotebook", "TButton", "TCheckbutton", "TRadiobutton",
+                "Entry", "Spinbox", "Frame", "Label", "Checkbutton",
+                "Radiobutton", "Scale"):
+        try:
+            root.bind_class(cls, "<MouseWheel>", router)
+        except Exception:
+            pass
+    try:
+        # 顶掉 pyc 里 _home_wheel / _pwheel 两个 bind_all（单一通路，不叠加）
+        root.bind_all("<MouseWheel>", router)
+    except Exception:
+        pass
+    return True
+
+
+def _bump_combobox_fonts_later(root, log=print):
+    """pyc 建下拉框时可能显式传了小字号，option_add 管不着。
+    起来之后过两遍，把所有 TCombobox 的字号统一提到 11。"""
+    def bump():
+        n = 0
+
+        def walk(w):
+            nonlocal n
+            for c in w.winfo_children():
+                try:
+                    if c.winfo_class() == "TCombobox":
+                        c.configure(font=(FONT, 11))
+                        n += 1
+                except Exception:
+                    pass
+                walk(c)
+
+        try:
+            walk(root)
+        except Exception:
+            pass
+        if n:
+            log("[ui] 下拉框字号已提到 11pt（%d 个）" % n)
+
+    for delay in (1500, 4000):
+        try:
+            root.after(delay, bump)
+        except Exception:
+            pass
+
+
+def ui_scale():
+    """界面缩放上限（相对 96 DPI = 1.0）。只降不升。
+
+    2026-11-26 现场：这台机器 Windows 缩放 150%，Tk 的 tk-scaling 被设成 2.00，
+    而主程序的布局（Frame/LabelFrame/按钮排）是按 96 DPI 的像素排的 —— 字号按 pt
+    自动放大 1.5 倍、容器宽度一个像素都没变，于是「保存方案（写进 config.json）…
+    删除」那一排按钮、筛选条件的小节标题、底部状态行全被右侧切掉。
+    用户原话「这完全就是搞笑呢」。
+
+    第 1 步（install_scale_clamp）：主程序建 BossGreetApp 时把 scale 参数夹住 ——
+    窗口 1390×860 是按 scale 乘的，1.5 倍就是 2085×1290，屏幕只有 1920×1080，
+    geometry 被夹成 1804×993，页面还按 2085 摆 → 右侧直接切。
+    第 2 步（normalize_scaling）：apply 之前把 tk-scaling 同步收到 96/72 × 同一系数，
+    字号、表格行高、padding 跟着一起收，不会出现「字大容器小」。
+    只夹高 DPI、不放大低 DPI（96 DPI 的机器两步都是空操作）。
+    想调就设环境变量 BOSS_UI_SCALE（1.0 = 跟 100% 一样大，1.5 = 现在的样子也就是会切）。
+    默认 1.2：字号比 100% 大一档，窗口 1390×860 → 1668×993，在本机 1920×1080 上
+    宽度够、高度正好是屏高的 92%，那排 24+10+17+14+18 个字符宽的按钮不会顶出去。
+    """
+    try:
+        k = float(os.environ.get("BOSS_UI_SCALE") or 1.2)
+    except Exception:
+        k = 1.2
+    return max(0.9, min(1.5, k))
+
+
+def normalize_scaling(root, log=print, scale=None):
+    """把 tk-scaling 夹到「96 DPI × ui_scale()」以内，返回 (改前, 生效系数)。
+
+    生效系数是相对 96 DPI 的倍率，直接喂给 ui_theme.apply / restyle 做 padding。
+    例：144 DPI（tk-scaling 2.00）→ 1.600，系数 1.2；96 DPI（1.333）不动，系数 1.0。
+    """
+    cap = ui_scale()
+    if scale is not None:
+        try:
+            cap = min(cap, float(scale))
+        except Exception:
+            pass
+    target = (96.0 / 72.0) * cap
+    try:
+        before = float(root.tk.call("tk", "scaling"))
+    except Exception:
+        before = target
+    after = min(before, target) if before > 0 else target
+    if abs(before - after) > 0.01:
+        try:
+            root.tk.call("tk", "scaling", after)
+        except Exception as exc:
+            log("[ui] tk-scaling 没改上（不影响使用）：%s" % exc)
+            after = before
+        else:
+            log("[ui] 界面缩放收窄：tk-scaling %.2f → %.2f（%.0f%% 缩放下字号按 pt 放大，"
+                "布局却按 96 DPI 排，右侧会被切；BOSS_UI_SCALE=%.2f 可调）"
+                % (before, after, before * 75.0, cap))
+    k = after * 72.0 / 96.0
+    return (before, max(0.85, min(cap, k)))
+
+
+def restyle(root, scale=1.0, log=print):
+    """覆盖同名 ttk 样式。重复调用安全。"""
+    st = ttk.Style(root)
+    try:
+        if st.theme_use() != "clam":
+            st.theme_use("clam")
+    except Exception:
+        pass
+
+    def font(size, weight="normal"):
+        return (FONT, size, weight)
+
+    # ---------------- 基础表面 / 文本 ----------------
+    st.configure("TFrame", background=BG)
+    st.configure("Card.TFrame", background=CARD)
+    st.configure("TLabel", background=BG, foreground=INK, font=font(11))
+    st.configure("Muted.TLabel", background=BG, foreground=MUTED, font=font(10))
+
+    # ---------------- 按钮：无边、色块 ----------------
+    btn_common = dict(relief="flat", focuscolor=SOFT,
+                      borderwidth=0, font=font(11))
+    st.configure("TButton", padding=(_px(scale, 18), _px(scale, 10)),
+                 background=SOFT, foreground=INK, bordercolor=SOFT,
+                 lightcolor=SOFT, darkcolor=SOFT, **btn_common)
+    st.map("TButton",
+           background=[("disabled", DISABLED_BG), ("pressed", SOFT_HOVER),
+                       ("active", SOFT_HOVER)],
+           foreground=[("disabled", FAINT)],
+           bordercolor=[("active", SOFT_HOVER), ("pressed", SOFT_HOVER)])
+
+    # 主操作：蓝实心白字，一页只有一颗
+    st.configure("Primary.TButton", padding=(_px(scale, 22), _px(scale, 12)),
+                 background=ACCENT, foreground="#ffffff", bordercolor=ACCENT,
+                 lightcolor=ACCENT, darkcolor=ACCENT, relief="flat",
+                 focuscolor=ACCENT, borderwidth=0, font=font(11, "bold"))
+    st.map("Primary.TButton",
+           background=[("disabled", "#c7d6f5"), ("pressed", ACCENT_DARK),
+                       ("active", ACCENT_DARK)],
+           foreground=[("disabled", "#f2f6ff")])
+
+    # 首页两颗大按钮
+    st.configure("HomeBig.TButton", padding=(_px(scale, 22), _px(scale, 16)),
+                 background="#eef2f7", foreground=INK, bordercolor="#eef2f7",
+                 lightcolor="#eef2f7", darkcolor="#eef2f7", relief="flat",
+                 focuscolor="#eef2f7", borderwidth=0, font=font(13))
+    st.map("HomeBig.TButton",
+           background=[("disabled", DISABLED_BG), ("pressed", "#d9e4f5"),
+                       ("active", "#e3ebf7")],
+           foreground=[("disabled", FAINT)])
+
+    st.configure("HomeBigMain.TButton",
+                 padding=(_px(scale, 22), _px(scale, 20)),
+                 background=ACCENT, foreground="#ffffff", bordercolor=ACCENT,
+                 lightcolor=ACCENT, darkcolor=ACCENT, relief="flat",
+                 focuscolor=ACCENT, borderwidth=0, font=font(14, "bold"))
+    st.map("HomeBigMain.TButton",
+           background=[("disabled", "#c7d6f5"), ("pressed", ACCENT_DARK),
+                       ("active", ACCENT_DARK)])
+
+    st.configure("HomeBigStop.TButton",
+                 padding=(_px(scale, 20), _px(scale, 13)),
+                 background="#f1f5f9", foreground=MUTED, bordercolor="#f1f5f9",
+                 lightcolor="#f1f5f9", darkcolor="#f1f5f9", relief="flat",
+                 focuscolor="#f1f5f9", borderwidth=0, font=font(11))
+    st.map("HomeBigStop.TButton",
+           background=[("disabled", DISABLED_BG), ("pressed", "#d9e4f5"),
+                       ("active", "#e8eefc")],
+           foreground=[("disabled", FAINT)])
+
+    st.configure("HomeSmall.TButton", padding=(_px(scale, 16), _px(scale, 9)),
+                 background="#eef2f7", foreground="#475569",
+                 bordercolor="#eef2f7", lightcolor="#eef2f7",
+                 darkcolor="#eef2f7", relief="flat", focuscolor="#eef2f7",
+                 borderwidth=0, font=font(11))
+    st.map("HomeSmall.TButton",
+           background=[("active", "#e3ebf7"), ("pressed", "#d9e4f5")],
+           foreground=[("active", INK)])
+
+    st.configure("Ghost.TButton", padding=(_px(scale, 12), _px(scale, 6)),
+                 background=CARD, foreground=MUTED, bordercolor=CARD,
+                 lightcolor=CARD, darkcolor=CARD, relief="flat",
+                 focuscolor=CARD, borderwidth=0, font=font(11))
+    st.map("Ghost.TButton",
+           background=[("active", ACCENT_SOFT), ("pressed", ACCENT_SOFT)],
+           foreground=[("active", ACCENT)])
+
+    st.configure("Accent.TButton", padding=(_px(scale, 18), _px(scale, 10)),
+                 background=ACCENT_SOFT, foreground=ACCENT,
+                 bordercolor=ACCENT_SOFT, lightcolor=ACCENT_SOFT,
+                 darkcolor=ACCENT_SOFT, relief="flat", focuscolor=ACCENT_SOFT,
+                 borderwidth=0, font=font(11, "bold"))
+    st.map("Accent.TButton",
+           background=[("active", "#e0e9fd"), ("pressed", "#e0e9fd")])
+
+    st.configure("Danger.TButton", padding=(_px(scale, 22), _px(scale, 12)),
+                 background=RED_SOFT, foreground=RED, bordercolor=RED_SOFT,
+                 lightcolor=RED_SOFT, darkcolor=RED_SOFT, relief="flat",
+                 focuscolor=RED_SOFT, borderwidth=0, font=font(11, "bold"))
+    st.map("Danger.TButton",
+           background=[("disabled", DISABLED_BG), ("active", "#fde8e8"),
+                       ("pressed", "#fde8e8")],
+           foreground=[("disabled", FAINT)])
+
+    st.configure("TMenubutton", padding=(_px(scale, 18), _px(scale, 10)),
+                 background=SOFT, foreground=INK, bordercolor=SOFT,
+                 lightcolor=SOFT, darkcolor=SOFT, relief="flat",
+                 arrowcolor=MUTED, font=font(11))
+
+    # 密集横排工具条专用：横向收窄、纵向留白不变，防止整行被挤出窗口。
+    st.configure("Tight.TButton", padding=(_px(scale, 8), _px(scale, 9)),
+                 background=SOFT, foreground=INK, bordercolor=SOFT,
+                 lightcolor=SOFT, darkcolor=SOFT, relief="flat",
+                 focuscolor=SOFT, borderwidth=0, font=font(11))
+    st.map("Tight.TButton",
+           background=[("disabled", DISABLED_BG), ("pressed", SOFT_HOVER),
+                       ("active", SOFT_HOVER)],
+           foreground=[("disabled", FAINT)],
+           bordercolor=[("active", SOFT_HOVER), ("pressed", SOFT_HOVER)])
+    st.configure("Tight.Primary.TButton",
+                 padding=(_px(scale, 10), _px(scale, 11)),
+                 background=ACCENT, foreground="#ffffff", bordercolor=ACCENT,
+                 lightcolor=ACCENT, darkcolor=ACCENT, relief="flat",
+                 focuscolor=ACCENT, borderwidth=0, font=font(11, "bold"))
+    st.map("Tight.Primary.TButton",
+           background=[("disabled", "#c7d6f5"), ("pressed", ACCENT_DARK),
+                       ("active", ACCENT_DARK)],
+           foreground=[("disabled", "#f2f6ff")])
+    st.configure("Tight.Danger.TButton",
+                 padding=(_px(scale, 10), _px(scale, 11)),
+                 background=RED_SOFT, foreground=RED, bordercolor=RED_SOFT,
+                 lightcolor=RED_SOFT, darkcolor=RED_SOFT, relief="flat",
+                 focuscolor=RED_SOFT, borderwidth=0, font=font(11, "bold"))
+    st.map("Tight.Danger.TButton",
+           background=[("disabled", DISABLED_BG), ("active", "#fde8e8"),
+                       ("pressed", "#fde8e8")],
+           foreground=[("disabled", FAINT)])
+    st.configure("Tight.Accent.TButton",
+                 padding=(_px(scale, 8), _px(scale, 9)),
+                 background=ACCENT_SOFT, foreground=ACCENT,
+                 bordercolor=ACCENT_SOFT, lightcolor=ACCENT_SOFT,
+                 darkcolor=ACCENT_SOFT, relief="flat", focuscolor=ACCENT_SOFT,
+                 borderwidth=0, font=font(11, "bold"))
+    st.map("Tight.Accent.TButton",
+           background=[("active", "#e0e9fd"), ("pressed", "#e0e9fd")])
+    st.configure("Tight.TMenubutton", padding=(_px(scale, 8), _px(scale, 9)),
+                 background=SOFT, foreground=INK, bordercolor=SOFT,
+                 lightcolor=SOFT, darkcolor=SOFT, relief="flat",
+                 arrowcolor=MUTED, font=font(11))
+
+    # ---------------- 勾选 / 单选：扁平小方块 ----------------
+    for name, bgc in (("TCheckbutton", CARD), ("TRadiobutton", CARD),
+                      ("Card.TCheckbutton", CARD),
+                      ("Card.TRadiobutton", CARD)):
+        st.configure(name, background=bgc, foreground=INK,
+                     focuscolor=bgc, indicatorcolor=ACCENT,
+                     indicatorbackground=CARD,
+                     upperbordercolor="#cbd5e1",
+                     lowerbordercolor="#cbd5e1",
+                     padding=(_px(scale, 4), _px(scale, 7)),
+                     font=font(11))
+        st.map(name,
+               background=[("active", bgc)],
+               indicatorbackground=[("selected", ACCENT_SOFT),
+                                    ("active", "#f8fafc")])
+
+    # ---------------- 输入框 / 下拉 ----------------
+    st.configure("TEntry", padding=(_px(scale, 12), _px(scale, 8)),
+                 fieldbackground=CARD, foreground=INK, insertcolor=INK,
+                 bordercolor=LINE, lightcolor=LINE, darkcolor=LINE)
+    st.map("TEntry", bordercolor=[("focus", "#93c5fd")],
+           fieldbackground=[("readonly", SOFT)])
+
+    st.configure("TCombobox", padding=(_px(scale, 12), _px(scale, 7)),
+                 fieldbackground=CARD, background=CARD, foreground=INK,
+                 arrowcolor=MUTED, bordercolor=LINE,
+                 lightcolor=LINE, darkcolor=LINE)
+    st.map("TCombobox",
+           fieldbackground=[("readonly", CARD), ("active", "#f8fafc")],
+           selectbackground=[("readonly", CARD)],
+           selectforeground=[("readonly", INK)],
+           bordercolor=[("focus", "#93c5fd")])
+
+    # ---------------- 表格 ----------------
+    st.configure("Treeview", rowheight=_px(scale, 40), font=font(11),
+                 background=CARD, fieldbackground=CARD, foreground=INK,
+                 bordercolor=CARD, borderwidth=0)
+    st.configure("Treeview.Heading", font=font(11), padding=(_px(scale, 10),
+                                                           _px(scale, 12)),
+                 background=CARD, foreground=FAINT, relief="flat",
+                 bordercolor=CARD)
+    st.map("Treeview.Heading", background=[("active", CARD)])
+    st.map("Treeview", background=[("selected", ACCENT_SOFT)],
+           foreground=[("selected", "#1e3a8a")])
+
+    # ---------------- 滚动条：细灰条 ----------------
+    for name in ("TScrollbar", "Vertical.TScrollbar", "Horizontal.TScrollbar"):
+        st.configure(name, background="#cbd5e1", troughcolor="#f8fafc",
+                     bordercolor="#f8fafc", lightcolor="#cbd5e1",
+                     darkcolor="#cbd5e1", arrowcolor="#94a3b8",
+                     gripcount=0, arrowsize=_px(scale, 11),
+                     width=_px(scale, 11))
+        st.map(name, background=[("active", "#94a3b8")])
+
+    # ---------------- 页签 / 分隔 / 进度 ----------------
+    st.configure("TNotebook", background=BG, bordercolor=BG,
+                 lightcolor=BG, darkcolor=BG, tabmargins=(0, 0, 0, 0))
+    st.configure("TNotebook.Tab", padding=(_px(scale, 24), _px(scale, 11)),
+                 background=BG, foreground=MUTED, bordercolor=BG,
+                 lightcolor=BG, darkcolor=BG, font=font(11))
+    st.map("TNotebook.Tab",
+           font=[("selected", (FONT, 12, "bold"))],
+           background=[("selected", CARD), ("active", "#eceff7")],
+           foreground=[("selected", ACCENT), ("active", INK)])
+    # 主界面用的是 Panel.TNotebook 命名样式，页签样式要一并覆盖。
+    try:
+        st.configure("Panel.TNotebook", background=BG, bordercolor=BG,
+                     lightcolor=BG, darkcolor=BG, tabmargins=(0, 0, 0, 0))
+        st.configure("Panel.TNotebook.Tab",
+                     padding=(_px(scale, 24), _px(scale, 11)),
+                     background=BG, foreground=MUTED, bordercolor=BG,
+                     lightcolor=BG, darkcolor=BG, font=font(11))
+        st.map("Panel.TNotebook.Tab",
+               font=[("selected", (FONT, 12, "bold"))],
+               background=[("selected", CARD), ("active", "#eceff7")],
+               foreground=[("selected", ACCENT), ("active", INK)])
+    except Exception:
+        pass
+    try:
+        st.configure("TLabelframe.Label", foreground=INK,
+                     font=font(11, "bold"))
+    except Exception:
+        pass
+
+    st.configure("TSeparator", background="#eef1f6")
+    st.configure("Horizontal.TProgressbar", background=ACCENT,
+                 troughcolor=SOFT, bordercolor=SOFT, lightcolor=ACCENT,
+                 darkcolor=ACCENT, thickness=_px(scale, 8))
+
+    # ttk 滑块输入（有就顺手管一下）
+    try:
+        st.configure("TSpinbox", padding=(_px(scale, 8), _px(scale, 4)),
+                     fieldbackground=CARD, foreground=INK, arrowcolor=MUTED,
+                     bordercolor=LINE, lightcolor=LINE, darkcolor=LINE)
+        st.map("TSpinbox", bordercolor=[("focus", "#93c5fd")],
+               fieldbackground=[("readonly", SOFT)])
+    except Exception:
+        pass
+
+    # 老式 tk 控件：option 数据库是唯一的口子（不是 ttk，改不了 style）
+    _classic_defaults(root, scale)
+    # 导航栏：等 _sync_nav 建完行再刷
+    _patch_nav()
+
+    # 菜单（右键/下拉）也统一
+    root.option_add("*Menu.background", CARD)
+    root.option_add("*Menu.foreground", INK)
+    root.option_add("*Menu.activeBackground", ACCENT_SOFT)
+    root.option_add("*Menu.activeForeground", ACCENT)
+    root.option_add("*Menu.borderWidth", 1)
+    root.option_add("*TCombobox*Listbox.background", CARD)
+    root.option_add("*TCombobox*Listbox.foreground", INK)
+    root.option_add("*TCombobox*Listbox.selectBackground", ACCENT_SOFT)
+    root.option_add("*TCombobox*Listbox.selectForeground", "#1e3a8a")
+    # 2026-11-25 11:2x 真凶：这里原来是「族名 + 空格 + 11」直接拼成一个字符串，
+    # 字体族带空格却没加大括号 —— Tk 解析时把 "Microsoft" 当族名、把 "YaHei" 当字号，
+    # 于是 ttk::combobox::Post 一建弹层就抛
+    #     TclError: expected integer but got "YaHei"
+    # 弹层建了一半就死，winfo ismapped 永远是 0（日志里就是
+    #     [选岗位] 弹层：mapped=0 geometry=200x200+0+0 行数=-1
+    # 连点 8 次全一样）。用户看到的就是「岗位下拉只有一个岗位 / 点不开」。
+    # 实测同一条规则还会打到自己弹的 tk.Listbox（弹窗挂在 combobox 底下，路径命中
+    # *TCombobox*Listbox.font），所以连兜底列表都弹不出来。
+    # 修法就是把族名括起来，语法合法的字体串：{Microsoft YaHei UI} 11。
+    root.option_add("*TCombobox*Listbox.font", "{%s} 11" % FONT)
+
+    # 全局滚轮合帧 + 下拉框字号兜底（选人的时候别太小）
+    _smooth_scroll_classes(root)
+    _bump_combobox_fonts_later(root, log)
+
+    try:
+        log("[ui] scale=%s tk-scaling=%.2f dpi=%.0f" % (
+            scale,
+            float(root.tk.call("tk", "scaling")),
+            float(ctypes.windll.user32.GetDpiForSystem())))
+    except Exception:
+        pass
+
+    if callable(log):
+        log("[ui] 现代扁平样式已压上（按钮/勾选/滚动条/表格）")
+    return True
+
+
+def install_scale_clamp(log=print):
+    """把 BossGreetApp 拿到的 scale 夹到 ui_scale() 以内（只降不升）。
+
+    原版 _main 的顺序是：scale = dpi_scale()（150% → 1.5）→
+    root.tk.call("tk","scaling", 1.5×96/72) → BossGreetApp(root, scale)。
+    而页面是按 1390×860 再乘 scale 摆的：2085×1290 的窗口在 1920×1080 屏上被夹成
+    1804×993，右侧「保存方案（写进 config.json）…删除」那排按钮和底部状态行直接被切。
+
+    光把字号收回来不够（容器宽度也是乘 scale 算的），所以这里在 pyc **建类的瞬间**
+    包一层 __init__，把 scale 参数夹住 —— 不改 pyc、不改 boot.pyw。
+    低 DPI（scale ≤ 上限）原样放行，不动。
+    """
+    try:
+        import builtins
+    except Exception:
+        return False
+    if getattr(builtins, "_boss_ui_scale_clamped", False):
+        return False
+    orig_build_class = builtins.__build_class__
+    cap = ui_scale()
+    done = {"n": 0}
+
+    def build_class(func, name, *bases, **kw):
+        cls = orig_build_class(func, name, *bases, **kw)
+        if name != "BossGreetApp":
+            return cls
+        try:
+            init = cls.__init__
+
+            def _init(self, *a, **k):
+                try:
+                    if "scale" in k:
+                        k = dict(k)
+                        k["scale"] = min(float(k["scale"]), cap)
+                    elif len(a) >= 2:
+                        a = list(a)
+                        a[1] = min(float(a[1]), cap)
+                except Exception:
+                    pass
+                return init(self, *a, **k)
+
+            _init.__wrapped__ = init
+            _init.__name__ = getattr(init, "__name__", "__init__")
+            _init.__doc__ = getattr(init, "__doc__", None)
+            cls.__init__ = _init
+            done["n"] += 1
+            log("[ui] 界面缩放上限 %.2f 已挂到 BossGreetApp"
+                "（%d%% 缩放下窗口不再撑出屏幕、右侧按钮不会被切）"
+                % (cap, int(cap * 100)))
+        except Exception as exc:
+            log("[ui] 缩放上限没挂上（不影响使用）：%s" % exc)
+        return cls
+
+    builtins.__build_class__ = build_class
+    builtins._boss_ui_scale_clamped = True
+    return True
+
+
+def install(log=print):
+    """把 restyle 挂到 ui_theme.apply 后面。幂等。"""
+    from rpa_replica import ui_theme
+
+    if getattr(ui_theme, "_uikit_wrapped", False):
+        return False
+    # 先挂缩放上限：主程序建 BossGreetApp 时才会用 scale 摆页面，
+    # 这里装晚了（类已经建出来）就夹不住了。
+    try:
+        install_scale_clamp(log=log)
+    except Exception as exc:
+        log("[ui] 缩放上限装不上（不影响使用）：%s" % exc)
+    # 次数落账（2026-11-29，领导决议 工作项① 方案B）+ 词表超限提示（工作项② 方案C）
+    try:
+        install_count_persist(log=log)
+    except Exception as exc:
+        log("[次数落账] 装不上（照原行为跑）：%s" % exc)
+    # 数量三处对齐（2026-11-29，领导决议 工作项③ 方案A）
+    try:
+        install_count_align(log=log)
+    except Exception as exc:
+        log("[数量对齐] 装不上（照原行为跑）：%s" % exc)
+    orig = ui_theme.apply
+
+    def apply2(root, scale=1.0, *a, **k):
+        # 先收窄缩放：布局按 96 DPI 的像素排的，150% 缩放下字号大 1.5 倍、容器不变宽
+        # → 右侧按钮/小节标题/状态行被切。这里在 ui_theme.apply 建控件之前动手。
+        try:
+            _before, k2 = normalize_scaling(root, log=log, scale=scale)
+        except Exception as exc:
+            log("[ui] 缩放收窄跳过：%s" % exc)
+            k2 = scale
+        out = orig(root, k2, *a, **k)
+        try:
+            restyle(root, k2, log=log)
+        except Exception as exc:
+            log("[ui] 现代样式没压上（不影响使用）：%s" % exc)
+        # 2026-12-13：等窗口摆完再做一次前台整理（小屏/DPI/横排换行/重复率入口）
+        try:
+            _schedule_polish(root, k2, log=log)
+        except Exception as exc:
+            try:
+                log("[ui] 前台整理排不上（不影响使用）：%s" % exc)
+            except Exception:
+                pass
+        return out
+
+    ui_theme.apply = apply2
+    ui_theme._uikit_wrapped = True
+    log("[ui] 已挂到 ui_theme.apply（原主题跑完再覆盖）")
+    return True
+
+
+# ---------------------------------------------------------------------------
+# 次数落账（2026-11-29，领导决议 工作项① 方案B）+ 词表超限提示（工作项② 方案C）
+# ---------------------------------------------------------------------------
+# ①问题：冻结程序里 _sync_count_to_post 会把次数框覆盖回「所选岗位方案」的值，
+#   而人改的数没有任何持久归宿 → 换岗/重开界面/再点开始就被冲掉
+#   （2026-11-29 14:09 现场：改 100 → 点开始被改回 51，重输才生效一次）。
+# ①方案（编辑即落账）：只在三个时机落账 —— 次数框失焦、框内回车、开跑前的
+#   次数同步（_sync_count_to_post）—— 敲键不写盘；落账时先留时间戳 .bak，
+#   再把数写进「当前选中岗位方案.greet_count」和 greet.default_greet_count
+#   两处，其他岗位的 greet_count 一个都不碰；然后照常走原同步（所见即所跑）。
+# ②问题（2026-11-30 更正）：冻结字节码 aijudge.mix_rules 的默认 caps=40，
+#   GreetRunner._reqs 只传 2 个参数，于是每岗加分词只取前 40 个，第 41 个起从不
+#   参与判定；写多了是白写。（aijudge.BONUS_CAP=8 是 AI 自己写词的收口，不是这条。）
+# ②方案：kwcap 补丁把上限放到 80（BOSS_KW_CAP 可调，0=回退 40）；这里只读提示改成
+#   按「当前生效上限」算 —— 超过才提示，不删词不改词，重排/删减由操作者自己决定
+#   （config 改动留 .bak）。
+# 关闭①：环境变量 BOSS_COUNT_PERSIST=0。两件都不新增补丁编号，挂在 uikit（kwcap 另算）。
+
+COUNT_MIN, COUNT_MAX = 1, 500
+_COUNT_PERSIST_MARK = "[次数落账]"
+_WORD_OVER_MARK = "词表超限"
+
+
+def _greet_obj(self):
+    """冻结程序自己的口径：次数/岗位方案都挂在 self.greet 上。"""
+    g = getattr(self, "greet", None)
+    if g is not None:
+        return g
+    return getattr(getattr(self, "cfg", None), "greet", None)
+
+
+def _acct_patch():
+    """岗位分舱生效时返回 (acctpost, 当前舱键)，否则 (None, "")。
+
+    2026-12-13 审计：分舱生效时 `_save_greet_prefs` 只把**团队底稿**写进
+    config.json，账号自己的 greet_count 在 `logs/accounts/<舱>/postcfg.json`。
+    下面的落盘校验如果还按老逻辑读 config.json、发现「岗位次数不在」就
+    `preflight._write_json(disk, path)` 补一刀，等于把账号的次数写进团队
+    config，下个账号加载就被污染。所以分舱生效时校验对象换成账号舱。
+    """
+    try:
+        from rpa_replica import acctpost as _ap
+        if not _ap._on():
+            return None, ""
+        if _ap.STATE.get("base_pp") is None:
+            return None, ""
+        key = str(_ap.STATE.get("acct") or "")
+        if not key:
+            return None, ""
+        return _ap, key
+    except Exception:
+        return None, ""
+
+
+def _count_persist(self, log=print):
+    """把人改过的打招呼次数落账进 config。返回 True=落了账。"""
+    var = getattr(self, "var_count", None)
+    if var is None or not getattr(self, "_count_edited", False):
+        return False          # 没人改过：不碰盘
+    try:
+        raw = str(var.get()).strip()
+    except Exception:
+        return False
+    if raw == getattr(self, "_count_last_shown", None):
+        return False          # 框里就是程序刚显示的数：不是人改的（防假编辑标志）
+    try:
+        n = int(raw)
+    except Exception:
+        return False          # 空框/非数字：不落账，原同步会按方案值回填
+    if not (COUNT_MIN <= n <= COUNT_MAX):
+        return False
+    g = _greet_obj(self)
+    if g is None:
+        return False
+    try:
+        nm = str(getattr(self, "var_post").get() or "").strip()
+    except Exception:
+        nm = ""
+    try:
+        pk = str(g.profile_key(nm, allow_default=False) or "")
+    except Exception:
+        pk = ""
+    entry = None
+    profs = getattr(g, "post_profiles", None)
+    if pk and isinstance(profs, dict):
+        e = profs.get(pk)
+        if isinstance(e, dict):
+            entry = e         # 只认活字典：profile_for 的合成 dict 一写就蒸发，
+                              # 还会让「没变」永远不成立 → 反复写盘（16:22:45 实锤）
+    try:
+        old_d = int(getattr(g, "default_greet_count", 0) or 0)
+    except Exception:
+        old_d = 0
+    old_p = None
+    if entry is not None:
+        try:
+            old_p = int(entry.get("greet_count", 0) or 0)
+        except Exception:
+            old_p = None
+    ch_d = old_d != n
+    ch_p = entry is not None and old_p != n
+    if not ch_d and not ch_p:
+        return False          # 数没变：不写盘、不留 bak
+    if ch_d:
+        try:
+            g.default_greet_count = n
+        except Exception as exc:
+            log("%s default_greet_count 写不进去，本次不落账：%s"
+                % (_COUNT_PERSIST_MARK, exc))
+            return False
+    if ch_p:
+        try:
+            entry["greet_count"] = n
+        except Exception as exc:
+            log("%s 岗位方案 greet_count 写不进去，本次不落账：%s"
+                % (_COUNT_PERSIST_MARK, exc))
+            return False
+    try:
+        from rpa_replica import preflight
+    except Exception as exc:
+        log("%s 找不到 preflight，本次不落账：%s" % (_COUNT_PERSIST_MARK, exc))
+        return False
+    # 测试可注入 _count_cfg_path；线上就是 app 目录的 config.json
+    path = getattr(self, "_count_cfg_path", None) or getattr(
+        preflight, "CONFIG_PATH", "")
+    if not path or not os.path.isfile(path):
+        log("%s 找不到 config.json（%r），本次不落账" % (_COUNT_PERSIST_MARK, path))
+        return False
+    # 先备份再走程序自己的保存口（后缀 _count：跟 preflight._write_json 的
+    # 同名秒级备份错开；同秒第二次落账再加序号，防互相覆盖）
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    bak = "%s.bak_%s_count" % (path, stamp)
+    try:
+        k = 2
+        while os.path.exists(bak):
+            bak = "%s.bak_%s_count%d" % (path, stamp, k)
+            k += 1
+    except Exception:
+        pass
+    try:
+        shutil.copy2(path, bak)
+    except Exception as exc:
+        log("%s 备份失败，本次不落账：%s" % (_COUNT_PERSIST_MARK, exc))
+        return False
+    try:
+        self._save_greet_prefs()
+    except Exception as exc:
+        log("%s 保存口失败：%s（备份在 %s）" % (_COUNT_PERSIST_MARK, exc, bak))
+        return False
+    # 落盘校验：保存口写出去的 JSON 里两处数都得在；少了按内存真值补一刀。
+    # 分舱生效时岗位次数只校验账号舱，绝不把账号值写进团队 config（见 _acct_patch）。
+    ap, acct = _acct_patch()
+    try:
+        import json as _json
+        with open(path, "r", encoding="utf-8") as f:
+            disk = _json.load(f)
+        gr = disk.get("greet") if isinstance(disk, dict) else None
+        if isinstance(gr, dict):
+            bad = ""
+            if ch_d and gr.get("default_greet_count") != n:
+                bad = "default_greet_count"
+            profs2 = gr.get("post_profiles")
+            if not acct and ch_p and pk and isinstance(profs2, dict):
+                pe = profs2.get(pk)
+                if not isinstance(pe, dict) or pe.get("greet_count") != n:
+                    bad = "岗位方案 greet_count"
+            if bad:
+                if bad == "default_greet_count":
+                    gr["default_greet_count"] = n
+                elif isinstance(profs2, dict):
+                    profs2.setdefault(pk, {})["greet_count"] = n
+                preflight._write_json(disk, path)
+                log("%s 保存口漏写了 %s，已按内存值补写（preflight 自带一份备份）"
+                    % (_COUNT_PERSIST_MARK, bad))
+        if acct and ch_p and pk:
+            okv = False
+            try:
+                ovp = (ap._overlay(acct) or {}).get("post_profiles")
+                oe = ovp.get(pk) if isinstance(ovp, dict) else None
+                okv = isinstance(oe, dict) and oe.get("greet_count") == n
+            except Exception:
+                okv = False
+            if not okv and ap.snapshot(acct, g):
+                log("%s 账号舱「%s」的岗位次数没写上，已按内存值写回账号舱"
+                    "（不写团队 config）" % (_COUNT_PERSIST_MARK, acct))
+    except Exception:
+        pass                  # 校验本身出问题不影响主流程（保存口已写）
+    parts = []
+    if ch_p:
+        parts.append("greet_count: %s→%d" % ("无" if old_p is None else old_p, n))
+    if ch_d:
+        parts.append("default_greet_count: %d→%d" % (old_d, n))
+    log("%s 岗位=%s %s，已备份 %s"
+        % (_COUNT_PERSIST_MARK, nm or "?", "，".join(parts), bak))
+    # 基线跟着落账值走：就算紧接着来一次非人工触发的同步，框值=基线，不会再落
+    try:
+        self._count_last_shown = raw
+    except Exception:
+        pass
+    return True
+
+
+def _bind_count_entries(self, log=print):
+    """给打招呼次数输入框挂落账触发：失焦 + 回车。敲键不写盘。幂等。"""
+    var = getattr(self, "var_count", None)
+    if var is None:
+        return 0
+    want = str(var)
+    bound = 0
+    stack = [w for w in (self, getattr(self, "root", None),
+                         getattr(self, "master", None)) if w is not None]
+    seen = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        try:
+            stack.extend(node.winfo_children())
+        except Exception:
+            pass
+        try:
+            if getattr(node, "_count_persist_bound", False):
+                bound += 1
+                continue
+            if node.winfo_class() not in ("Entry", "TEntry", "Spinbox",
+                                          "TSpinbox"):
+                continue
+            if str(node.cget("textvariable")) != want:
+                continue
+        except Exception:
+            continue
+        try:
+            node.bind("<FocusOut>",
+                      lambda _e=None: _count_persist(self, log=log))
+            node.bind("<Return>",
+                      lambda _e=None: _count_persist(self, log=log))
+            node._count_persist_bound = True
+            bound += 1
+        except Exception:
+            continue
+    return bound
+
+
+def _kw_cap():
+    """当前生效的加分词上限（kwcap 补丁决定；拿不到就按冻结程序原值 40）。"""
+    try:
+        from . import kwcap
+        return int(kwcap.cap_now())
+    except Exception:
+        return 40
+
+
+def _over40_posts(g):
+    """加分词超过「当前生效上限」的岗位清单 [(岗位名, 词数, 超出的词)]。"""
+    out = []
+    cap = _kw_cap()
+    profs = getattr(g, "post_profiles", None)
+    if not isinstance(profs, dict):
+        return out
+    for nm, p in profs.items():
+        if not isinstance(p, dict):
+            continue
+        kws = p.get("keywords") or []
+        try:
+            total = len(kws)
+        except Exception:
+            continue
+        if total > cap:
+            out.append((str(nm), total, [str(w) for w in list(kws)[cap:]]))
+    return out
+
+
+def _gate_word_warn(self, log=print):
+    """主窗红色提示条补「词表超限」（工作项② 方案C，只读提示）。"""
+    g = _greet_obj(self)
+    if g is None:
+        return
+    over = _over40_posts(g)
+    if not over:
+        return
+    cap = _kw_cap()
+    dead = sum(len(ws) for _nm, _k, ws in over)
+    names = "、".join(nm for nm, _k, _ws in over)
+    msg = "词表超限：当前有 %d 个词超出 %d 上限未生效（%s）" % (dead, cap, names)
+    detail = "；".join(
+        "%s：加分词 %d 个，第 %d 个起不参与判定（%s）" % (nm, k, cap + 1, "、".join(ws))
+        for nm, k, ws in over)
+    frm = getattr(self, "frm_gate", None)
+    lbl = getattr(self, "lbl_gate", None)
+    if lbl is None:
+        return
+    try:
+        gaps = list(self._gate_blockers())
+    except Exception:
+        gaps = []
+    try:
+        cur = str(lbl.cget("text")).strip()
+    except Exception:
+        cur = ""
+    newly = False
+    try:
+        if gaps:
+            # 原刷新刚写过「岗位没有关键词」，把超限提示接在后面
+            if _WORD_OVER_MARK not in cur:
+                lbl.configure(text=(cur + "\n" + msg) if cur else msg)
+                newly = True
+        elif _WORD_OVER_MARK not in cur:
+            # 条本来会被 pack_forget 藏掉：改成显示超限这句（替掉残留文本）
+            lbl.configure(text=msg)
+            newly = True
+    except Exception:
+        return
+    if newly:
+        log("[词表超限] " + detail)
+    if frm is not None:
+        try:
+            if not frm.winfo_manager():
+                # 照原刷新的 pack 参数把条拉回来（不挡「开始」按钮，不禁用）
+                frm.pack(fill="x", padx=8, pady=(0, 4))
+        except Exception:
+            pass
+
+
+def install_count_persist(log=print):
+    """把「次数落账」+「词表超限提示」挂到 BossGreetApp。幂等；
+    BOSS_COUNT_PERSIST=0 只关①（②是只读提示，不设开关）。"""
+    try:
+        enabled = str(os.environ.get("BOSS_COUNT_PERSIST", "")).strip() != "0"
+    except Exception:
+        enabled = True
+    try:
+        import builtins
+    except Exception:
+        return False
+    if getattr(builtins, "_boss_count_persist", False):
+        return False
+    orig_build_class = builtins.__build_class__
+
+    def build_class(func, name, *bases, **kw):
+        cls = orig_build_class(func, name, *bases, **kw)
+        if name != "BossGreetApp":
+            return cls
+        try:
+            if not getattr(cls, "_boss_count_persist_done", False):
+                if enabled:
+                    orig_sync = cls._sync_count_to_post
+
+                    def sync2(self, *a, **k):
+                        # 落账必须在原同步前：原同步会把 _count_edited 清掉
+                        try:
+                            _count_persist(self, log=log)
+                        except Exception:
+                            pass
+                        out = orig_sync(self, *a, **k)
+                        try:
+                            self._count_last_shown = str(
+                                self.var_count.get()).strip()
+                        except Exception:
+                            pass
+                        return out
+
+                    cls._sync_count_to_post = sync2
+
+                    orig_apply = cls._apply_cfg_to_widgets
+
+                    def apply_cfg2(self, *a, **k):
+                        out = orig_apply(self, *a, **k)
+                        try:
+                            self._count_last_shown = str(
+                                self.var_count.get()).strip()
+                        except Exception:
+                            pass
+                        return out
+
+                    cls._apply_cfg_to_widgets = apply_cfg2
+
+                    orig_build = cls._build
+
+                    def build2(self, *a, **k):
+                        out = orig_build(self, *a, **k)
+                        try:
+                            nb = _bind_count_entries(self, log=log)
+                            if nb:
+                                log("%s 已挂到打招呼次数输入框 %d 个"
+                                    "（失焦/回车落账，敲键不写盘）"
+                                    % (_COUNT_PERSIST_MARK, nb))
+                        except Exception:
+                            pass
+                        try:
+                            self._count_last_shown = str(
+                                self.var_count.get()).strip()
+                        except Exception:
+                            pass
+                        return out
+
+                    cls._build = build2
+                    log("%s 已挂到 BossGreetApp（人改次数 → 失焦/回车/开跑前"
+                        "写回 config：当前岗位方案 + 全局默认，先留 .bak）"
+                        % _COUNT_PERSIST_MARK)
+                else:
+                    log("%s 已按 BOSS_COUNT_PERSIST=0 关闭（词表超限提示仍开）"
+                        % _COUNT_PERSIST_MARK)
+
+                orig_gate = cls._gate_refresh
+
+                def gate2(self, *a, **k):
+                    try:
+                        return orig_gate(self, *a, **k)
+                    finally:
+                        try:
+                            _gate_word_warn(self, log=log)
+                        except Exception:
+                            pass
+
+                cls._gate_refresh = gate2
+                cls._boss_count_persist_done = True
+        except Exception as exc:
+            log("%s 装的时候出了问题（照原行为跑）：%s"
+                % (_COUNT_PERSIST_MARK, exc))
+        return cls
+
+    builtins.__build_class__ = build_class
+    builtins._boss_count_persist = True
+    return True
+
+
+# ==================== 工作项③：数量三处对齐（2026-11-29 方案A） ====================
+# 设置（岗位方案 greet_count）/ 显示（预检②d + HUD）/ 实际（本批计划）三张皮：
+#   · build_batch_plan ①「界面那格人填了→整批按它（界面统一）」无条件盖住方案值
+#     → QE成品方案里写了 51，预检行却显示 50（界面统一），跑的也是 50；
+#   · HUD 首帧目标取界面格/方案兜底，不接本批计划 → 目标 100 时 HUD 显示 0/50；
+#   · ②d 手填只在批内冻结，不落 config → 改完下次又回 50。
+# 对齐（领导决议 2026-11-29 方案A）：
+#   1) 预检行初值翻正：方案 greet_count 优先显示（来源「岗位方案」），没方案值的
+#      行才落到界面统一/默认；人在预检里手填的行以手填为准（不动它）。
+#   2) 点「正式开始」一次性批量落账（取消绝不落盘）：只写「手填 ∧ 与基线不同」
+#      的岗，只写 post_profiles 活字典（名单外/合成 dict 不碰），整批 1 份
+#      时间戳 .bak + 1 次保存 + 盘上校验补刀。
+#   3) HUD 首帧目标改读本批计划行。
+# PATCHES 不加号：全部挂在 uikit 现有补丁内。
+# ---- v2.15.29 修根（2026-12-01，操作者：每岗设 100 却按每岗 50 跑、显示也对不上）
+#   a) _align_own_count 旧代码 bg.own_plan_entry(nm) 少传 cfg → 每次 TypeError
+#      被吞 → 上面第 1 条翻转从 11-29 起就没生效过。改为 own_plan_entry(cfg, nm)。
+#   b) 保存岗位方案走 _fp_save→_load_cfg 重载配置，但次数格不同步：_count_edited
+#      一旦为真就永远压住方案值（50），预检/实际全按 50。_load_cfg 后强制按当前
+#      岗位方案重同步次数格并清 _count_edited。
+#   c) 预检建完计划后把主界面次数格同步成当前岗位的计划值（方案值优先之后），
+#      保证「界面显示 = 预检行 = 实际跑」。
+
+_BATCH_MARK = "[批量落账]"
+_ALIGN_MARK = "[数量对齐]"
+
+# build_batch_plan 每次建计划时刷新：plan / 每岗基线（config 里的方案值）/
+# 计划签名（一批只落一次账）。纯内存，不写盘。
+_ALIGN = {"plan": None, "baseline": {}, "sig": "", "done": "",
+          "dialog": False, "tick_epoch": 0}
+
+
+def _align_mods():
+    try:
+        from rpa_replica import boss_greet as bg
+    except Exception:
+        import boss_greet as bg
+    try:
+        from rpa_replica import batch_plan as bp
+    except Exception:
+        import batch_plan as bp
+    return bg, bp
+
+
+def _align_own_count(bg, nm, cfg=None):
+    """岗位在 config 里的方案 greet_count（读 own_plan_entry，和原计划同源）。
+    返回 (entry, 1~500 的 int 或 0)。只读。
+
+    v2.15.29 修根：own_plan_entry 的真身签名是 (cfg, post_name)，旧代码只传
+    nm → 每次都 TypeError 被下面 except 吞掉 → 翻转/基线全哑火，岗位方案写
+    100 也照样按界面 50 跑。cfg 优先用调用方给的，其次用 build_batch_plan_align
+    记进 _ALIGN 的那份（同一批同一个 GreetConfig）。"""
+    if cfg is None:
+        cfg = _ALIGN.get("cfg")
+    try:
+        e = bg.own_plan_entry(cfg, nm) if cfg is not None else None
+    except Exception:
+        e = None
+    if not isinstance(e, dict):
+        return None, 0
+    try:
+        v = int(e.get("greet_count", 0) or 0)
+    except Exception:
+        v = 0
+    return e, (v if 1 <= v <= 500 else 0)
+
+
+def _row_post(row):
+    """计划行/岗位对象的岗位名。真身是 batch_plan.PlanRow，字段叫 `post`
+    （不是 post_name —— 20:44 实机：按 post_name 取全是空串，翻转/落账/目标
+    三处一起哑火，config 一个字节没写、HUD 还显示旧值）。"""
+    for k in ("post", "post_name", "name"):
+        try:
+            v = getattr(row, k, None)
+        except Exception:
+            v = None
+        if v:
+            return str(v)
+    try:
+        if isinstance(row, str):
+            return row
+        if isinstance(row, dict):
+            for k in ("post", "post_name", "name"):
+                if row.get(k):
+                    return str(row[k])
+    except Exception:
+        pass
+    return ""
+
+
+def _align_flip(plan, bg, bp, log=print, cfg=None):
+    """方案值优先：把「默认/岗位库」盖成方案值的行翻回去。
+    人在预检里手填的行（SRC_MANUAL）不动 —— 手填最大；主界面那格人改过的行
+    （SRC_UI）也不动 —— 冻结程序自己的口径就是「界面填的数才是这一批的意图」
+    （见 boss_greet.resolve_post_count 的来历：用户 2026-11-09「我写的50你打了100个」）。
+    只在预检对话框上下文里翻（_ALIGN["dialog"]）：runner/CLI 路径的
+    ui_count 是 --count 显式参数（等于手填语义），不能被方案值盖掉。
+
+    2026-12-01 修「怎么改都只打 1 个」：以前这里连「界面统一」也翻，只要某个岗位
+    方案里躺着一个旧 greet_count（哪怕是被误落账的 1），界面上填 50/100 都没用 ——
+    计划行一律被翻回方案值，跑起来就只打那一个数。现在方案值只兜底没人填过的行；
+    界面和方案不一致时打一行日志说清楚（不改方案、不改界面）。"""
+    if not _ALIGN.get("dialog"):
+        return 0
+    n = 0
+    for row in getattr(plan, "rows", None) or []:
+        try:
+            nm = _row_post(row)
+            src = getattr(row, "source", "")
+            if src == getattr(bp, "SRC_MANUAL", "手填"):
+                continue
+            if src == getattr(bp, "SRC_UI", "界面统一"):
+                # 人改过界面：界面说了算。只把「不一致」记下来，方便事后查。
+                _e, own = _align_own_count(bg, nm, cfg)
+                cur = int(getattr(row, "count", 0) or 0)
+                if own and own != cur:
+                    log("%s 岗位「%s」界面次数 %d ≠ 方案里写的 %d —— 按界面的 %d 跑"
+                        "（方案值只兜底；要改方案去「岗位设置」保存）"
+                        % (_ALIGN_MARK, nm, cur, own, cur))
+                continue
+            _e, own = _align_own_count(bg, nm, cfg)
+            if own and int(getattr(row, "count", 0) or 0) != own:
+                old = getattr(row, "count", 0)
+                row.count = own
+                row.source = getattr(bp, "SRC_PLAN", "岗位方案")
+                try:
+                    row.note = "方案值优先（工作项③；界面原值 %s）" % old
+                except Exception:
+                    pass
+                n += 1
+        except Exception:
+            continue
+    if n:
+        log("%s 本批计划 %d 行按方案值优先显示（方案 greet_count 盖过默认/岗位库；"
+            "界面手改和预检手填的行不算）" % (_ALIGN_MARK, n))
+    return n
+
+
+def _align_sync_field(plan, log=print):
+    """预检建完计划后，把主界面「打招呼次数」格同步成当前岗位的计划值。
+    v2.15.29：次数格一旦被碰过（_count_edited=True）就一直显示旧数，
+    预检/实际却按方案跑 —— 三处对不上就出在这。这里只改显示并清掉
+    「人改过」标记（计划本身已是方案值优先，不会反过来改计划）。
+    返回同步后的次数；没动返回 0。"""
+    app = _ALIGN.get("app")
+    if app is None or plan is None:
+        return 0
+    try:
+        nm = str(getattr(app, "var_post", None).get() or "").strip()
+    except Exception:
+        nm = ""
+    if not nm:
+        return 0
+    try:
+        row = plan.row(nm)
+    except Exception:
+        row = None
+    if row is None:
+        return 0
+    try:
+        n = int(getattr(row, "count", 0) or 0)
+    except Exception:
+        n = 0
+    if n <= 0:
+        return 0
+    var = getattr(app, "var_count", None)
+    if var is None:
+        return 0
+    try:
+        cur = str(var.get()).strip()
+    except Exception:
+        cur = ""
+    if cur != str(n):
+        try:
+            app._count_loading = True
+            try:
+                var.set(str(n))
+            finally:
+                app._count_loading = False
+        except Exception:
+            try:
+                app._count_loading = False
+            except Exception:
+                pass
+            return 0
+        log("%s 界面「打招呼次数」同步为 %d 次（当前岗位「%s」本批计划，"
+            "所见即所跑）" % (_ALIGN_MARK, n, nm))
+        # 只有「程序自己把格子改写掉」才清掉「人改过」标记。格子本来就等于
+        # 计划值（人填的和计划一致）时不能清 —— 清了下一批就退回岗位方案值，
+        # 人改的数等于白改（2026-12-01「怎么改都只打 1 个」就是这么复发的）。
+        try:
+            app._count_edited = False
+        except Exception:
+            pass
+    return n
+
+
+def _align_flush(app, log=print):
+    """点「正式开始」后的一次性批量落账。没有手填行 / 数没变 = 零写盘零 bak。"""
+    plan = _ALIGN.get("plan")
+    if plan is None:
+        return False
+    sig = ""
+    try:
+        sig = plan.signature()
+    except Exception:
+        sig = ""
+    if sig and _ALIGN.get("done") == sig:
+        return False                      # 这批已经落过账，别写第二次
+    bp = _align_mods()[1]
+    manual = getattr(bp, "SRC_MANUAL", "手填")
+    base = _ALIGN.get("baseline") or {}
+    changed = []
+    for row in getattr(plan, "rows", None) or []:
+        try:
+            if getattr(row, "source", "") != manual:
+                continue                  # 只落人手填过的行（填到所有岗位也算手填）
+            nm = _row_post(row)
+            n = int(getattr(row, "count", 0) or 0)
+            if not (1 <= n <= 500) or not nm:
+                continue
+            if base.get(nm) == n:
+                continue                  # 所见基线比对：没改的岗不写
+            changed.append((nm, n))
+        except Exception:
+            continue
+    if not changed:
+        return False
+    g = _greet_obj(app)
+    if g is None:
+        log("%s 找不到 greet 配置对象，本批不落账" % _BATCH_MARK)
+        return False
+    profs = getattr(g, "post_profiles", None)
+    if not isinstance(profs, dict):
+        log("%s post_profiles 不是活字典，本批不落账" % _BATCH_MARK)
+        return False
+    # 名单内 + 活字典才写（铁律1：合成 dict 一写就蒸发）
+    todo = []
+    for nm, n in changed:
+        pk = ""
+        try:
+            pk = str(g.profile_key(nm, allow_default=False) or "")
+        except Exception:
+            pk = ""
+        e = profs.get(pk) if pk else None
+        if not isinstance(e, dict):
+            log("%s 岗位「%s」不在岗位方案活字典里，跳过不写" % (_BATCH_MARK, nm))
+            continue
+        todo.append((nm, pk, e, n))
+    if not todo:
+        return False
+    try:
+        from rpa_replica import preflight
+    except Exception:
+        preflight = None
+    path = getattr(app, "_count_cfg_path", None) or (
+        getattr(preflight, "CONFIG_PATH", "") if preflight else "")
+    if not path or not os.path.isfile(path):
+        log("%s 找不到 config.json（%r），本批不落账" % (_BATCH_MARK, path))
+        return False
+    # 整批 1 份 .bak（铁律3；同秒重名加序号防覆盖）
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    bak = "%s.bak_%s_batch" % (path, stamp)
+    try:
+        k = 2
+        while os.path.exists(bak):
+            bak = "%s.bak_%s_batch%d" % (path, stamp, k)
+            k += 1
+        shutil.copy2(path, bak)
+    except Exception as exc:
+        log("%s 备份失败，本批不落账：%s" % (_BATCH_MARK, exc))
+        return False
+    done = []
+    for nm, pk, e, n in todo:
+        try:
+            old = e.get("greet_count")
+            e["greet_count"] = n
+            done.append((nm, old, n))
+        except Exception as exc:
+            log("%s 岗位「%s」写不进去：%s" % (_BATCH_MARK, nm, exc))
+    try:
+        app._save_greet_prefs()
+    except Exception as exc:
+        log("%s 保存口失败：%s（备份在 %s）" % (_BATCH_MARK, exc, bak))
+        return False
+    # 盘上校验：每岗的数都得在 config 里；漏了按内存真值补一刀。
+    # 分舱生效时岗位次数只核对/补写账号舱，绝不写团队 config（见 _acct_patch）。
+    ap, acct = _acct_patch()
+    try:
+        import json as _json
+        with open(path, "r", encoding="utf-8") as f:
+            disk = _json.load(f)
+        if acct:
+            ovp = (ap._overlay(acct) or {}).get("post_profiles")
+            miss = []
+            for nm, pk, e, n in todo:
+                pe = ovp.get(pk) if isinstance(ovp, dict) else None
+                if not isinstance(pe, dict) or pe.get("greet_count") != n:
+                    miss.append(nm)
+            if miss:
+                if ap.snapshot(acct, g):
+                    log("%s 保存口漏写了 %s 的账号次数，已写回账号舱「%s」"
+                        "（不写团队 config）"
+                        % (_BATCH_MARK, "、".join(miss), acct))
+                else:
+                    log("%s 保存口漏写了 %s 的账号次数，写回账号舱也被拒"
+                        "（底稿护栏，见 [岗位分舱] 日志）"
+                        % (_BATCH_MARK, "、".join(miss)))
+        else:
+            gr = disk.get("greet") if isinstance(disk, dict) else None
+            profs2 = gr.get("post_profiles") if isinstance(gr, dict) else None
+            if isinstance(profs2, dict):
+                miss = []
+                for nm, pk, e, n in todo:
+                    pe = profs2.get(pk)
+                    if not isinstance(pe, dict):
+                        # 位置被别的类型占了：显式重置再写（R2 复审 [P2]，
+                        # setdefault 会把原非 dict 值顶回来炸 TypeError 断循环）
+                        profs2[pk] = {}
+                        pe = profs2[pk]
+                    if pe.get("greet_count") != n:
+                        pe["greet_count"] = n
+                        miss.append(nm)
+                if miss and preflight is not None:
+                    preflight._write_json(disk, path)
+                    log("%s 保存口漏写了 %s，已按内存值补写（preflight 自带一份备份）"
+                        % (_BATCH_MARK, "、".join(miss)))
+    except Exception:
+        pass                              # 校验出问题不影响主流程（保存口已写）
+    _ALIGN["done"] = sig
+    head = "，".join("%s=%s→%s" % (a, "无" if b is None else b, c)
+                     for a, b, c in done[:6])
+    if len(done) > 6:
+        head += "，…（共 %d 岗）" % len(done)
+    log("%s 更新 %d 岗：%s，已备份 %s"
+        % (_BATCH_MARK, len(done), head, bak))
+    return True
+
+
+def _align_target(plan, posts):
+    """本批 HUD 该显示的目标次数：取计划里第一个在跑岗位的行值（1..500）。"""
+    if plan is None:
+        return 0
+    try:
+        byname = {}
+        for row in getattr(plan, "rows", None) or []:
+            byname[_row_post(row)] = row
+        for p in (posts or []):
+            nm = _row_post(p)
+            row = byname.get(nm)
+            if row is not None:
+                v = int(getattr(row, "count", 0) or 0)
+                return v if 1 <= v <= 500 else 0
+    except Exception:
+        return 0
+    return 0
+
+
+# ---------------------------------------------------------------- 次数硬闸
+# P0-3（2026-11-29）：单岗次数超过上限就不许开跑。
+# 现场：预检对话框里把次数打成了 1000（原计划 50），程序照单全收，HUD 显示
+# 1000 次、直接开跑 —— 是老子当场杀掉进程才没打出 1000 个招呼。原版字节码
+# 对「次数」没有任何上限（500/1000 常量都搜不到），配置校验只管
+# greet.default_greet_count，管不到对话框里手填的值。
+_COUNT_MAX_FALLBACK = 500
+
+
+def _count_max(log=None):
+    """单岗次数硬上限：BOSS_COUNT_MAX > config.greet.count_max > 500。只读。"""
+    try:
+        v = int(str(os.environ.get("BOSS_COUNT_MAX", "")).strip())
+        if v > 0:
+            return v
+    except Exception:
+        pass
+    try:
+        import io
+        import json
+        p = os.path.join(os.environ.get("BOSS_APPDIR") or "", "config.json")
+        cfg = json.load(io.open(p, encoding="utf-8"))
+        v = int(((cfg.get("greet") or {}).get("count_max")) or 0)
+        if v > 0:
+            return v
+    except Exception:
+        pass
+    return _COUNT_MAX_FALLBACK
+
+
+def _plan_counts(plan, count):
+    """本批每岗要打几个：计划行优先（runner 真跑的就是它），没计划行才用统一值。"""
+    out = []
+    for row in getattr(plan, "rows", None) or []:
+        try:
+            v = int(getattr(row, "count", 0) or 0)
+        except Exception:
+            v = 0
+        out.append((_row_post(row) or "（未命名）", v))
+    if not out:
+        try:
+            out.append(("（统一）", int(count or 0)))
+        except Exception:
+            pass
+    return out
+
+
+def _count_cap_hit(plan, count, cap):
+    """返回 [(岗位, 次数)]：超过上限的行。空列表 = 放行。"""
+    return [(nm, v) for nm, v in _plan_counts(plan, count) if v > cap]
+
+
+# ------------------------------------------------- 次数「人填了就不许被盖」
+# 2026-12-01 用户实测：「打招呼设置里填 100，实际打招呼和右下角还是 50」。
+# 根因：开跑前的 _sync_count_to_post(force=True) 会无视 _count_edited，把次数格
+# 强改回「当前岗位方案」的值，还把 _count_edited 清掉 —— 接着预检按
+# _ui_greet_count()=0 建计划，整批每岗回到方案里的 50，界面/实际/右下角三处
+# 一起变 50。人填过的数必须原样带进预检、计划和真跑；force 只在没人填时生效。
+_DLG_TITLE = "开始前确认"
+
+# 「开跑前」上下文：只有 start / done 里那次强制同步才许拦。
+# 切岗位、配置重载（_load_cfg）里的强制同步必须照旧生效 —— 那是程序在把
+# 新岗位的次数写进格子，拦了就会让格子挂着上一岗的数字
+# （2026-12-02 回归：_load_cfg 后次数格=100 / _count_edited=False 两项红）。
+_PRERUN = {"n": 0}
+# 配置重载自己的强制同步：不管在不在 start/done 里都不许拦（否则切岗位次数不跟）
+_LOADING = {"n": 0}
+
+
+def _same_human_post(app, name):
+    """这个 force 同步要写的岗位，是不是人刚刚亲手改过、且格子还停在他改的值上。
+    记录来自 var_count 的 trace（见 install 里的 _human_trace）。"""
+    h = _ALIGN.get("human")
+    if not h or not h[0]:
+        return False
+    try:
+        vp = getattr(app, "var_post", None)
+        nm = str(name or (vp.get() if vp is not None else "") or "").strip()
+        cur = str(getattr(app, "var_count").get()).strip()
+    except Exception:
+        return False
+    return bool(nm) and h[0] == nm and str(h[1]) == cur
+
+
+def _sync_keep_human(app, name, force, orig, log=print):
+    if not force or _LOADING.get("n"):
+        return orig(app, name, force)
+    try:
+        edited = bool(getattr(app, "_count_edited", False))
+        var = getattr(app, "var_count", None)
+        cur = int(str(var.get()).strip() or "0") if var is not None else 0
+    except Exception:
+        edited, cur = False, 0
+    if edited and cur > 0 and (_PRERUN.get("n") or _same_human_post(app, name)):
+        try:
+            log("%s 次数格人填的是 %d —— 不按岗位方案覆盖（所见即所跑）"
+                % (_ALIGN_MARK, cur))
+        except Exception:
+            pass
+        force = False
+    return orig(app, name, force)
+
+
+def _iter_widgets(w):
+    yield w
+    try:
+        kids = w.winfo_children()
+    except Exception:
+        kids = []
+    for c in kids:
+        for x in _iter_widgets(c):
+            yield x
+
+
+def _find_dialog(root, title=_DLG_TITLE):
+    if root is None:
+        return None
+    try:
+        for w in root.winfo_children():
+            try:
+                if (w.winfo_exists()
+                        and str(w.winfo_class()) == "Toplevel"
+                        and str(w.title()) == title):
+                    return w
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return None
+
+
+def _cell_cb(app, post, sv, log=print):
+    """预检某一格被改写：计划行立刻按人填的算；正好是当前岗位就顺手把主界面
+    「打招呼次数」格同步成同一个数（不保存、不落盘，取消也不写 config）。"""
+    def cb(*_a):
+        try:
+            v = int(str(sv.get()).strip() or "0")
+        except Exception:
+            return
+        plan = _ALIGN.get("plan")
+        if plan is not None and v > 0:
+            try:
+                plan.set_count(post, v, "手填")
+            except Exception:
+                pass
+        try:
+            cur = str(app.var_post.get() or "").strip()
+        except Exception:
+            cur = ""
+        if post and post == cur:
+            try:
+                app._count_loading = True
+                try:
+                    app.var_count.set(str(v))
+                finally:
+                    app._count_loading = False
+            except Exception:
+                pass
+    return cb
+
+
+def _bind_count_cells(app, win, sv_rec, log=print):
+    """把预检弹窗里每一格次数接上实时同步。返回绑上的格数。"""
+    try:
+        from tkinter import ttk
+    except Exception:
+        return 0
+    by_name = {}
+    for sv in list(sv_rec or ()):
+        try:
+            by_name[str(sv)] = sv
+        except Exception:
+            continue
+    n = 0
+    for w in _iter_widgets(win):
+        if not isinstance(w, ttk.Spinbox):
+            continue
+        try:
+            sv = by_name.get(str(w.cget("textvariable")))
+        except Exception:
+            sv = None
+        if sv is None:
+            continue
+        nm = ""
+        try:
+            for c in w.master.winfo_children():
+                if isinstance(c, ttk.Label):
+                    t = str(c.cget("text") or "").strip()
+                    if t:
+                        nm = t
+                        break
+        except Exception:
+            nm = ""
+        if not nm:
+            continue
+        try:
+            sv.trace_add("write", _cell_cb(app, nm, sv, log=log))
+        except Exception:
+            continue
+        n += 1
+    if n:
+        try:
+            log("%s 预检 %d 个次数格接了实时同步（改哪格，计划/主界面立刻跟）"
+                % (_ALIGN_MARK, n))
+        except Exception:
+            pass
+    return n
+
+
+def _start_sv_record():
+    """预检期间记录 tkinter.StringVar 实例：后面靠 Tcl 变量名对上 Spinbox。"""
+    try:
+        import tkinter
+    except Exception:
+        return None, []
+    orig = getattr(tkinter, "StringVar", None)
+    if orig is None or getattr(orig, "_boss_rec", 0):
+        return None, []
+    rec = []
+
+    class _RecSV(orig):
+        _boss_rec = 1
+
+        def __init__(self, *a, **k):
+            orig.__init__(self, *a, **k)
+            try:
+                rec.append(self)
+            except Exception:
+                pass
+
+    try:
+        tkinter.StringVar = _RecSV
+    except Exception:
+        return None, []
+    return orig, rec
+
+
+def _stop_sv_record(orig):
+    if orig is None:
+        return
+    try:
+        import tkinter
+        tkinter.StringVar = orig
+    except Exception:
+        pass
+
+
+def _say_box(text, title="BOSS自动打招呼 · 次数闸"):
+    """弹一个警告框（单独拎出来：离线回归里要能替换掉，不能真弹）。"""
+    try:
+        ctypes.windll.user32.MessageBoxW(None, text, title, 0x30)
+    except Exception:
+        pass
+
+
+def _count_cap_refuse(app, bad, cap, log=print):
+    """拒跑 + 留痕 + 界面复位 + 弹框说清楚。"""
+    txt = "、".join("%s=%d" % (nm, v) for nm, v in bad[:6])
+    if len(bad) > 6:
+        txt += "（共 %d 岗）" % len(bad)
+    msg = ("单岗次数超过硬上限 %d 次：%s。\n\n本批没有开跑，一个招呼都没打。\n\n"
+           "· 改小「次数」再点开始；\n"
+           "· 确实要跑更多：设环境变量 BOSS_COUNT_MAX=<次数> 后重启程序。"
+           % (cap, txt))
+    try:
+        log("[次数闸] 拒绝开跑：%s（上限 %d）—— 一个招呼都没打" % (txt, cap))
+    except Exception:
+        pass
+    try:
+        import io
+        d = os.path.join(os.environ.get("BOSS_APPDIR") or "", "logs")
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, "次数闸-%s.txt" % time.strftime("%Y%m%d"))
+        with io.open(p, "a", encoding="utf-8") as fh:
+            fh.write("%s  拒绝开跑：%s（上限 %d）\n"
+                     % (time.strftime("%Y-%m-%d %H:%M:%S"), txt, cap))
+    except Exception:
+        pass
+    # 界面复位：_run_batch 正常情况下是「排完 work 就返回」，收尾在 done 闭包里；
+    # 我们提前返回就不会排 work，done 也永远不来 —— 按钮会一直灰着。
+    for name, args in (("_set_busy", (False,)), ("_now_open", (False,))):
+        try:
+            fn = getattr(app, name, None)
+            if callable(fn):
+                fn(*args)
+        except Exception:
+            pass
+    try:
+        app._starting = False
+    except Exception:
+        pass
+    try:
+        if getattr(app, "_auto", False):
+            app._auto_stop("次数超上限")
+    except Exception:
+        pass
+    try:
+        fn = getattr(app, "_append", None)
+        if callable(fn):
+            fn("次数闸：%s 超过单岗上限 %d —— 本批没开跑（改小次数再点开始）"
+               % (txt, cap))
+    except Exception:
+        pass
+    try:
+        _say_box(msg)
+    except Exception:
+        pass
+    return True
+
+def install_count_align(log=print):
+    """工作项③（方案A）：预检行方案值优先 + 正式开始批量落账 + HUD 接本批计划。
+    幂等；挂 uikit 现有补丁内，PATCHES 不加号。"""
+    try:
+        import builtins
+    except Exception:
+        return False
+    if getattr(builtins, "_boss_count_align", False):
+        return False
+    bg, bp = _align_mods()
+    orig_build = getattr(bg, "build_batch_plan", None)
+    if orig_build is None or getattr(orig_build, "_boss_align", 0):
+        log("%s 找不到 build_batch_plan，装不上（照原行为跑）" % _ALIGN_MARK)
+        return False
+
+    def build_batch_plan_align(cfg, names, ui_count, *a, **k):
+        # 调用约定必须原样透传：界面预检传 4 个（带 rows），runner 的
+        # _plan_for 只传 3 个 —— 这里绝不能补 rows=None 转发下去，
+        # 原函数会把 None 当 rows 迭代 → TypeError 整批秒死（18:35-18:40 实锤）
+        plan = orig_build(cfg, names, ui_count, *a, **k)
+        try:
+            if plan is not None:
+                _ALIGN["cfg"] = cfg
+                _align_flip(plan, bg, bp, log=log, cfg=cfg)
+                base = {}
+                for row in getattr(plan, "rows", None) or []:
+                    nm = _row_post(row)
+                    if nm:
+                        _e, own = _align_own_count(bg, nm, cfg)
+                        base[nm] = own or None
+                _ALIGN["plan"] = plan
+                _ALIGN["baseline"] = base
+                try:
+                    _ALIGN["sig"] = plan.signature()
+                except Exception:
+                    _ALIGN["sig"] = ""
+                # 预检里把主界面次数格也拉回计划值：不然人看到的是旧 50，
+                # 计划/实际却是 100（或反过来），三处永远对不上。
+                if _ALIGN.get("dialog"):
+                    try:
+                        _align_sync_field(plan, log=log)
+                    except Exception as exc:
+                        log("%s 同步次数格失败（不影响计划）：%s"
+                            % (_ALIGN_MARK, exc))
+        except Exception as exc:
+            log("%s 计划后处理失败（不影响原计划）：%s" % (_ALIGN_MARK, exc))
+        return plan
+
+    build_batch_plan_align.__name__ = "build_batch_plan"
+    build_batch_plan_align.__doc__ = getattr(orig_build, "__doc__", None)
+    build_batch_plan_align._boss_align = 1
+    bg.build_batch_plan = build_batch_plan_align
+
+    # HUD/正式开始挂在 BossGreetApp 类上：接在 ① 的 __build_class__ 钩子后面链一层
+    orig_build_class = builtins.__build_class__
+
+    def build_class(func, name, *bases, **kw):
+        cls = orig_build_class(func, name, *bases, **kw)
+        if name != "BossGreetApp":
+            return cls
+        try:
+            if not getattr(cls, "_boss_count_align_done", False):
+                orig_pf = getattr(cls, "_preflight", None)
+                if orig_pf is not None:
+                    def preflight_align(self, *a, **k):
+                        # 预检对话框打开期间才允许「方案值优先」翻转；
+                        # 顺手记下 app，翻转后好把主界面次数格同步成计划值。
+                        _ALIGN["dialog"] = True
+                        _ALIGN["app"] = self
+                        sv_orig, sv_rec = _start_sv_record()
+
+                        def bind_cells(tries=0):
+                            win = _find_dialog(getattr(self, "root", None))
+                            if win is None:
+                                if tries < 20:
+                                    try:
+                                        self.root.after(
+                                            150, lambda: bind_cells(tries + 1))
+                                    except Exception:
+                                        pass
+                                return
+                            try:
+                                _bind_count_cells(self, win, sv_rec, log=log)
+                            except Exception as exc:
+                                log("%s 预检次数格实时同步装不上（不影响预检）：%s"
+                                    % (_ALIGN_MARK, exc))
+
+                        try:
+                            self.root.after(250, bind_cells)
+                        except Exception:
+                            pass
+                        try:
+                            return orig_pf(self, *a, **k)
+                        finally:
+                            _stop_sv_record(sv_orig)
+                            _ALIGN["dialog"] = False
+                            _ALIGN["app"] = None
+
+                    preflight_align.__name__ = "_preflight"
+                    cls._preflight = preflight_align
+
+                # 记「人亲手把次数格改成多少、改的是哪个岗位」：_count_edited
+                # 只说明有人改过，不知道是不是当前岗位；切岗位时靠这条记录
+                # 区分「新岗位该按方案显示」和「当前岗位别覆盖人填的」。
+                # 变量名不能叫 orig_init：下面 init_stamp 会重新绑同一个闭包格，
+                # 两层包装就会互相指成自己 → 启动时 980 层递归（12-02 实锤）。
+                prev_init = getattr(cls, "__init__", None)
+                if prev_init is not None and not getattr(
+                        prev_init, "_boss_human_trace", 0):
+                    def init_align(self, *a, **k):
+                        prev_init(self, *a, **k)
+                        try:
+                            v = getattr(self, "var_count", None)
+                            if v is None:
+                                return
+
+                            def _rec(*_x):
+                                try:
+                                    if getattr(self, "_count_loading", False):
+                                        return
+                                    vp = getattr(self, "var_post", None)
+                                    nm = str(vp.get() if vp is not None else
+                                             "").strip()
+                                    _ALIGN["human"] = (nm,
+                                                       str(v.get()).strip())
+                                except Exception:
+                                    pass
+
+                            v.trace_add("write", _rec)
+                        except Exception as exc:
+                            log("%s 次数格人改记录装不上（不影响次数）：%s"
+                                % (_ALIGN_MARK, exc))
+                    init_align.__name__ = "__init__"
+                    init_align._boss_human_trace = 1
+                    cls.__init__ = init_align
+
+                orig_start = cls.start
+
+                def start_align(self, *a, **k):
+                    # 新的一批开始：先把上一批的计划/签名清掉（否则预检被跳过时
+                    # 会拿旧计划去显示、甚至按旧手填值落账）。
+                    # 注意：清完这里落账一定是空转（plan=None），本批的落账
+                    # 时机在 HUD 首帧/拿到权威计划之后，别指望这一处。
+                    try:
+                        _ALIGN["plan"] = None
+                        _ALIGN["baseline"] = {}
+                        _ALIGN["sig"] = ""
+                        _ALIGN["done"] = ""
+                    except Exception:
+                        pass
+                    # 只在真正开跑前落账（取消/预检重来都到不了这里）
+                    try:
+                        _align_flush(self, log=log)
+                    except Exception as exc:
+                        log("%s 批量落账失败（不拦开跑）：%s"
+                            % (_BATCH_MARK, exc))
+                    _PRERUN["n"] = _PRERUN.get("n", 0) + 1
+                    try:
+                        return orig_start(self, *a, **k)
+                    finally:
+                        _PRERUN["n"] = max(0, _PRERUN.get("n", 0) - 1)
+
+                start_align.__name__ = "start"
+                cls.start = start_align
+
+                # done（预检确认那一步）也走同一条「开跑前」判定
+                orig_done = getattr(cls, "done", None)
+                if orig_done is not None and not getattr(
+                        orig_done, "_boss_prerun_ctx", 0):
+                    def done_align(self, *a, **k):
+                        _PRERUN["n"] = _PRERUN.get("n", 0) + 1
+                        try:
+                            return orig_done(self, *a, **k)
+                        finally:
+                            _PRERUN["n"] = max(0, _PRERUN.get("n", 0) - 1)
+                    done_align.__name__ = "done"
+                    done_align._boss_prerun_ctx = 1
+                    cls.done = done_align
+
+                # 2026-12-01 晚：开跑前的强制同步不许把人填的次数冲回方案值
+                # （否则预检按 0 建计划 → 实际/右下角都回到 50）。
+                orig_sync = getattr(cls, "_sync_count_to_post", None)
+                if orig_sync is not None and not getattr(
+                        orig_sync, "_boss_keep_edit", 0):
+                    def sync_count_align(self, name=None, force=False, *a, **k):
+                        return _sync_keep_human(self, name, force,
+                                                orig_sync, log=log)
+
+                    sync_count_align.__name__ = "_sync_count_to_post"
+                    sync_count_align._boss_keep_edit = 1
+                    cls._sync_count_to_post = sync_count_align
+
+                # v2.15.29：配置重载（含「保存岗位方案」的 _fp_save→_load_cfg）
+                # 后把次数格按当前岗位方案重新同步一遍。否则人把每岗改成 100、
+                # 保存后次数格还挂着旧 50（_count_edited 一直为真），下一批
+                # 又按 50 跑 ——「设置 100 / 实际 50 / 显示 50」就是这么来的。
+                orig_load_cfg = getattr(cls, "_load_cfg", None)
+                if orig_load_cfg is not None:
+                    def load_cfg_align(self, *a, **k):
+                        _LOADING["n"] = _LOADING.get("n", 0) + 1
+                        try:
+                            r = orig_load_cfg(self, *a, **k)
+                            # 重载后的同步属于「程序按新岗位写格子」，不受开跑前门控
+                            try:
+                                if not getattr(self, "busy", False) and \
+                                        getattr(self, "var_count", None) is not None:
+                                    n = self._sync_count_to_post(None, force=True)
+                                    if n:
+                                        log("%s 配置重载：次数格按当前岗位方案"
+                                            "显示为 %d 次" % (_ALIGN_MARK, n))
+                            except Exception as exc:
+                                log("%s 配置重载后同步次数失败（不影响配置）：%s"
+                                    % (_ALIGN_MARK, exc))
+                        finally:
+                            _LOADING["n"] = max(0, _LOADING.get("n", 0) - 1)
+                        return r
+                    load_cfg_align.__name__ = "_load_cfg"
+                    cls._load_cfg = load_cfg_align
+
+                orig_rb = getattr(cls, "_run_batch", None)
+                if orig_rb is not None:
+                    def run_batch_align(self, posts, count, dry, resume=False,
+                                        manual=False, plan=None, *a, **k):
+                        # 预检逐行手填出来的 plan 才是权威计划（runner 真跑的就是
+                        # 它）：先收进 _ALIGN，HUD 首帧和批量落账都读这份。
+                        # 19:53 实机：HUD 显示 50、计划 100 的根就在这。
+                        log("%s _run_batch 进来：plan=%s rows=%s posts=%d hud=%s "
+                            "count=%s" % (
+                                _ALIGN_MARK,
+                                "有" if plan is not None else "None",
+                                len(getattr(plan, "rows", None) or []),
+                                len(posts or []),
+                                "有" if getattr(self, "_hud", None) is not None
+                                else "None", count))
+                        _align_adopt_plan(plan, log=log,
+                                          cfg=getattr(self, "greet", None))
+                        # 次数硬闸：超过上限直接拒跑（一个招呼都不打）。
+                        # 放在收计划之后、orig_rb 之前 —— 这是对话框已经关掉、
+                        # 还没排 work 的唯一卡点；检查本身出错则放行（不替用户
+                        # 拦活），但一定留一行日志。
+                        try:
+                            cap = _count_max()
+                            bad = _count_cap_hit(plan, count, cap)
+                            if bad:
+                                _count_cap_refuse(self, bad, cap, log=log)
+                                return None
+                        except Exception as exc:
+                            log("%s 次数闸检查出错（放行，照原样跑）：%s"
+                                % (_ALIGN_MARK, exc))
+                        # 20:26 实机：HUD 首帧比 _run_batch 还早（那时只有方案
+                        # 兜底 50），拿到权威计划后必须再刷一帧，否则右下角一直
+                        # 挂着 50，手填值也永远等不到落账时机。
+                        try:
+                            tgt = _align_target(plan, posts)
+                            if tgt and getattr(self, "_hud", None) is not None:
+                                self._hud_show(posts, tgt, False)
+                        except Exception as exc:
+                            log("%s 按权威计划刷 HUD 失败（不影响跑批）：%s"
+                                % (_ALIGN_MARK, exc))
+                        return orig_rb(self, posts, count, dry, resume,
+                                       manual, plan, *a, **k)
+
+                    run_batch_align.__name__ = "_run_batch"
+                    cls._run_batch = run_batch_align
+
+                orig_hud = cls._hud_show
+
+                def _align_adopt_plan(plan, log=print, cfg=None):
+                    """把「权威计划」收进 _ALIGN：预检对话框逐行手填出来的那份
+                    （_run_batch 的 plan 参数）才是 runner 真跑的计划；
+                    build_batch_plan 在 _ui_greet_count()=0 时给的只是方案兜底值。"""
+                    try:
+                        if plan is None:
+                            return None
+                        _ALIGN["plan"] = plan
+                        base = {}
+                        for row in getattr(plan, "rows", None) or []:
+                            nm = _row_post(row)
+                            if nm:
+                                _e, own = _align_own_count(bg, nm, cfg)
+                                base[nm] = own or None
+                        _ALIGN["baseline"] = base
+                        try:
+                            _ALIGN["sig"] = plan.signature()
+                        except Exception:
+                            _ALIGN["sig"] = ""
+                    except Exception as exc:
+                        log("%s 收计划失败（不影响跑批）：%s" % (_ALIGN_MARK, exc))
+                    return plan
+
+                def _align_ensure_plan(app, posts, log=print):
+                    """HUD 首帧前把本批计划补出来（D1 的根）。
+                    免确认开跑（预检被跳过）时 _ALIGN["plan"] 还是空的：
+                    HUD 只能拿界面统一值（50），而 runner 里 _ui_count 是
+                    300 → 计划 100/岗。这里用和 _preflight 完全同参的调用
+                    （build_batch_plan(greet, names, _ui_greet_count())）补一份，
+                    HUD 才有得读；runner 稍后自己再建一次，结果一致。"""
+                    if _ALIGN.get("plan") is not None:
+                        return _ALIGN["plan"]
+                    try:
+                        names = []
+                        for p in (posts or []):
+                            nm = _row_post(p)
+                            if nm:
+                                names.append(nm)
+                        if not names:
+                            return None
+                        try:
+                            cnt = int(app._ui_greet_count() or 0)
+                        except Exception:
+                            cnt = 0
+                        return build_batch_plan_align(app.greet, names, cnt)
+                    except Exception as exc:
+                        log("%s HUD 前补计划失败（照原样显示）：%s"
+                            % (_ALIGN_MARK, exc))
+                        return None
+
+                def _align_hud_tick(app, epoch, log=print):
+                    """D2：识别/切岗阶段 HUD 也得动。
+                    _render_progress 在「没有逐人进度」的阶段不刷 HUD，
+                    右下角就停在首帧。这里每秒直接把 runner.summary 灌进
+                    HUD（含阶段号/阶段名），顺带让 _hud_update 重新置顶。"""
+                    if _ALIGN.get("tick_epoch") != epoch:
+                        return
+                    try:
+                        if getattr(app, "_hud", None) is not None:
+                            s = getattr(getattr(app, "runner", None),
+                                        "summary", None)
+                            if s is not None:
+                                def g(k, d=0):
+                                    return getattr(s, k, d)
+                                step = int(g("current_step", 0) or 0)
+                                what = str(g("current_step_text", "") or "")
+                                post = str(g("current_post", "") or "")
+                                pidx = int(g("post_index", 0) or 0)
+                                pcnt = int(g("post_count", 0) or 0)
+                                done = int(g("post_done", 0) or 0)
+                                tgt = int(g("post_target", 0) or 0)
+                                greeted = int(g("greetings", 0) or 0)
+                                try:
+                                    paused = not app._pause_evt.is_set()
+                                except Exception:
+                                    paused = False
+                                try:
+                                    eta = app._eta_text(greeted, short=True)
+                                except Exception:
+                                    eta = ""
+                                clock = ""
+                                try:
+                                    t0 = getattr(app, "_t0", 0)
+                                    if t0:
+                                        sec = max(0, int(time.time() - t0))
+                                        clock = "已用 %02d:%02d%s" % (
+                                            sec // 60, sec % 60,
+                                            "（暂停中）" if paused else "")
+                                except Exception:
+                                    clock = ""
+                                app._hud_update(paused, step, what, post, pidx,
+                                                pcnt, done, tgt, greeted,
+                                                clock, eta)
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            if (getattr(app, "_hud", None) is not None
+                                    and _ALIGN.get("tick_epoch") == epoch):
+                                app.root.after(
+                                    1000,
+                                    lambda: _align_hud_tick(app, epoch, log=log))
+                        except Exception:
+                            pass
+
+                def hud_show_align(self, posts, count, prepare=False, *a, **k):
+                    # 首帧目标接本批计划行（原来取界面格/方案兜底 → 目标 100 显示 50）
+                    plan = None
+                    try:
+                        plan = _align_ensure_plan(self, posts, log=log)
+                    except Exception:
+                        plan = None
+                    log("%s HUD 来帧：prepare=%s 传进来的 count=%s 计划=%s 行数=%s"
+                        % (_ALIGN_MARK, prepare, count,
+                           "有" if plan is not None else "None",
+                           len(getattr(plan, "rows", None) or [])))
+                    try:
+                        tgt = _align_target(plan, posts)
+                        if tgt:
+                            count = tgt
+                    except Exception:
+                        pass
+                    out = orig_hud(self, posts, count, prepare, *a, **k)
+                    if not prepare:
+                        # D2：批跑版 HUD 起一个每秒刷新（识别阶段也有阶段号）
+                        try:
+                            _ALIGN["tick_epoch"] = int(
+                                _ALIGN.get("tick_epoch") or 0) + 1
+                            _align_hud_tick(self, _ALIGN["tick_epoch"], log=log)
+                        except Exception:
+                            pass
+                        # D3：这时计划已经存在，手填行才落得了账
+                        try:
+                            _align_flush(self, log=log)
+                        except Exception as exc:
+                            log("%s 批量落账失败（不拦开跑）：%s"
+                                % (_BATCH_MARK, exc))
+                    return out
+
+                hud_show_align.__name__ = "_hud_show"
+                cls._hud_show = hud_show_align
+                cls._boss_count_align_done = True
+                # 补丁戳挂到窗口标题：界面上那个 v2.12.0 是原版字节码的版本号，
+                # 补丁换代它不会变；标题尾巴带上本次启动的戳，一眼看得出是不是新代码。
+                orig_init = getattr(cls, "__init__", None)
+                if orig_init is not None:
+                    def init_stamp(self, *a, **k):
+                        orig_init(self, *a, **k)
+                        try:
+                            from rpa_replica import bootstrap as _bs
+                            st = (getattr(_bs, "STAMP", None) or {}).get("short") or ""
+                            if st:
+                                t = str(self.root.title())
+                                if st not in t:
+                                    self.root.title("%s · 补丁 %s" % (t, st))
+                        except Exception:
+                            pass
+
+                    init_stamp.__name__ = "__init__"
+                    cls.__init__ = init_stamp
+
+                log("%s 已挂到 BossGreetApp（预检行方案值优先；HUD 首帧补计划；"
+                    "批跑 HUD 每秒刷新；正式开始/首帧后批量落账）" % _ALIGN_MARK)
+        except Exception as exc:
+            log("%s 装的时候出了问题（照原行为跑）：%s" % (_ALIGN_MARK, exc))
+        return cls
+
+    builtins.__build_class__ = build_class
+    builtins._boss_count_align = True
+    return True

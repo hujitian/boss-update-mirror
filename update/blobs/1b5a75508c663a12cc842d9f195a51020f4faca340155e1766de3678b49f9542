@@ -1,0 +1,282 @@
+# -*- coding: utf-8 -*-
+"""quotafill.py —— 数量导向：一岗没打到目标就重建列表再扫一轮（2026-11-26）。
+
+用户原话（2026-11-26 23:1x）：
+
+> 「他就是个打招呼，我都没打到我要的数量，你应该是以我数量为导向的呀，
+>   怎么有的找不到合适的你就给我了，这个逻辑你要给我改的呀」
+
+现场：2026-11-26 17:07 那批，失效分析（FA）判了 771 人只打成 2 个，程序按
+「真到底」收这一岗、换下一个；整批 300 次只打了 152。用户要的是「以我的数量为准」：
+这一岗没打够，就重建列表再来，不要打完一次就交差。
+
+做法（只加覆盖，不动判定）
+-------------------------
+把 ``GreetRunner.greet_one_post`` 包一层：原样跑完这一岗后，如果
+「实际 < 目标」且没有被停，就**再跑一遍这一岗**（内部会重新切岗、重建列表、
+从顶部扫），最多补 ``BOSS_FILL_ROUNDS`` 轮（默认 2）。
+
+一条硬规矩：某一轮**一个都没多**就不再空转（判过的人还是不合适，重复扫是白烧时间），
+照实把差额报出来、换下一个岗位。
+
+没有放宽任何门槛
+----------------
+关键词、必要/加分、加权分、最低命中数、薪资闸、城市闸、活跃度，一条都没碰；
+重复扫用的是同一套判定。同一个人不会被打两次：``_greet_btn`` 会查打招呼记录
+（``dedupe_cross_batch`` 默认开），按钮打完本来就变「继续沟通」。
+
+开关
+----
+    BOSS_FILL_ROUNDS=0   完全关掉（回到改之前的行为）
+    BOSS_FILL_ROUNDS=1   每岗最多补 1 轮（默认 2）
+"""
+
+import os
+import time
+
+DEFAULT_ROUNDS = 2
+DEFAULT_MAX_MIN = 45.0      # 一岗（含补打）累计最多烧这么久；<=0 表示不限
+
+
+def _rounds():
+    try:
+        n = int(os.environ.get("BOSS_FILL_ROUNDS") or DEFAULT_ROUNDS)
+    except Exception:
+        n = DEFAULT_ROUNDS
+    return max(0, min(6, n))
+
+
+def _max_minutes():
+    try:
+        return float(os.environ.get("BOSS_FILL_MAX_MIN") or DEFAULT_MAX_MIN)
+    except Exception:
+        return DEFAULT_MAX_MIN
+
+
+def _post_name(post):
+    for attr in ("post_name", "name", "title"):
+        try:
+            v = getattr(post, attr)
+        except Exception:
+            continue
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    try:
+        return str(post).strip() or "?"
+    except Exception:
+        return "?"
+
+
+def _post_absent(name):
+    """postguard 判过「这岗不在账号下拉里」→ 不再重建列表补打。"""
+    if not name:
+        return False
+    from . import postguard
+    return postguard.post_absent_safe(name)
+
+
+def _target_of(runner, post):
+    """这一岗要打几个：先读本批计划那一行，读不到退回界面上填的次数。"""
+    try:
+        row = runner._plan_row(post)
+    except Exception:
+        row = None
+    for attr in ("target", "count", "n", "goal", "need"):
+        try:
+            v = int(getattr(row, attr))
+        except Exception:
+            continue
+        if v > 0:
+            return v
+    try:
+        if isinstance(row, dict):
+            for key in ("target", "count", "n"):
+                v = int(row.get(key) or 0)
+                if v > 0:
+                    return v
+        if isinstance(row, (tuple, list)):
+            for item in row:
+                v = int(item or 0)
+                if v > 0:
+                    return v
+    except Exception:
+        pass
+    try:
+        return int(runner._ui_count() or 0)
+    except Exception:
+        return 0
+
+
+def _is_aborted(exc):
+    """主程序用 Aborted 异常表示「这批已经停了」。"""
+    return type(exc).__name__ == "Aborted"
+
+
+def _emit(log, msg):
+    """日志优先进 boss_greet.log（跑批日志里能回看），没有日志器才退回 print。"""
+    try:
+        from . import boss_greet as bg
+        lg = getattr(bg, "log", None)
+        if lg is not None:
+            lg.info(msg)
+            return
+    except Exception:
+        pass
+    try:
+        log(msg)
+    except Exception:
+        pass
+
+
+def _stopped(runner):
+    """用户按了停止 / 已经收工 / 中止：不要再补。
+
+    注意：主程序的 ``_stop_gate`` 是**抛 Aborted**，不是返回 bool。
+    """
+    try:
+        gate = getattr(runner, "_stop_gate", None)
+        if callable(gate) and gate():
+            return True
+    except Exception as exc:
+        if _is_aborted(exc):
+            return True
+    for attr in ("_stop_why", "_aborted", "aborted", "stopped"):
+        try:
+            v = getattr(runner, attr)
+        except Exception:
+            continue
+        if isinstance(v, str) and v.strip():
+            return True
+        if v is True:
+            return True
+    try:
+        s = getattr(runner, "summary", None)
+        if s is not None and getattr(s, "aborted", False):
+            return True
+    except Exception:
+        pass
+    # gainstop 的「干枯收工」：这一岗判完人、续命也没救回来 → 别再补一轮
+    try:
+        gs = getattr(runner, "_gs_state", None)
+        if isinstance(gs, dict) and gs.get("stop"):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def make_wrapper(orig, rounds=None, log=print, max_min=None):
+    """把 greet_one_post 包成「没打够再来一轮」。单独拎出来是为了离线可测。"""
+    rounds_fixed = None if rounds is None else int(rounds)
+    max_min_fixed = None if max_min is None else float(max_min)
+
+    def greet_one_post_fill(self, post, *a, **k):
+        # 2026-12-17 stopctl：未显式固定时每次调用现读 env，设置即时生效。
+        r_rounds = _rounds() if rounds_fixed is None else rounds_fixed
+        m_min = _max_minutes() if max_min_fixed is None else max_min_fixed
+        name = _post_name(post)
+        t0 = time.time()
+        # 续跑场景：外层可能已经带着「这一岗已打了多少」进来（bytes 的 `already`）。
+        # 补打时每一轮都要把 base + 本次累计 重新写进去，内层才是
+        # `n = target - already`，补多少打多少，正好收在目标上。
+        base = 0
+        pos = list(a)
+        if pos:
+            # 外层按位置传了 already（greet_one_post(self, post, already)），
+            # 漏读它会让补打每轮都从原始 already 起算，最终超过目标。
+            try:
+                base = int(pos[0] or 0)
+            except Exception:
+                base = 0
+        else:
+            try:
+                base = int(k.get("already") or 0)
+            except Exception:
+                base = 0
+        first = orig(self, post, *a, **k)
+        if type(first) is not int or first < 0:
+            self._post_stop_reason = getattr(self, '_post_stop_reason', '') or '计数不可靠，不再补打'
+            _emit(log, '[计数异常] 岗位返回值不是非负整数，不再补打')
+            return 0
+        total = first
+        tgt = _target_of(self, post)
+        if tgt <= 0 or base + total >= tgt or r_rounds <= 0:
+            return total
+        for r in range(1, r_rounds + 1):
+            if getattr(self, '_post_stop_reason', ''):
+                _emit(log, '[数量导向] 本岗已标记提前停止，不重进筛选')
+                break
+            if _stopped(self):
+                _emit(log, "[数量导向] 停了（用户停止/风控/收工），不再补「%s」" % name)
+                return total
+            if _post_absent(name):
+                _emit(log, "[数量导向] 岗位「%s」已被判定不在账号下拉里"
+                           "（两次读到的名单一致且不含它），重建列表再扫也扫不到 —— "
+                           "不再补打（%d/%d）" % (name, base + total, tgt))
+                break
+            spent = (time.time() - t0) / 60.0
+            if m_min > 0 and spent >= m_min:
+                _emit(log, "[数量导向] 岗位「%s」这一岗已经烧了 %.0f 分钟（上限 %.0f），"
+                           "不再补（%d/%d）" % (name, spent, m_min, base + total, tgt))
+                break
+            _emit(log, "[数量导向] 岗位「%s」这轮打了 %d/%d，还差 %d —— 重建列表再扫一轮"
+                       "（补打 %d/%d，判定口径不变）"
+                  % (name, base + total, tgt, tgt - base - total, r, r_rounds))
+            kk = dict(k)
+            args = a
+            if pos:
+                pos[0] = base + total
+                args = tuple(pos)
+            else:
+                kk["already"] = base + total
+            try:
+                add = orig(self, post, *args, **kk)
+                if type(add) is not int or add < 0:
+                    self._post_stop_reason = getattr(self, '_post_stop_reason', '') or '计数不可靠，不再补打'
+                    _emit(log, '[计数异常] 补打返回值不是非负整数，保留此前确认量')
+                    break
+            except Exception as exc:
+                if _is_aborted(exc):
+                    _emit(log, "[数量导向] 这一批已经停了（用户停止/风控），不再补「%s」" % name)
+                    return total
+                _emit(log, "[数量导向] 补打这一轮出错（按原样收）：%s" % exc)
+                break
+            total += add
+            if base + total >= tgt:
+                _emit(log, "[数量导向] 岗位「%s」补够了：%d/%d" % (name, base + total, tgt))
+                break
+            if add <= 0:
+                _emit(log, "[数量导向] 这一轮一个没多（判过的还是不合适），不再空转「%s」"
+                           "（差 %d）" % (name, tgt - base - total))
+                break
+        if base + total < tgt:
+            _emit(log, "[数量导向] 岗位「%s」补完 %d/%d，还差 %d —— 换下一岗，"
+                       "本批结果照实报差" % (name, base + total, tgt, tgt - base - total))
+        return total
+
+    greet_one_post_fill.__wrapped__ = orig
+    greet_one_post_fill.__name__ = getattr(orig, "__name__", "greet_one_post")
+    greet_one_post_fill.__doc__ = getattr(orig, "__doc__", None)
+    return greet_one_post_fill
+
+
+def install(log=print):
+    """装配。返回 True = 这次装上了。"""
+    from rpa_replica import boss_greet as bg
+
+    runner = getattr(bg, "GreetRunner", None)
+    if runner is None:
+        return False
+    if getattr(runner, "_quotafill_installed", False):
+        return False
+    orig = getattr(runner, "greet_one_post", None)
+    if not callable(orig):
+        return False
+    # 2026-12-17 stopctl：即使启动时 BOSS_FILL_ROUNDS=0 也装上包装器，
+    # 轮数在每次调用时现读 env，设置界面改完立即生效（0=本次不补打）。
+    runner.greet_one_post = make_wrapper(orig, None, log=log, max_min=None)
+    runner._quotafill_installed = True
+    log("[数量导向] 已挂：一岗没打够就重建列表再扫（当前最多补 %d 轮、单岗累计 %.0f 分钟；"
+        "门槛一条没动，BOSS_FILL_ROUNDS / BOSS_FILL_MAX_MIN 可调，设置即时生效）"
+        % (_rounds(), _max_minutes()))
+    return True

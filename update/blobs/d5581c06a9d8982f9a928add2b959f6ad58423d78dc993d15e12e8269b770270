@@ -1,0 +1,888 @@
+# -*- coding: utf-8 -*-
+"""preflight.py —— 跑批前的体检（配置 / 岗位方案 / 机器 / 客户端）。
+
+为什么要有这个
+--------------
+这套程序的主体是原版字节码，改不动；出了问题只能「跑之前先查一遍」。
+2026-11-19 一天就栽了三次：
+
+  · 双客户端：跑批时旧实例没退干净 → 桌面上多出一只白屏「加载中」的客户端
+  · 客户端被最小化：Chromium 不渲染 → 岗位选择器永远等不到 → 整批中止
+  · 配置里留着演练值：restart_when_nodes=300 → 每 20 次采样就可能重启一次
+    （那正是双开的温床）
+
+所以跑批前统一体检四件事：
+
+  ① **配置**：类型、范围、自相矛盾（"至少要中 3 条" 但词表只有 2 条这种）。
+     能自动修的修（改前备份），修不了的**直接不开跑**，并说清楚是哪一条。
+  ② **岗位方案**：这一批要跑的每个岗位，词表/必要词/次数/筛选是不是齐的。
+     少一条 = 这一批会打空，或者会拿全局词表去打错的岗位。
+  ③ **机器**：分辨率 / DPI / BOSS 客户区尺寸，跟基线 machine_profile.json 比。
+     变了要提醒 —— 那 10 个基准坐标是按「铺满整屏」标定的。
+  ④ **客户端**：进程数、主窗口数、最小化状态、客户端自带的空壳窗。
+
+用法
+----
+    from rpa_replica import preflight
+    preflight.check()                  # 体检（打印报告，返回 Report）
+    preflight.install(log=print)       # 装到 GreetRunner.run 上：开跑前自动体检
+
+约定
+----
+* 体检只读配置、只做「安全范围内的自动修复」，不改用户设的策略（词、次数、节奏）。
+* 体检不过 → 抛 PreflightError，由调用方决定是弹窗还是退出。
+* 已经有业务口径的地方（岗位方案归属）交给原版 selfcheck.audit，
+  这里不重复实现，只补它没有的那几条。
+"""
+
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+FATAL = "致命"
+WARN = "提醒"
+FIX = "已修"
+INFO = "说明"
+
+
+def _kw_cap():
+    """当前生效的加分词上限（kwcap 补丁；装不上按冻结程序原值 40）。"""
+    try:
+        from . import kwcap
+        return int(kwcap.cap_now())
+    except Exception:
+        return 40
+
+
+MUSTK_COMBO_LIMIT = 200
+
+
+def _check_must_k(rep, label, entry, must):
+    """校验岗位方案的 keywords_must_min_hits（必要词 N 选 K）。"""
+    if not isinstance(entry, dict) or "keywords_must_min_hits" not in entry:
+        return
+    raw = entry.get("keywords_must_min_hits")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        rep.warn("%s 的 keywords_must_min_hits 是空值（按未设置=全部必要词必中处理）"
+                 % label)
+        return
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        rep.fatal("%s 的 keywords_must_min_hits 必须是 0~%d 的整数，现在是 %r"
+                  % (label, len(must), raw))
+        return
+    n = len(must)
+    if raw == 0:
+        rep.info("%s 必要词规则：K=0，不要求必要词（必要条件不参与拦截）" % label)
+        return
+    if not must:
+        rep.fatal("%s 设了 keywords_must_min_hits=%r，但没有 keywords_must —— "
+                  "这个字段无效，请删掉或补上必要词" % (label, raw))
+        return
+    if raw < 0 or raw > n:
+        rep.fatal("%s 的 keywords_must_min_hits=%d 越界：必要词共 %d 条，"
+                  "K 必须填 0~%d" % (label, raw, n, n))
+        return
+    if raw == n:
+        rep.info("%s 必要词规则：%d 条全部都要命中" % (label, n))
+        return
+    if raw == 1:
+        clauses = 1
+    else:
+        r = n - raw + 1
+        try:
+            clauses = int(math.comb(n, r))
+        except Exception:
+            clauses = 10 ** 9
+    if clauses > MUSTK_COMBO_LIMIT:
+        rep.fatal("%s 必要词 %d 选 %d 展开需要 %d 条判定子句，超过上限 %d；"
+                  "请减少必要词条数或提高 K"
+                  % (label, n, raw, clauses, MUSTK_COMBO_LIMIT))
+        return
+    rep.info("%s 必要词 N 选 K：%d 条中任意命中 %d 条即可（判定子句 %d 条）"
+             % (label, n, raw, clauses))
+
+APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONFIG_PATH = os.path.join(APP_DIR, "config.json")
+PROFILE_PATH = os.path.join(APP_DIR, "machine_profile.json")
+LOG_PATH = os.path.join(APP_DIR, "logs", "preflight.log")
+
+# 少了它 UIA 读不出页面 → 整个流程是瞎的
+REQUIRED_LAUNCH_ARGS = ("--force-renderer-accessibility",)
+# 少了它窗口会被判定为「被遮挡」而不渲染（2026-11-18 白屏两问的根因之一）
+REQUIRED_OCCLUSION_FLAG = "--disable-features=CalculateNativeWinOcclusion"
+
+# 低于这个值基本是演练残留，不是有人认真调过
+MIN_RESTART_WHEN_NODES = 1000
+
+
+class PreflightError(Exception):
+    """体检没过，不该开跑。"""
+
+
+class Report(object):
+    def __init__(self):
+        self.items = []          # [(级别, 文字)]
+        self.errors = []
+        self.fixes = []
+
+    def add(self, level, msg):
+        self.items.append((level, msg))
+        if level == FATAL:
+            self.errors.append(msg)
+        elif level == FIX:
+            self.fixes.append(msg)
+        return self
+
+    def fatal(self, msg):
+        return self.add(FATAL, msg)
+
+    def warn(self, msg):
+        return self.add(WARN, msg)
+
+    def fixed(self, msg):
+        return self.add(FIX, msg)
+
+    def info(self, msg):
+        return self.add(INFO, msg)
+
+    @property
+    def ok(self):
+        return not self.errors
+
+    @property
+    def warn_count(self):
+        return len([1 for lv, _ in self.items if lv == WARN])
+
+    def text(self):
+        return "\n".join("[%s] %s" % (lv, m) for lv, m in self.items)
+
+    def dump(self, log=print):
+        for lv, m in self.items:
+            log("[体检][%s] %s" % (lv, m))
+
+
+# ---------------------------------------------------------------- 小工具
+
+def _read_json(path):
+    with open(path, encoding="utf-8-sig") as fh:
+        return json.load(fh)
+
+
+def _write_json(cfg, path=CONFIG_PATH):
+    bak = "%s.bak_%s" % (path, time.strftime("%Y%m%d_%H%M%S"))
+    shutil.copy2(path, bak)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+    return bak
+
+
+def _is_exe_name(s):
+    return bool(s) and str(s).lower().endswith(".exe") and " " not in str(s)
+
+
+def _num(v, default=None):
+    if isinstance(v, bool):
+        return default
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_list(v):
+    if v is None:
+        return []
+    if isinstance(v, str):
+        return [v]
+    try:
+        return list(v)
+    except TypeError:
+        return []
+
+
+# ---------------------------------------------------------------- ① 配置
+
+def check_config(cfg=None, rep=None, path=CONFIG_PATH):
+    """体检 config.json。返回 (报告, 是否动过文件)。"""
+    rep = rep or Report()
+    try:
+        cfg = cfg if cfg is not None else _read_json(path)
+    except Exception as exc:
+        rep.fatal("配置读不出来（%s）：%s" % (path, exc))
+        return rep, False
+    if not isinstance(cfg, dict):
+        rep.fatal("配置最外层不是 JSON 对象")
+        return rep, False
+
+    g = cfg.get("greet")
+    if not isinstance(g, dict):
+        rep.fatal("配置里没有 greet 段")
+        return rep, False
+
+    changed = False
+
+    # ---- 客户端 ----
+    exe = str(g.get("boss_exe") or "")
+    if not exe:
+        rep.fatal("greet.boss_exe 没填")
+    elif not os.path.isfile(exe):
+        rep.fatal("客户端不在这个路径了：%s（换机器/重装过就会出现）" % exe)
+
+    for key in ("boss_process", "boss_daemon"):
+        v = g.get(key)
+        if not _is_exe_name(v):
+            rep.fatal("greet.%s 不是合法的 exe 名：%r" % (key, v))
+
+    args = [str(a) for a in (g.get("launch_args") or [])]
+    need = [a for a in REQUIRED_LAUNCH_ARGS if a not in args]
+    if not any("CalculateNativeWinOcclusion" in a for a in args):
+        need.append(REQUIRED_OCCLUSION_FLAG)
+    if need:
+        g["launch_args"] = args + need
+        changed = True
+        rep.fixed("启动参数补上：%s（少了它界面读不出来 / 会被判成遮挡不渲染）"
+                  % "、".join(need))
+
+    # ---- 硬闸门 ----
+    if g.get("filter_verify") is not True:
+        rep.fatal("greet.filter_verify 不是 True —— 筛选没设上也会照打，"
+                  "打出去的招呼收不回来，先把它打开")
+    if g.get("manual_mode"):
+        rep.warn("greet.manual_mode=True：筛选要你自己在抽屉里设，程序不会自动勾")
+    if g.get("filter_manual"):
+        rep.warn("greet.filter_manual=True：筛选这一步让给人设，程序只切岗位")
+    if g.get("human_gate"):
+        rep.info("人工闸门开着：每个岗位开打前会问你一句")
+
+    # ---- 次数 / 阈值 ----
+    dgc = g.get("default_greet_count")
+    if not isinstance(dgc, int) or not (1 <= dgc <= 500):
+        rep.fatal("greet.default_greet_count 不对：%r（应为 1~500 的整数）" % (dgc,))
+
+    nodes = g.get("restart_when_nodes")
+    if not isinstance(nodes, int) or nodes <= 0:
+        rep.warn("greet.restart_when_nodes 不对：%r" % (nodes,))
+    elif nodes < MIN_RESTART_WHEN_NODES:
+        rep.warn("greet.restart_when_nodes=%d 偏小（<%d）：这是演练值，"
+                 "会让程序很频繁地重启客户端（双开的温床）。正常值 6000"
+                 % (nodes, MIN_RESTART_WHEN_NODES))
+
+    rps = _num(g.get("risk_pause_seconds"))
+    if rps is None or not (30 <= rps <= 3600):
+        rep.warn("greet.risk_pause_seconds=%r 不合理（风控暂停秒数，应在 30~3600）"
+                 % (g.get("risk_pause_seconds"),))
+    rce = g.get("risk_check_every")
+    if not isinstance(rce, int) or rce < 1:
+        rep.warn("greet.risk_check_every=%r（每多少个候选人复检一次风控，应 ≥1）" % (rce,))
+    if g.get("risk_visual") is False:
+        rep.warn("greet.risk_visual=False：视觉风控检测关掉了")
+
+    cma = _num(g.get("client_max_age_min"))
+    if cma is None or not (5 <= cma <= 240):
+        rep.warn("greet.client_max_age_min=%r（客户端多久算老，应在 5~240 分钟）"
+                 % (g.get("client_max_age_min"),))
+
+    gmin = _num(g.get("greet_interval_min"))
+    gmax = _num(g.get("greet_interval_max"))
+    if gmin is None or gmax is None or gmin < 0.1 or gmax < gmin:
+        rep.warn("greet.greet_interval_min/max 不合理：%r / %r（打招呼的节奏，"
+                 "太小太快容易撞风控）"
+                 % (g.get("greet_interval_min"), g.get("greet_interval_max")))
+
+    ras = g.get("rebuild_after_scrolls")
+    if not isinstance(ras, int) or ras < 1:
+        rep.warn("greet.rebuild_after_scrolls=%r（翻几屏重建一次列表）" % (ras,))
+
+    dl = g.get("daily_limit")
+    if isinstance(dl, int) and dl <= 0:
+        rep.info("greet.daily_limit=0：没有每日总量上限（BOSS 那边每天主动沟通有上限）")
+
+    # ---- 岗位方案 ----
+    profiles = g.get("post_profiles")
+    if not isinstance(profiles, dict) or not profiles:
+        rep.fatal("greet.post_profiles 是空的：没有岗位方案，程序不知道按什么条件筛")
+        return rep, changed
+    try:
+        gms = int(g.get("keyword_min_score", 0) or 0)
+    except Exception:
+        gms = 0
+
+    for name, p in profiles.items():
+        if not isinstance(p, dict):
+            rep.fatal("岗位方案「%s」不是字典" % name)
+            continue
+        kws = [str(x) for x in (p.get("keywords") or [])]
+        must = [str(x) for x in (p.get("keywords_must") or [])]
+        _check_must_k(rep, "岗位方案「%s」" % name, p, must)
+        if not kws:
+            rep.fatal("岗位方案「%s」没有加分词 —— 判不了人" % name)
+            continue
+        mh = p.get("keyword_min_hits")
+        if mh is None:
+            # 2026-12-01 修：界面「至少中 N 个」默认就是 0（StringVar(value='0')），
+            # 填 0 保存时 _fp_read_kw 不写这个键；冻结引擎 GreetRunner._reqs /
+            # _manual_keyword_gate 一律 int(getattr(cfg, "keyword_min_hits", 0) or 0)。
+            # 所以「键不在」= 0 条门槛，是正常口径，不是坏配置。
+            # 以前这里直接致命，清空过「至少中」的岗位会让整批开不了跑
+            # （2026-12-01 10:15 起 SQA 岗位 → 点完岗位就不动、0 个招呼）。
+            mh = 0
+            rep.info("岗位方案「%s」没设「至少中 N 条」，按 0 条（界面默认，"
+                     "不设门槛）算" % name)
+        if not isinstance(mh, int) or mh < 0:
+            rep.fatal("岗位方案「%s」的 keyword_min_hits 不对：%r" % (name, mh))
+        elif mh > len(kws):
+            rep.fatal("岗位方案「%s」要求至少命中 %d 条，但词表只有 %d 条 —— "
+                      "一个都打不出去" % (name, mh, len(kws)))
+        if isinstance(mh, int) and mh > 0:
+            if gms and gms != mh:
+                rep.info("岗位方案「%s」加分项门槛：至少中 %d 条"
+                         "（岗位 keyword_min_hits=%d 生效；全局 keyword_min_score=%d "
+                         "不再叠加）" % (name, mh, mh, gms))
+        elif gms > 0:
+            rep.info("岗位方案「%s」没设 keyword_min_hits，沿用全局 "
+                     "keyword_min_score=%d 兜底" % (name, gms))
+        if must and not kws and mh:
+            rep.fatal("岗位方案「%s」只有必要词没有加分词还要命中 %d 条 —— "
+                      "一个人都打不出去" % (name, mh))
+        cap = _kw_cap()
+        if len(kws) > cap:
+            # 2026-11-30（工作项② 方案 B 落地）：冻结字节码 aijudge.mix_rules
+            # 默认 caps=40，kwcap 补丁把生效上限改成 cap（默认 80，BOSS_KW_CAP 可调，
+            # 0=回退 40）。超限的词不参与判定，这里开跑前标红提醒，绝不静默截断。
+            # 只提醒、不删词不改词，删减/重排由操作者自己决定（改动留 .bak）。
+            rep.warn("岗位方案「%s」加分词 %d 个，超过当前生效上限 %d："
+                     "第 %d 个起不参与判定（%s）"
+                     % (name, len(kws), cap, cap + 1, "、".join(kws[cap:])))
+        gc = p.get("greet_count")
+        if gc is None:
+            p["greet_count"] = dgc
+            changed = True
+            rep.fixed("岗位方案「%s」的 greet_count 是空的，补成默认 %s" % (name, dgc))
+        elif not isinstance(gc, int) or not (1 <= gc <= 500):
+            rep.warn("岗位方案「%s」的 greet_count=%r 不对（应 1~500）" % (name, gc))
+        elif isinstance(dgc, int) and gc != dgc:
+            rep.info("岗位方案「%s」打 %d 次（默认是 %d 次）" % (name, gc, dgc))
+        if not isinstance(p.get("filter"), dict) or not p.get("filter"):
+            rep.warn("岗位方案「%s」没有筛选条件（filter）—— 相当于不筛就海打" % name)
+
+    # ---- 岗位名单 ----
+    names = [str(n) for n in (g.get("post_names") or [])]
+    if not names:
+        rep.warn("greet.post_names 是空的：跑批时只能靠客户端里那份名单")
+    for name in names:
+        if name in profiles or name in ("*", "默认"):
+            continue
+        if any(name in k or k in name for k in profiles):
+            rep.warn("岗位名单里的「%s」跟方案名对不上（名字不完全一样），"
+                     "可能落到兜底口径上" % name)
+
+    # ---- 外部依赖 ----
+    ef = str(g.get("elements_file") or "")
+    if ef and not os.path.isfile(ef):
+        rep.warn("elements_file 不在这台机器上了：%s（会退回内置元素表，"
+                 "识别率可能变差）" % ef)
+    td = str(g.get("temp_dir") or "")
+    if td and not os.path.isdir(td):
+        try:
+            os.makedirs(td, exist_ok=True)
+            changed = True
+            rep.fixed("简历临时目录不存在，已建：%s" % td)
+        except Exception as exc:
+            rep.warn("简历临时目录建不出来：%s（%s）" % (td, exc))
+
+    # ---- 通知 ----
+    notify = cfg.get("notify")
+    if isinstance(notify, dict) and notify.get("enabled") and not notify.get("webhook_url"):
+        rep.warn("notify.enabled=true 但 webhook_url 是空的：风控/到量提醒发不出去")
+
+    if changed:
+        try:
+            bak = _write_json(cfg, path)
+            rep.fixed("配置已修好，备份在 %s" % os.path.basename(bak))
+        except Exception as exc:
+            rep.fatal("配置要改但写不进去：%s" % exc)
+            changed = False
+
+    return rep, changed
+
+
+# ---------------------------------------------------------------- ② 岗位方案
+
+def check_plans(cfg_obj, posts, rep=None):
+    """用真实接口查「这一批要跑的岗位」有没有方案。
+
+    cfg_obj 是 GreetConfig（自带 profile_for：人手写方案 → 固定岗位库 → 兜底键）。
+    拿不到方案的岗位会走全局词表 —— 那就是拿 QE 的词去打别的岗位，
+    这种事宁可不开跑。
+    """
+    rep = rep or Report()
+    if cfg_obj is None:
+        rep.info("没有配置对象，跳过岗位方案检查")
+        return rep
+    names = [str(n) for n in (posts or [])]
+    if not names:
+        rep.info("这一批没有指定岗位（走客户端里那份名单），跳过岗位方案检查")
+        return rep
+    try:
+        profile_for = cfg_obj.profile_for
+    except Exception:
+        rep.warn("配置对象没有 profile_for，跳过岗位方案检查")
+        return rep
+    for name in names:
+        try:
+            entry = profile_for(name)
+        except Exception as exc:
+            rep.warn("读岗位方案「%s」出错：%s" % (name, exc))
+            continue
+        if not entry:
+            rep.fatal("岗位「%s」没有方案（人手写的方案、岗位库、兜底键都没命中）"
+                       "—— 这一批会拿全局词表去打，等于打错岗位。" % name)
+            continue
+        kws = [str(x) for x in (entry.get("keywords") or [])]
+        must = [str(x) for x in (entry.get("keywords_must") or [])]
+        _check_must_k(rep, "岗位「%s」" % name, entry, must)
+        need = entry.get("keyword_min_hits")
+        if not kws:
+            rep.warn("岗位「%s」的方案里没有加分词（只有必要词 %s），命中会偏严"
+                     % (name, "、".join(must) or "空"))
+        elif isinstance(need, int) and need > len(kws):
+            rep.fatal("岗位「%s」要求至少命中 %d 条，但词表只有 %d 条 —— "
+                      "一个都打不出去" % (name, need, len(kws)))
+        if must and not kws and need:
+            rep.fatal("岗位「%s」只有必要词没有加分词还要命中 %d 条 —— "
+                      "一个人都打不出去" % (name, need))
+        cap = _kw_cap()
+        if len(kws) > cap:
+            rep.warn("岗位「%s」加分词 %d 个，超过当前生效上限 %d："
+                     "第 %d 个起不参与判定（%s）"
+                     % (name, len(kws), cap, cap + 1, "、".join(kws[cap:])))
+    return rep
+
+
+# ---------------------------------------------------------------- ③ 机器
+
+def _screen():
+    """屏幕尺寸 + DPI。DPI 感知开不开，结果差 1.5 倍（2560x1600 ↔ 1707x1067）。"""
+    try:
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            ctypes.windll.user32.SetProcessDPIAware()
+        u = ctypes.windll.user32
+        return {"screen": [int(u.GetSystemMetrics(0)), int(u.GetSystemMetrics(1))],
+                "dpi": int(u.GetDpiForSystem())}
+    except Exception:
+        return {"screen": [0, 0], "dpi": 0}
+
+
+def _boss_windows():
+    """把 BOSS 进程上的顶层窗口分成两类。
+
+    主窗：有渲染子窗 + 尺寸 ≥600x400 + 标题带 BOSS。
+          —— 客户端还有两个 48x39 的小窗标题也带「BOSS直聘」（下拉框/浮层），
+             不按尺寸过滤会把它们当成第二只客户端（误报双开）。
+    空壳窗：没有渲染子窗（Chromium 永远画不出内容）+ 尺寸 ≥200x120。
+          —— 这就是用户看到的「白色 boss 端」，字节码的
+             dismiss_boss_ghost_windows 会在跑批时收掉（SW_HIDE，可逆）。
+
+    返回 (mains, ghosts)，mains 元素 = (hwnd, pid, title, w, h)。
+    """
+    mains, ghosts = [], []
+    try:
+        from . import win32
+        wins = [w for w in win32.enum_windows(visible_only=False)
+                if "Chrome_WidgetWin" in str(w[2] or "")]
+    except Exception:
+        return mains, ghosts
+    for hwnd, pid, _cls, title in wins:
+        try:
+            exe = str(win32.process_exe(pid) or "")
+        except Exception:
+            exe = ""
+        if "boss-zhipin" not in exe.lower():
+            continue
+        try:
+            kids = win32.enum_child_windows(hwnd)
+        except Exception:
+            kids = []
+        try:
+            r = win32.window_normal_rect(hwnd)
+            w, h = int(r[2]) - int(r[0]), int(r[3]) - int(r[1])
+        except Exception:
+            continue
+        if w <= 0 or h <= 0:
+            continue
+        if str(title or "").strip() and kids and w >= 600 and h >= 400:
+            mains.append((hwnd, pid, title, w, h))
+        elif not kids and w >= 200 and h >= 120:
+            ghosts.append((hwnd, pid, w, h))
+    return mains, ghosts
+
+
+def check_machine(rep=None):
+    rep = rep or Report()
+    cur = _screen()
+    old = None
+    if os.path.isfile(PROFILE_PATH):
+        try:
+            old = _read_json(PROFILE_PATH)
+        except Exception:
+            old = None
+    if not old:
+        try:
+            with open(PROFILE_PATH, "w", encoding="utf-8") as fh:
+                json.dump(cur, fh, ensure_ascii=False, indent=2)
+            rep.info("机器基线已记录：屏幕 %s / DPI %s" % (cur["screen"], cur["dpi"]))
+        except Exception as exc:
+            rep.warn("机器基线写不进去：%s" % exc)
+    else:
+        diff = []
+        for k in ("screen", "dpi"):
+            if k in old and old.get(k) != cur.get(k):
+                diff.append("%s: %s → %s" % (k, old.get(k), cur.get(k)))
+        if diff:
+            rep.warn("机器环境跟上次不一样（基准坐标是按「铺满整屏」标定的，"
+                     "变了就可能点空）：" + "；".join(diff))
+        else:
+            rep.info("机器环境跟基线一致：屏幕 %s / DPI %s"
+                     % (cur["screen"], cur["dpi"]))
+    scr = cur.get("screen") or [0, 0]
+    if scr and scr != [1920, 1080]:
+        rep.info("屏幕是 %sx%s，基准坐标按 1920x1080 标定（程序按屏幕比例缩放，"
+                 "窗口必须铺满整屏）" % (scr[0], scr[1]))
+    return rep, cur
+
+
+# ---------------------------------------------------------------- ④ 客户端
+
+def _proc_count(image):
+    try:
+        r = subprocess.run(["tasklist", "/fi", "imagename eq " + image,
+                            "/fo", "csv", "/nh"],
+                           capture_output=True, text=True,
+                           encoding="gbk", errors="replace")
+    except Exception:
+        return 0
+    low = image.lower()
+    return sum(1 for line in (r.stdout or "").splitlines()
+               if line.strip().startswith('"') and low in line.lower())
+
+
+def _proc_cmdlines(image):
+    """运行中进程的**实际**命令行（拿不到返回 []）。
+
+    2026-11-27：用户说「启动参数，我看你上面有缺失啊」。上面那段只核对
+    config 里的 launch_args（缺了自动补），**没核对正在跑的那只客户端**。
+    手动开的 / 复用上次的客户端，盘上参数齐全但进程没带 —— UIA 读不出页面、
+    被判定遮挡不渲染，就是白屏的一个来源。这里只读命令行、只提醒，不动进程。
+    """
+    try:
+        ps = ("Get-CimInstance Win32_Process -Filter \"Name='%s'\" | "
+              "Select-Object -ExpandProperty CommandLine" % image)
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                           capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=12)
+        out = (r.stdout or "").strip()
+        if out:
+            return [x.strip() for x in out.splitlines() if x.strip()]
+    except Exception:
+        pass
+    try:
+        r = subprocess.run(["wmic", "process", "where", "name='%s'" % image,
+                            "get", "CommandLine", "/format:list"],
+                           capture_output=True, text=True,
+                           encoding="gbk", errors="replace", timeout=12)
+        res = []
+        for ln in (r.stdout or "").splitlines():
+            ln = ln.strip()
+            if ln.startswith("CommandLine="):
+                v = ln.split("=", 1)[1].strip()
+                if v:
+                    res.append(v)
+        return res
+    except Exception:
+        return []
+
+
+def check_client(rep=None, restore=False, sweep=False):
+    rep = rep or Report()
+    n = _proc_count("boss-zhipin.exe")
+    d = _proc_count("boss-zhipin-daemon.exe")
+    if n == 0:
+        rep.info("BOSS 客户端没在跑（程序会自己拉一只）")
+        return rep
+    rep.info("boss-zhipin 进程 %d 个（daemon %d 个）" % (n, d))
+
+    # 运行中这只客户端的实际启动参数（config 那份上面已经查过/补过）
+    if n:
+        try:
+            lines = _proc_cmdlines("boss-zhipin.exe")
+            miss = set()
+            mains = 0
+            for cl in lines:
+                low = cl.lower()
+                if "boss-zhipin-daemon" in low:
+                    continue
+                # renderer / gpu-process / utility 这些子进程本来就不带主进程的
+                # flag，按 --type= 排除，只核对浏览器主进程
+                if "--type=" in low:
+                    continue
+                mains += 1
+                for flag in REQUIRED_LAUNCH_ARGS:
+                    if flag not in cl:
+                        miss.add(flag)
+                if "CalculateNativeWinOcclusion" not in cl:
+                    miss.add(REQUIRED_OCCLUSION_FLAG)
+            if miss:
+                rep.warn("正在跑的这只客户端（主进程 %d 个）启动参数缺：%s —— "
+                         "程序自己拉起的会带上，手动开的 / 复用上次的常见。"
+                         "少了它界面可能读不出来、被判遮挡不渲染（白屏的一个来源）。"
+                         "下一批让程序重开客户端即可"
+                         % (mains, "、".join(sorted(miss))))
+            elif mains:
+                rep.info("运行中客户端（主进程 %d 个）的启动参数齐全" % mains)
+            # 2026-12-08（VM 现场）：10 个 boss-zhipin.exe 里只有 1 个是主进程，
+            # 其余是 renderer/gpu 子进程 —— 按进程总数告警会天天误报。这里只按
+            # **主进程**（cmdline 不含 --type=）判多开。
+            if mains >= 2:
+                rep.warn("检测到 %d 个 BOSS 客户端主进程，请只留一个（任务管理器按 PID "
+                         "结束多余的；或点「一键准备」让程序收掉重复实例）—— 多开时"
+                         "窗口/无障碍树会绑错，表现为读不到岗位、找不到『筛选』按钮"
+                         % mains)
+        except Exception as exc:
+            rep.info("核对运行中客户端的启动参数失败（不影响跑批）：%s" % exc)
+
+    try:
+        mains, ghosts = _boss_windows()
+    except Exception as exc:
+        rep.warn("枚举客户端窗口失败：%s" % exc)
+        mains, ghosts = [], []
+
+    if not mains:
+        rep.warn("没找到 BOSS 主窗口（进程在、窗口不在 —— 多半被收进托盘了，"
+                 "右键托盘图标选「打开主界面」）")
+    else:
+        rep.info("BOSS 主窗口 %d 个" % len(mains))
+        if len(mains) > 1:
+            rep.warn("有 %d 只 BOSS 主窗 —— 大概率是双开，界面会读错" % len(mains))
+
+    # 2026-12-07：环境快照 + 「窗口在不在屏幕里」。
+    # 真批次 13:33 就是栽在这：窗口 1920x1098@(2070,659)，屏幕只有 2880x1620，
+    # 右边 1110px 在屏幕外。Chromium 照样有 UIA 树，所以读岗位只报
+    # 「点开岗位下拉失败」×3 → 整批卡在「岗位名单不能直接用」，日志里连屏幕
+    # 尺寸和窗口坐标都没有。以后每批先留一行快照，位置不对先摆回来。
+    if mains:
+        try:
+            from . import winfix
+            rep.info("环境快照：%s" % winfix.env_snapshot(mains[0][0]))
+            for hwnd, _pid, _title, _w, _h in mains:
+                state, why = winfix.ensure_on_screen(hwnd)
+                if state == "fixed":
+                    rep.fixed(why)
+                elif state == "fail":
+                    rep.warn(why + " —— 读岗位/切岗会一直失败，"
+                             "请手动把客户端拉到屏幕里再跑")
+        except Exception as exc:
+            rep.info("窗口位置检查跳过（不影响跑批）：%s" % exc)
+
+    for hwnd, pid, title, w, h in mains:
+        try:
+            from . import win32
+            mini = bool(win32.window_is_minimized(hwnd))
+        except Exception:
+            mini = False
+        if mini:
+            done = False
+            if restore:
+                try:
+                    from . import winfix
+                    done = bool(winfix.restore_boss_window())
+                except Exception as exc:
+                    rep.warn("客户端是最小化的，但还原失败：%s" % exc)
+            if done:
+                rep.fixed("客户端是最小化状态（Chromium 不渲染，界面读不出来），已还原")
+            elif not restore:
+                rep.warn("客户端是最小化状态（Chromium 不渲染，界面读不出来）")
+        if w < 1600 or h < 900:
+            try:
+                from . import winmode
+                keep = bool(winmode.keep_window())
+            except Exception:
+                keep = True
+            if keep:
+                rep.info("BOSS 窗口现在 %dx%d —— 窗口化模式跑（不最大化），坐标按当前窗口算"
+                         % (w, h))
+                if w < 980 or h < 620:
+                    rep.warn("窗口太小（%dx%d）：窗口化点击闸门要求宽≥980、高≥620，"
+                             "请把客户端窗口拉大一点再跑" % (w, h))
+            else:
+                rep.info("BOSS 窗口现在 %dx%d（没铺满屏）。程序启动时会最大化；"
+                         "没成功的话那 10 条基准坐标会点空" % (w, h))
+
+    if ghosts:
+        rep.info("客户端自带 %d 只空壳窗（没有渲染子窗，永远画不出内容，"
+                 "就是那个「白色 boss 端」）—— 跑批时程序会收掉" % len(ghosts))
+
+    if sweep:
+        # 客户端自带的第二顶窗（空标题 + 没有渲染子窗，永远画不出内容），
+        # 就是用户看到的「白色 boss 端」/ 双开。SW_HIDE，可逆。
+        try:
+            from . import singlewin
+            rep2 = singlewin.enforce(log=None, allow_kill=True, force=True)
+            if rep2.get("killed"):
+                rep.fixed("强制结束重复的客户端实例 pid=%s（只留一只正确的窗口）"
+                          % rep2["killed"])
+            if rep2.get("closed"):
+                rep.fixed("关掉同进程的重复窗口 hwnd=%s" % rep2["closed"])
+            if rep2.get("hidden"):
+                rep.fixed("藏掉 %d 只空壳窗（可逆，不杀进程）"
+                          % len(rep2["hidden"]))
+            if rep2.get("action") == "wait":
+                rep.info("客户端还没有可读的主窗；暂不清理重复窗口，等它画出来")
+        except Exception as exc:
+            rep.warn("单窗校验失败（不影响继续）：%s" % exc)
+        try:
+            from . import boss_greet
+            hidden = boss_greet.dismiss_boss_ghost_windows()
+            if hidden:
+                rep.fixed("收掉 %d 只空壳窗（客户端自带的第二顶窗，永远画不出内容；"
+                          "SW_HIDE 可逆）" % len(hidden))
+        except Exception as exc:
+            rep.warn("收空壳窗失败（不影响继续）：%s" % exc)
+    return rep
+
+
+# ---------------------------------------------------------------- 对外
+
+def check(cfg_obj=None, posts=None, strict=True, log=print,
+          restore=False, sweep=False, path=CONFIG_PATH):
+    """跑一遍体检。
+
+    strict=True 且发现致命问题 → 抛 PreflightError。
+    返回 Report。
+    """
+    rep = Report()
+    try:
+        check_config(rep=rep, path=path)
+    except Exception as exc:
+        rep.fatal("配置体检炸了：%s" % exc)
+    try:
+        check_plans(cfg_obj, posts, rep=rep)
+    except Exception as exc:
+        rep.warn("岗位方案体检炸了（跳过）：%s" % exc)
+    try:
+        check_machine(rep=rep)
+    except Exception as exc:
+        rep.warn("机器体检炸了（跳过）：%s" % exc)
+    try:
+        check_client(rep=rep, restore=restore, sweep=sweep)
+    except Exception as exc:
+        rep.warn("客户端体检炸了（跳过）：%s" % exc)
+
+    rep.dump(log=log)
+    _append_log(rep)
+    if strict and not rep.ok:
+        raise PreflightError("；".join(rep.errors))
+    return rep
+
+
+def _append_log(rep):
+    try:
+        os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+        with open(LOG_PATH, "a", encoding="utf-8") as fh:
+            fh.write("[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), rep.text()))
+    except Exception:
+        pass
+
+
+def _notify_user_blocked(msg):
+    """体检致命时让操作者看得见（2026-12-01）。
+
+    桌面入口走 pythonw，没有控制台：log 写得再清楚，用户看到的也只是
+    「点完岗位就不动了」。所以拦截时额外落一个文本 + 系统弹窗。
+    命令行/自测有控制台 → 只落盘，不弹窗（免得自动化被挂住）。
+    """
+    try:
+        d = os.path.dirname(LOG_PATH)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "体检没过-最新.txt"), "w", encoding="utf-8") as fh:
+            fh.write("[%s] 开跑前体检没过，这一批没有开始：\n%s\n"
+                     % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
+    # boot.pyw 在 pythonw 下会把 sys.stdout/stderr 重定向到日志文件，
+    # 所以不能靠「是不是 None」判断有没有控制台 —— 认解释器名字。
+    exe = os.path.basename(sys.executable or "").lower()
+    if not (exe.startswith("pythonw") or
+            (sys.stdout is None and sys.stderr is None)):
+        return
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(
+            0, msg, "开跑前体检没过 —— 这一批没有开始",
+            0x00040000 | 0x00010000 | 0x00000030)   # TOPMOST|SETFOREGROUND|WARNING
+    except Exception:
+        pass
+
+
+def install(log=print):
+    """把体检装到 GreetRunner.run 上：每次开跑前自动体检一遍。
+
+    GUI（桌面入口）和命令行（greet_job / probe/run_greet.py）都是走
+    `GreetRunner.run`，所以装一处两边都覆盖。
+
+    返回 True = 装上了；False = 已经装过。
+    """
+    from . import boss_greet
+    from . import bootstrap
+    runner = getattr(boss_greet, "GreetRunner", None)
+    if runner is None:
+        raise RuntimeError("boss_greet 里没有 GreetRunner")
+
+    def _factory(orig):
+        def run(self, *a, **k):
+            try:
+                from . import singlewin
+                singlewin.bind_runner(self)     # 盯窗线程优先用 runner 当前的 hwnd
+            except Exception:
+                pass
+            cfg = getattr(self, "cfg", None)
+            posts = _as_list(getattr(self, "post_names", None)) or \
+                _as_list(getattr(cfg, "post_names", None))
+            rep = check(cfg_obj=cfg, posts=posts, strict=False, log=log,
+                        restore=True, sweep=True)
+            if not rep.ok:
+                msg = "；".join(rep.errors)
+                log("[体检] 不开跑：%s" % msg)
+                _append_log(rep)
+                _notify_user_blocked(msg)
+                raise PreflightError("开跑前体检没过：%s" % msg)
+            log("[体检] 通过（%d 条提醒 / %d 项自动修复）"
+                % (rep.warn_count, len(rep.fixes)))
+            return orig(self, *a, **k)
+        return run
+
+    if bootstrap.wrap_method(runner, "run", _factory, "_preflight_installed"):
+        log("[体检] 已装：每次开跑前先体检配置/岗位方案/机器/客户端")
+        return True
+    return False
+
+
+if __name__ == "__main__":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    try:
+        check(strict=True)
+        print("\n体检通过")
+    except PreflightError as exc:
+        print("\n体检没过：%s" % exc)
+        raise SystemExit(1)

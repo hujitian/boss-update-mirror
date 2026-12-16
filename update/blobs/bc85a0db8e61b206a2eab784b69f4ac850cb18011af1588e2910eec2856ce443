@@ -1,0 +1,424 @@
+# -*- coding: utf-8 -*-
+"""检查更新.pyw —— 「更新与日志」窗口（2026-11-29 建，2026-11-30 扩）。
+
+双击就是一个小窗：上面写当前版本/补丁戳/更新源和每个源的死活，下面是日志。
+按钮：检查 → 更新 → 回滚 ｜ 导出诊断包 → 上传日志 → 打开日志目录。
+跑批中会拒绝更新并说明原因。
+
+命令行也能用（给脚本和验收用）：
+    python 检查更新.pyw --check
+    python 检查更新.pyw --apply
+    python 检查更新.pyw --rollback
+    python 检查更新.pyw --logs          （打诊断包）
+    python 检查更新.pyw --logs-upload   （打包并上传/拷到配置的目录）
+"""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+os.environ["BOSS_APPDIR"] = HERE
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+from rpa_replica import updater  # noqa: E402
+import ui_modern as ui  # noqa: E402
+
+
+def _setup_upgrade(man, say, progress=None):
+    """清单带 installer（安装版布局）时：下安装包 → 静默覆盖装。
+
+    progress：可选进度回调（updater.stage_setup 用），窗口里实时显示
+    下载百分比/速度；CLI 下打印到同一行。
+    返回说明文字；不可用/失败返回空串（调用方退回增量兜底）。
+    """
+    if os.path.basename(os.path.normpath(HERE)).lower() != "app":
+        return ""
+    _tgt = updater._install_target(HERE)
+    if os.path.normcase(_tgt) != os.path.normcase(
+            os.path.dirname(os.path.abspath(HERE))):
+        say("当前是从安装暂存副本启动的；这次更新会装回正式目录：%s"
+            % _tgt)
+    try:
+        if not updater.load_cfg(HERE).get("use_setup", True):
+            return ""
+        info = updater._setup_info(man)
+    except Exception:
+        info = None
+    if not info:
+        return ""
+    try:
+        if updater.busy(HERE)[0]:
+            say("正在跑批：等这批结束再点更新，避免打断本批。")
+            return ""
+    except Exception:
+        pass
+    # 2026-12-08 VM 现场：文件其实已经和清单一致（只差版本记录），一键更新却
+    # 照旧先下 53 MB 安装包，公网慢时表现成「一直卡在下载」。这里先算增量：
+    # 没文件要换、或要换的总量远小于安装包，直接走增量（apply 只补版本记录）。
+    try:
+        ops = updater.plan(HERE, man) if man else []
+        pkg = float(info.get("size") or 0)
+        need = float(sum(int(o.get("size") or 0) for o in ops
+                         if o.get("action") != "delete"))
+        if pkg > 0 and (not ops or need < pkg * 0.3):
+            say("要换的文件 %d 个（%.1f MB），比安装包（%.1f MB）省得多 —— 走增量，"
+                "不下载安装包。"
+                % (len(ops), need / 1048576.0, pkg / 1048576.0))
+            return ""
+    except Exception as exc:
+        say("算增量失败（照原流程下安装包）：%s" % exc)
+    say("清单带安装包：下载 v%s（%.1f MB）…"
+        % (info.get("version"), float(info.get("size") or 0) / 1048576.0))
+    try:
+        exe = updater.stage_setup(HERE, man, log=say, progress=progress)
+    except Exception as exc:
+        say("安装包下载出错：%s" % exc)
+        exe = None
+    if not exe:
+        say("安装包没下成，改走增量。")
+        return ""
+    if not updater.run_staged_setup(HERE, log=say, kill=True):
+        say("安装器没启动，改走增量。")
+        return ""
+    return ("正在覆盖安装 v%s：本窗口会自动关闭，装完自动重开（约 10~30 秒）。"
+            % info.get("version"))
+
+
+def _cli(argv):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    cmd = argv[1].lstrip("-").lower() if len(argv) > 1 else "check"
+    if cmd == "check":
+        r = updater.check(HERE, log=print)
+        r.pop("_man", None)
+        print("%s ｜ %s" % (r["state"], r["msg"]))
+        for s in r.get("sources") or []:
+            print("  源 %-60s %s" % (s["url"],
+                                    ("OK build %s" % s["build"]) if s["ok"] else ("挂：" + s["err"])))
+        return 0
+    if cmd == "apply":
+        def _cli_prog(d):
+            t = updater.progress_text(d)
+            if t:
+                sys.stdout.write("\r" + t + "   ")
+                sys.stdout.flush()
+
+        r = updater.check(HERE, log=print)
+        if r.get("state") == "new":
+            msg = _setup_upgrade(r.get("_man"), print, progress=_cli_prog)
+            if msg:
+                print("\n" + msg)
+                return 0
+        a = updater.apply(HERE, log=print, progress=_cli_prog)
+        print()
+        print(("成功：" if a.get("ok") else "没成：") + str(a.get("msg")))
+        return 0 if a.get("ok") else 1
+    if cmd == "rollback":
+        r = updater.rollback(HERE, log=print)
+        print(("成功：" if r.get("ok") else "没成：") + str(r.get("msg")))
+        return 0 if r.get("ok") else 1
+    if cmd in ("logs", "logs-upload"):
+        import importlib.util
+        p = os.path.join(HERE, "日志回传.py")
+        spec = importlib.util.spec_from_file_location("logship", p)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        zp = m.build_package(HERE, 7, log=print)
+        if cmd == "logs-upload":
+            m.upload(zp, log=print)
+        print(zp)
+        return 0
+    print("用法：检查更新.pyw [--check|--apply|--rollback|--logs|--logs-upload]")
+    return 2
+
+
+def _gui():
+    import queue
+    import threading
+    import time
+
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+
+    ui.enable_dpi()
+    root = tk.Tk()
+    root.title("BOSS招聘助手 · 更新与日志")
+    scale = ui.prep(root, 820, 560, 760, 520)
+    ui.apply(root)
+
+    top = tk.Frame(root, bg=ui.BG, padx=12, pady=10)
+    top.pack(fill="x")
+    info_var = tk.StringVar()
+    tk.Label(top, textvariable=info_var, bg=ui.BG, fg=ui.INK,
+             justify="left", anchor="w", font=(ui.FONT, 10)).pack(fill="x")
+    # 2026-12-11：下载/安装进度实时一行（百分比/大小/速度/安装阶段）
+    prog_var = tk.StringVar()
+    tk.Label(top, textvariable=prog_var, bg=ui.BG, fg=ui.RED,
+             justify="left", anchor="w", font=(ui.FONT, 9)).pack(
+        fill="x", pady=(4, 0))
+
+    def _short_err(s):
+        """把常见的网络错误翻成人话，窗口一行放得下（完整错误还在日志里）。"""
+        s = str(s or "")
+        pairs = (("10061", "连接被拒绝"), ("10060", "连接超时"),
+                 ("10054", "连接被重置"), ("10051", "网络不可达"),
+                 ("timed out", "超时"), ("timeout", "超时"),
+                 ("Name or service not known", "域名解析失败"),
+                 ("getaddrinfo", "域名解析失败"), ("certificate", "证书错误"),
+                 ("403", "HTTP 403"), ("404", "HTTP 404"),
+                 ("502", "HTTP 502"), ("503", "HTTP 503"))
+        low = s.lower()
+        for k, v in pairs:
+            if k.lower() in low:
+                return v
+        return s[:28] + ("…" if len(s) > 28 else "")
+
+    def refresh_info():
+        # 2026-11-30：更新/回滚完版本号和戳会变，原来只在开窗时读一次，看完还是旧的
+        try:
+            st = updater.status(HERE)
+        except Exception as exc:
+            info_var.set("读不到当前版本：%s" % exc)
+            return
+        loc = st["local"]
+        text = ("当前版本：%s（build %s）\n补丁戳：%s\n模式：%s ｜ 本机分桶：%s\n更新源（%d 个，按尝试顺序）："
+                % (loc.get("version") or "无记录", loc.get("build") or "-",
+                   st.get("stamp_now") or loc.get("patch_stamp") or "-",
+                   st.get("mode") or "-", st.get("bucket", "-"),
+                   len(st.get("sources") or [])))
+        for s in (st.get("sources") or []):
+            if s.get("ok_at"):
+                mark = "上次成功 %s" % time.strftime("%m-%d %H:%M",
+                                                    time.localtime(s["ok_at"]))
+            elif s.get("fail"):
+                mark = "连续失败 %d 次：%s" % (s["fail"], _short_err(s.get("err")))
+            else:
+                mark = "还没试过"
+            u = s["url"]
+            if len(u) > 46:
+                u = u[:45] + "…"
+            text += "\n   %-46s %s" % (u, mark)
+        if not st.get("sources"):
+            text += "\n   （没配 config.json → update.sources）"
+        elif any("REPLACE_ME" in str(s.get("url") or "")
+                 for s in st.get("sources") or []):
+            text += ("\n   ！更新源还是占位地址（REPLACE_ME）：先按《运维手册-多机部署与更新》"
+                     "§二 填仓库并重打安装包，更新才可用。")
+        if st.get("pending_build"):
+            text += "\n待应用：build %s（下次启动生效）" % st["pending_build"]
+        info_var.set(text)
+
+    bar = tk.Frame(root, bg=ui.BG, padx=12)
+    bar.pack(fill="x", pady=4)
+    box = tk.Text(root, height=16, wrap="word", bg=ui.CARD, fg=ui.INK,
+                  insertbackground=ui.INK, relief="flat", bd=0,
+                  highlightthickness=1, highlightbackground=ui.BORDER,
+                  font=(ui.FONT, 10))
+    box.pack(fill="both", expand=True, padx=12, pady=(4, 12))
+
+    # 工作线程只往队列里塞，碰 tk 的一律回主线程做
+    q = queue.Queue()
+
+    def say(text):
+        q.put(("log", text))
+
+    def _pump():
+        try:
+            while True:
+                kind, payload = q.get_nowait()
+                if kind == "log":
+                    box.insert("end", str(payload) + "\n")
+                    box.see("end")
+                elif kind == "prog":
+                    prog_var.set(str(payload or ""))
+                elif kind == "done":
+                    for b in btns:
+                        b.config(state="normal")
+                    prog_var.set("")
+                    refresh_info()
+                elif kind == "info":
+                    messagebox.showinfo(payload[0], payload[1])
+                elif kind == "warn":
+                    messagebox.showwarning(payload[0], payload[1])
+        except queue.Empty:
+            pass
+        root.after(80, _pump)
+
+    def prog(d):
+        """updater 进度回调 → 队列 → 主线程那一行。"""
+        try:
+            t = updater.progress_text(d)
+        except Exception:
+            t = ""
+        if t:
+            q.put(("prog", t))
+
+    def run(fn, label):
+        """fn 在工作线程里跑；网盘/共享盘掉线也不会把界面卡住。"""
+        for b in btns:
+            b.config(state="disabled")
+        q.put(("prog", ""))
+
+        def worker():
+            try:
+                q.put(("log", "—— %s ——" % label))
+                fn()
+            except Exception as exc:
+                q.put(("log", "出错：%s" % exc))
+            finally:
+                q.put(("done", None))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def do_check():
+        r = updater.check(HERE, log=say)
+        r.pop("_man", None)
+        say("%s ｜ %s" % (r["state"], r["msg"]))
+        if r["state"] == "new":
+            say("点「下载并更新」开始；跑批中会被拒绝。")
+
+    def do_apply():
+        r = updater.check(HERE, log=say)
+        man = r.get("_man")
+        r.pop("_man", None)
+        say("%s ｜ %s" % (r["state"], r["msg"]))
+        if r["state"] == "new":
+            msg = _setup_upgrade(man, say, progress=prog)
+            if msg:
+                say(msg)
+                q.put(("info", ("正在覆盖安装", msg)))
+                try:
+                    root.after(800, root.destroy)
+                except Exception:
+                    pass
+                return
+        a = updater.apply(HERE, man, log=say, progress=prog)
+        say(("成功：" if a.get("ok") else "没成：") + str(a.get("msg")))
+        if a.get("ok"):
+            q.put(("info", ("更新完成", str(a.get("msg")) +
+                            "\n\n下次从桌面快捷方式启动就是新版本。")))
+        else:
+            q.put(("warn", ("没更新成功", str(a.get("msg")))))
+
+    def do_one_click():
+        """一键：查 → 下 → 装（安装版走安装包覆盖，开发目录走增量）。"""
+        r = updater.check(HERE, log=say)
+        say("%s ｜ %s" % (r["state"], r["msg"]))
+        if r["state"] != "new":
+            q.put(("info", ("不用更新", str(r.get("msg")))))
+            return
+        msg = _setup_upgrade(r.get("_man"), say, progress=prog)
+        if msg:
+            say(msg)
+            q.put(("info", ("正在覆盖安装", msg)))
+            try:
+                root.after(800, root.destroy)
+            except Exception:
+                pass
+            return
+        a = updater.apply(HERE, r.get("_man"), log=say, progress=prog)
+        say(("成功：" if a.get("ok") else "没成：") + str(a.get("msg")))
+        if a.get("ok"):
+            q.put(("info", ("更新完成", str(a.get("msg")) +
+                            "\n\n重启程序后新代码生效（程序没在跑就直接启动）。")))
+        else:
+            q.put(("warn", ("没更新成功", str(a.get("msg")))))
+
+    def do_rollback():
+        r = updater.rollback(HERE, log=say)
+        say(("成功：" if r.get("ok") else "没成：") + str(r.get("msg")))
+        if r.get("ok"):
+            q.put(("info", ("已回滚", str(r.get("msg")))))
+        else:
+            q.put(("warn", ("没回滚成功", str(r.get("msg")))))
+
+    def _logship():
+        import importlib.util
+        p = os.path.join(HERE, "日志回传.py")
+        spec = importlib.util.spec_from_file_location("logship", p)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        return m
+
+    def do_logs():
+        m = _logship()
+        zp = m.build_package(HERE, 7, log=say)
+        say("诊断包：%s" % zp)
+        q.put(("info", ("诊断包已生成", "文件：\n%s\n\n把它发给我就能看这台机器的日志。"
+                        % zp)))
+
+    def do_logs_upload():
+        m = _logship()
+        zp = m.build_package(HERE, 7, log=say)
+        ok = m.upload(zp, log=say)
+        if ok:
+            q.put(("info", ("已回传", "日志已上传/拷贝。\n本地副本：%s" % zp)))
+        else:
+            q.put(("warn", ("没回传成功",
+                            "config.json 和 update_preset.json 里的 logs.ship "
+                            "都试过了：上传 / 拷贝 / 邮件没有一个成功。\n"
+                            "包已留在本地：\n%s\n\n"
+                            "同局域网：确认主机 8765 接收端在跑；跨网络："
+                            "双击「配置跨网络」填 SMTP 授权码。" % zp)))
+
+    def do_open_logs():
+        d = os.path.join(HERE, "logs")
+        try:
+            os.makedirs(d, exist_ok=True)
+            os.startfile(d)
+        except Exception as exc:
+            q.put(("warn", ("打不开", str(exc))))
+
+    def confirm_then(fn, question):
+        if messagebox.askyesno("确认", question):
+            run(fn, question.splitlines()[0])
+
+    btns = []
+    for text, cb, style in (("一键更新", lambda: confirm_then(
+                         do_one_click,
+                         "一键检查并应用更新？\n（跑批中会被拒绝，文件一个不动）"), "Primary.TButton"),
+                     ("检查有没有新版", do_check, "TButton"),
+                     ("下载并更新",
+                      lambda: confirm_then(do_apply,
+                                           "现在下载并应用更新？\n（跑批中会被拒绝）"), "Primary.TButton"),
+                     ("回滚上一次更新",
+                      lambda: confirm_then(do_rollback,
+                                           "退回上一次更新前的版本？"), "Danger.TButton")):
+        b = ttk.Button(bar, text=text, command=cb, style=style)
+        b.pack(side="left", padx=(0, 8))
+        btns.append(b)
+    bar2 = tk.Frame(root, bg=ui.BG, padx=12)
+    bar2.pack(fill="x", pady=(0, 4))
+    for text, cb in (("导出诊断包", lambda: run(do_logs, "导出诊断包")),
+                     ("上传日志", lambda: run(do_logs_upload, "打包并上传日志")),
+                     ("打开日志目录", do_open_logs)):
+        b = ttk.Button(bar2, text=text, command=cb)
+        b.pack(side="left", padx=(0, 8))
+        btns.append(b)
+    ttk.Button(bar2, text="关闭", command=root.destroy).pack(side="right")
+
+    refresh_info()
+    say("双击「检查有没有新版」开始。")
+    say("更新只换程序文件；config.json、日志、简历库、招呼账本一个字节都不动。")
+    # 150%/200% 缩放下字号放大，固定 820x560 可能把底部按钮切掉：按需要撑开
+    try:
+        root.update_idletasks()
+        w = max(820, root.winfo_reqwidth())
+        h = max(560, root.winfo_reqheight())
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        root.geometry("%dx%d" % (min(w, max(820, sw - 60)),
+                                 min(h, max(560, sh - 120))))
+        root.update_idletasks()
+    except Exception:
+        pass
+    root.after(80, _pump)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        raise SystemExit(_cli(sys.argv))
+    raise SystemExit(_gui())

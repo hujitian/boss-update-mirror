@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.56",
- "build": 202612152010,
- "patch_stamp": "6a07945d",
- "patches": 149,
- "created_at": "2026-12-15 20:10:15",
+ "version": "2.16.57",
+ "build": 202612161202,
+ "patch_stamp": "04ee43c9",
+ "patches": 150,
+ "created_at": "2026-12-16 12:03:22",
  "host": "Win10-2026JPCXK",
- "notes": "修复右切详情页打招呼失败仍停批的残留口子：右切时 _greet_in_panel 返回 fail 只跳过本人继续右切，不回列表重发、不 Aborted；非右切保持严格停批。真机 2.16.55 4/4 已验证，13 项右切单测全过。",
+ "notes": "UI 统一：独立工具窗接入共享 ui_modern 外壳/DPI/字体，修复 Combobox 下拉字体解析，只读总服务台改局部 Desk.* 样式与小屏滚动条，工具导航补关键词命中排名；同步当前工作副本改动（必要词 N 选 K 硬闸门与体检、右切身份/面板打招呼按钮加固）。",
  "files": [
   {
    "path": "boot.pyw",
@@ -41,9 +41,9 @@
   },
   {
    "path": "rpa_replica/acctscope.py",
-   "sha256": "0a427ae6736be058f503c1d0f7f70911423d600e9afc825672d5b4bf247d5c2c",
-   "size": 67477,
-   "mtime": 1796639142
+   "sha256": "4cea11d93e2aaef10068c36426d3ab31606120431402f905a9b9bd26236d125f",
+   "size": 68208,
+   "mtime": 1797358730
   },
   {
    "path": "rpa_replica/ageanchor.py",
@@ -107,9 +107,9 @@
   },
   {
    "path": "rpa_replica/bootstrap.py",
-   "sha256": "57fb0d68998f5fe0091197d62cd1cb72f46b2a03c03c784773e634a646ef1382",
-   "size": 159294,
-   "mtime": 1797312002
+   "sha256": "04c72c681126ca888420c5f1d91d2f4d34a74b2ad5064e68e267dbcd168cd2f1",
+   "size": 160857,
+   "mtime": 1797383259
   },
   {
    "path": "rpa_replica/brandicon.py",
@@ -197,9 +197,9 @@
   },
   {
    "path": "rpa_replica/deskboard.py",
-   "sha256": "d276a65fc2b93e62e2fdac9223dfe02a1a02b4a1a2c9a3ccd27360057977afbb",
-   "size": 17393,
-   "mtime": 1796616332
+   "sha256": "319a71f1e7e37431327adf25185f088f4d3d9c1eb7e2569fe7f8f04651cd506a",
+   "size": 19865,
+   "mtime": 1797390882
   },
   {
    "path": "rpa_replica/deskguard.py",
@@ -221,9 +221,9 @@
   },
   {
    "path": "rpa_replica/diagbtn.py",
-   "sha256": "d03c7b4772423a66e4731ad5c9491c8d215c110064d0145c6fdc90772f33159f",
-   "size": 50779,
-   "mtime": 1797312002
+   "sha256": "bb59ad9a65ed51a60d23b328b16250d8cc683a54534e0a210b879e92e8e09fca",
+   "size": 51421,
+   "mtime": 1797358242
   },
   {
    "path": "rpa_replica/docroot.py",
@@ -311,9 +311,9 @@
   },
   {
    "path": "rpa_replica/fpui.py",
-   "sha256": "38733b3e60900f38163e77ba612aa7076e6cb293443d8ad16874410dde73ab80",
-   "size": 70345,
-   "mtime": 1796372111
+   "sha256": "fdfb92186da03b6a0ce32460c2a6e646032247f4058e2cac8209b07da3b775aa",
+   "size": 84105,
+   "mtime": 1797384031
   },
   {
    "path": "rpa_replica/gainstop.py",
@@ -353,9 +353,9 @@
   },
   {
    "path": "rpa_replica/hudstage.py",
-   "sha256": "17272f154d2ecb50e9ac76488f1674c4150636dc5793e1b347935c61253c7e99",
-   "size": 25585,
-   "mtime": 1797093626
+   "sha256": "32f316f6374da6812d70cab8069b7ed972df86168ac92a8888f4af02d9c82631",
+   "size": 25673,
+   "mtime": 1797357519
   },
   {
    "path": "rpa_replica/icon_data.py",
@@ -422,6 +422,12 @@
    "sha256": "8541cb3149eefd14355a00de35afb3ffb7157af736c1bb693198424a1102e603",
    "size": 5950,
    "mtime": 1796976055
+  },
+  {
+   "path": "rpa_replica/kwmustk.py",
+   "sha256": "7e40c8f43aeadd8754a123bc375a8bdda8dc4db56a597109cce28a51badb063a",
+   "size": 21847,
+   "mtime": 1797383873
   },
   {
    "path": "rpa_replica/launchguard.py",
@@ -641,9 +647,9 @@
   },
   {
    "path": "rpa_replica/postguard.py",
-   "sha256": "4d3966272e469eb78e82a99d8c933c6b6ac00565f244ae56612bcddeb417e76b",
-   "size": 97247,
-   "mtime": 1797336468
+   "sha256": "20de7e09c5898679ea6bbdd9bbccd21a770b2595a30693f8f6f73726fc74ef9b",
+   "size": 114925,
+   "mtime": 1797385213
   },
   {
    "path": "rpa_replica/postpick.py",
@@ -665,9 +671,9 @@
   },
   {
    "path": "rpa_replica/preflight.py",
-   "sha256": "13db929b078db92bba751f5bd440083c4d5fa4440d06d12a935694e6564af0c7",
-   "size": 35015,
-   "mtime": 1797312002
+   "sha256": "4c94cbe05f587dc9a3ef02fd2826b68518381077352c719335d50cdf6094a48c",
+   "size": 37574,
+   "mtime": 1797383292
   },
   {
    "path": "rpa_replica/preflightwin.py",
@@ -857,9 +863,9 @@
   },
   {
    "path": "rpa_replica/splash.py",
-   "sha256": "7dbf1353d494a6d3d2dfb5d27f509bc74e2f91a43135b3d984f61a40acf36582",
-   "size": 14474,
-   "mtime": 1796109204
+   "sha256": "885925d3fe683d962d872bcf0a86187d714f523169485b8adea64106199e80ee",
+   "size": 14553,
+   "mtime": 1797357519
   },
   {
    "path": "rpa_replica/stallwatch.py",
@@ -911,9 +917,9 @@
   },
   {
    "path": "rpa_replica/toollaunch.py",
-   "sha256": "81864a422f72121ea66864d96af9e5ba754fc873f7ea82a0fb926d8abaaeb8ab",
-   "size": 8395,
-   "mtime": 1796039125
+   "sha256": "824f9f5150eec8c410f6105375e01b7540bd4436230f89cf03dbf5abdb5909be",
+   "size": 8572,
+   "mtime": 1797390570
   },
   {
    "path": "rpa_replica/treealive.py",
@@ -947,9 +953,9 @@
   },
   {
    "path": "rpa_replica/uiafast.py",
-   "sha256": "13fffdf953843ab036c8307d46cb908d58a5ea93d8d95b4a0212c5d51d5b4ef5",
-   "size": 32161,
-   "mtime": 1796556888
+   "sha256": "9c240a98f344cca893acfbeb1ffbc31296700b7248cae373d68b32efeb516aab",
+   "size": 36013,
+   "mtime": 1797384961
   },
   {
    "path": "rpa_replica/uiaguard.py",
@@ -971,9 +977,9 @@
   },
   {
    "path": "rpa_replica/uikit.py",
-   "sha256": "60a078d10181a454912c74a4d487c38b5c728c155ca8993e478a2a9e527e64e2",
-   "size": 120708,
-   "mtime": 1797111678
+   "sha256": "f90be900d08b192841e7496d82ba635c588081f62c2ac302ffb1145d790626b1",
+   "size": 122356,
+   "mtime": 1797358535
   },
   {
    "path": "rpa_replica/uinav.py",
@@ -983,9 +989,9 @@
   },
   {
    "path": "rpa_replica/upbtn.py",
-   "sha256": "671a7817646c92d3fbe0441d8b5c8e70c410e127c25310fcb3554c4835a626b2",
-   "size": 6769,
-   "mtime": 1796149223
+   "sha256": "e30908b9fae16cf9def9256c3dc0955b594fc01481dde6291a27ce9ebdca8691",
+   "size": 7116,
+   "mtime": 1797358193
   },
   {
    "path": "rpa_replica/updater.py",
@@ -1061,9 +1067,9 @@
   },
   {
    "path": "rpa_replica/zeropool.py",
-   "sha256": "fcd249e297f8e25b7824d610fa31453ddc5f220207bd066ece26901db40bd7f9",
-   "size": 8441,
-   "mtime": 1797128028
+   "sha256": "868ce0244159c6d364e2c7b276c8b6ae4a9e47e7ecf702d2282cff70433a6247",
+   "size": 8548,
+   "mtime": 1797384961
   },
   {
    "path": "tools/batch_runner.py",
@@ -1145,9 +1151,9 @@
   },
   {
    "path": "ui_modern.py",
-   "sha256": "11fa3e9565d9a6b0e08f91f7b4a9a7394438dd90066683619f6f1d0b4ffa23f6",
-   "size": 17298,
-   "mtime": 1796653890
+   "sha256": "310ccc620e9bdbd5372304c1713ec3c4501614b374af8fc2f7b1efbeae153a38",
+   "size": 19668,
+   "mtime": 1797390570
   },
   {
    "path": "vtable.py",
@@ -1169,9 +1175,9 @@
   },
   {
    "path": "使用说明.txt",
-   "sha256": "8d695bc103c99a78cd723508d663b128120d076c73117ac2b63cb8ce1b7c4df9",
-   "size": 417520,
-   "mtime": 1797312002
+   "sha256": "1c84c12b46e4bb638a28696c5f8afb95f0c10f64d84f49440cbbe9c76320eda7",
+   "size": 419449,
+   "mtime": 1797384047
   },
   {
    "path": "修复记录-20261103-01-年龄滑轨放到勾选之后拖.md",
@@ -1577,9 +1583,9 @@
   },
   {
    "path": "关键词命中排名.pyw",
-   "sha256": "f70d94b2ee4bd583ad7bb9360f93baaa056e8d1b6466264392c70f25bee2f92a",
-   "size": 46984,
-   "mtime": 1796341238
+   "sha256": "87a963f2f1f8eb267f837a4c2166e689ba6bdb8629d2618fff9ec3d3d163b262",
+   "size": 44992,
+   "mtime": 1797390632
   },
   {
    "path": "卸载.pyw",
@@ -1679,9 +1685,9 @@
   },
   {
    "path": "检查更新.pyw",
-   "sha256": "be3df23190572779ecd22f5cf4955b767a4c509355c73b096e8d4d3a7f31a968",
-   "size": 17188,
-   "mtime": 1796926419
+   "sha256": "bc85a0db8e61b206a2eab784b69f4ac850cb18011af1588e2910eec2856ce443",
+   "size": 17555,
+   "mtime": 1797390765
   },
   {
    "path": "看健康账.cmd",
@@ -1697,9 +1703,9 @@
   },
   {
    "path": "符合度排名.pyw",
-   "sha256": "e87758738ab4d7b377a0967f496bbb2c750533ffe978a101325c4974d1a5b17e",
-   "size": 63813,
-   "mtime": 1795397908
+   "sha256": "583b0cbbd2ccfc33e006956942a7805dd077fec0e36cbdcaaae17a770406babe",
+   "size": 59735,
+   "mtime": 1797390570
   },
   {
    "path": "自动巡检.pyw",
@@ -1709,9 +1715,9 @@
   },
   {
    "path": "配置跨网络.pyw",
-   "sha256": "f73b330be7ad025116ba8ffcfeff996585a77c90b8565be648b832806a98ee2b",
-   "size": 9251,
-   "mtime": 1796016660
+   "sha256": "d6f227d6a582d44f07eea5d61b47a15be104894f376f531345e41f4f6908f15e",
+   "size": 9707,
+   "mtime": 1797390765
   },
   {
    "path": "验收手册-v2.10.1.md",
@@ -1907,7 +1913,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612152010,
+ "min_build": 202612161202,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1920,14 +1926,14 @@
   "https://testingcf.jsdelivr.net/gh/hujitian/boss-update-mirror@main/update",
   "https://raw.githack.com/hujitian/boss-update-mirror/main/update"
  ],
- "expires": "2027-03-15",
+ "expires": "2027-03-16",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.56.exe",
-  "sha256": "9c24f63198dbc9953bea9f89462c11d55805ad675d988eaf28ffa86eae343f52",
-  "size": 55795201,
-  "version": "2.16.56",
-  "build": 202612152010
+  "path": "setup/BOSS-Setup-v2.16.57.exe",
+  "sha256": "4b5fa3e080f5bb94200a4ddaa69ac3413a0926ff59931fb5deb137ccad384f2d",
+  "size": 55814016,
+  "version": "2.16.57",
+  "build": 202612161202
  },
- "sig_ed": "06a90a4bea8cd128e5053097205636fe0e8d2894213d24351ab3e069044c9d485af4006f6629d1c46bf853f3e59cad37fe69241c2de4d444d164e0971cdf7f09",
- "sig": "ea4334f0f868b2bb9dc19f8181ab9b43bdcfd9daa4f8634fe364fe348b9f8038"
+ "sig_ed": "e2e27ad9364dfdd86c72cb1647af7d192b9e777099eb579f1d0bb80c3c4f2f66a6b0ef22f4fa081a4548e6e2223316f3f4c9069a75f233b19e0a5f28eb863604",
+ "sig": "3e3c6ab450a4ad39b3f13f3be56fa74fb4b86eb74959daa97a48cd4edd815483"
 }

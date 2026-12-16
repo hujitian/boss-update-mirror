@@ -1,0 +1,631 @@
+# -*- coding: utf-8 -*-
+"""hudstage.py —— 准备/读岗位阶段就把右下角 HUD 点亮，并给每一步加「耗时 + 三色灯」。
+
+外部需求原话
+------------
+    「读取岗位/准备阶段的实时状态弹窗可以很快低成本加上，而且几乎零风险」
+    「生命周期拉通全批次：点『开始跑批』或『读取岗位』瞬间立刻弹出」
+    「当前动作 / 本步计时 / 三色状态灯（绿=推进，黄=单步超 15 秒，红=验证/上限/需人工）」
+    「WS_EX_TOPMOST + WS_EX_NOACTIVATE，绝不抢 BOSS 焦点」
+
+查完冻结 pyc 的事实（先摆证据，避免重复造轮子）
+----------------------------------------------
+1. **HUD 早就有，而且很完整**：`BossGreetApp._hud_show(posts, count, prepare)` /
+   `_hud_hide` / `_hud_say(text)` / `_hud_update(..., clock, eta)` / `_hud_fit_width`。
+   `_hud_show` 里已经有 `-topmost`、`overrideredirect(True)`、`set_click_through`（点击
+   穿透）、`keep_on_top` 每 2 秒重新置顶；`prepare=True` 建的正是「准备版」四行小窗；
+   `_hud_update` 本来就带 `clock`（本步耗时）参数。
+2. **真正缺的只有调用时机**：全模块只有 `_run_batch` 调 `_hud_show`，而它发生在预检
+   对话框关掉之后 —— 日志实测 07:06:57 才出现 `右下角 HUD 已显示`；此前 07:04:30~07:06:57
+   的「重读岗位 54.9 秒 / 客户端粗查 / 等登录态 / 认登录人」全程右下角空白。
+3. `_hud_say` 是线程安全的（内部走 `self._ui` → `root.after(0, ...)`），`_ui` 就是主线程
+   封送器，所以补丁在 worker 线程里也能安全喂字。
+
+补丁做五件事
+------------
+① 提前点亮：包 `read_posts` / `prepare_client`，**点下去立刻** `_hud_show([], 0, True)`
+   （跑批忙时不动，避免抢）。`_run_batch` 自己的 `_hud_show` 原样保留，它会重建窗口。
+② 一秒一跳：ticker 挂在 `root.after`，主线程跑，不碰 UIA、不读客户端。
+③ 三色灯 + 本步计时：在现有 body 里追加一行 `● 12s`；绿=正常、黄=同一步超过 15 秒、
+   红=日志里出现 验证/上限/掉线/需人工，或同一步超过 60 秒。只在「颜色变了」时写一行
+   日志，不刷屏。
+④ 人话进度：prepare 模式下把最新一行日志映射到 HUD 第一行（「读岗位：16 个（滚动 5 次，
+   54.9 秒）」这种），批跑模式一行都不改 —— 批跑的四行由 `_hud_update` 自己喂。
+⑤（2026-12-07 晚，2.16.10）**准备阶段不再「弹一下就走」**：原逻辑是「读岗位一结束
+   记 `_hs_done_at`，8 秒后 busy 为假就 `_hud_hide()`」。而预检对话框
+   （`_preflight` = Toplevel + grab_set + wait_window）开着的时候 busy 还是假，
+   人在里面配筛选条件的那几分钟右下角是空的。现在收之前先问 `_keep_alive()`：
+   读岗位还在跑 / 开始排队中 / 正在准备开跑 / 有别的 Toplevel 或模态 grab → 不收，
+   把 8 秒重新计时并记一行「[HUD] 先不收：<理由>」；全清了才收。
+
+**不做**：不新增窗口（复用冻结 pyc 的 HUD，点击穿透原样保留，所以 HUD 上没有按钮 ——
+`HOTKEY_HINT` 已经在第四行写着 Ctrl+Alt+K 暂停）；不读客户端界面；不改判定/词表/阈值/
+坐标；不写 config。
+
+回滚：删 "hudstage"，或 BOSS_HUDSTAGE=0。
+"""
+import glob
+import os
+import re
+import time
+
+APP_DIR = os.environ.get("BOSS_APPDIR") or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))
+
+# HUD 状态灯沿用主窗口：绿=推进，琥珀=变慢，红=需要人工处理。
+C_OK = "#0c8a63"
+C_SLOW = "#b25e09"
+C_BAD = "#c23a32"
+
+SLOW_SEC = float(os.environ.get("BOSS_HUD_SLOW") or 15)
+BAD_SEC = float(os.environ.get("BOSS_HUD_BAD") or 60)
+
+_RE_BAD = re.compile(r"验证|上限|掉线|未登录|需人工|风控|账号异常|被封|停整批")
+# 2026-12-07：`_RE_BAD` 太宽 —— 「断点/上限/放宽按账号隔离」「3Q验证」这种纯 INFO
+# 也能把 HUD 刷红，红=要人看一眼就废了。真正该红的只有下面这几种**事件词**。
+_RE_BAD_STRICT = re.compile(
+    r"(验证码|人机验证|滑块|安全验证|弹了验证|需要验证|出现验证|"
+    r"登录失效|未登录|已掉线|掉线|账号异常|被封|冻结|"
+    r"今日上限|已达上限|已到上限|额度已用完|停止整批|需人工)")
+_RE_STEP = re.compile(r"阶段|正在|岗位|读岗位|读取|打开|登录|客户端|筛选|准备|换新|启动")
+# 2026-12-07：日志行首的级别。原来 `poll()` 只留 "|" 后面的正文，级别丢了，
+# 于是 `_RE_BAD` 拿**正文**去匹配「验证/上限」—— 「[账号] …断点/上限/放宽按账号
+# 隔离」这种纯 INFO 也能把 HUD 打成红的，「岗位…套用岗位方案：{…3Q验证…}」
+# 同样中招。红=要人看一眼，被 INFO 刷红等于让人忽略红灯。
+_RE_LEVEL = re.compile(r"\s(DEBUG|INFO|WARNING|ERROR|CRITICAL)\s")
+# 2026-12-09：这些行自己会周期性出现，但它们**不是进展**。以前任何新行都把
+# 「本步计时」清零，于是卡点提醒（「已经 31 秒没推进」）、心跳（「[心跳] 第 34 步
+# · 本步 12 分 08 秒」）和 HUD 自己的黄灯回显互相顶着，HUD 永远显示
+# 「同一步 0 秒没推进」—— 诊断包 132037-1506 里 31/41/51/…/115 秒全被写成 0 秒。
+_RE_NOPROG = re.compile(r"(没推进|\[心跳\]|\[HUD\])")
+
+
+def _on(name, default="1"):
+    return str(os.environ.get(name, default)).strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+# ------------------------------------------------------------------ 日志尾巴
+class Tail(object):
+    """只读最新那份 logs/app-*.log 的新增部分，取最后一行。零 UIA、零副作用。"""
+
+    def __init__(self, root=None):
+        self.dir = os.path.join(root or APP_DIR, "logs")
+        self.path = None
+        self.pos = 0
+        self.fp = None
+        self.last = ""
+        self.prog = ""
+        self.level = ""
+        self.changed_at = 0.0
+
+    def _newest(self):
+        try:
+            files = glob.glob(os.path.join(self.dir, "app-*.log"))
+            if not files:
+                return None
+            return max(files, key=os.path.getmtime)
+        except Exception:
+            return None
+
+    def _open(self, path):
+        try:
+            if self.fp:
+                self.fp.close()
+        except Exception:
+            pass
+        try:
+            self.fp = open(path, "rb")
+            self.fp.seek(0, os.SEEK_END)
+            self.pos = self.fp.tell()
+            self.path = path
+        except Exception:
+            self.fp = None
+            self.path = path
+
+    def poll(self):
+        """返回 (最后一行, 这一跳有没有新行)。"""
+        p = self._newest()
+        if p is None:
+            return self.last, False
+        if p != self.path or self.fp is None:
+            self._open(p)
+            return self.last, False
+        try:
+            try:
+                size = os.path.getsize(p)
+            except Exception:
+                size = self.pos
+            if size <= self.pos:
+                return self.last, False
+            self.fp.seek(self.pos)
+            raw = self.fp.read(size - self.pos)
+            self.pos = size
+        except Exception:
+            return self.last, False
+        txt = raw.decode("utf-8", "replace")
+        lines = [x for x in txt.splitlines() if x.strip()]
+        if not lines:
+            return self.last, False
+        tail = lines[-1]
+        m = _RE_LEVEL.search(tail)
+        self.level = (m.group(1) if m else "")
+        self.last = tail.split("|", 1)[-1].strip() if "|" in tail else tail.strip()
+        # 最近一条「真进展」（排除卡点提醒/心跳/HUD 回显）：HUD 报卡的时候拿它当
+        # 「最近一行」，不然会拿自己的「已经 N 秒没推进」当证据，自己说自己。
+        if not _RE_NOPROG.search(self.last):
+            self.prog = self.last
+        self.changed_at = time.time()
+        return self.last, True
+
+
+TAIL = Tail()
+
+
+# ------------------------------------------------------------------ 三色
+def _color(idle, line, level=""):
+    """三色。2026-12-07 改成按**日志级别**判红，不再拿正文关键词猜。
+
+    · ERROR / CRITICAL → 红（真有异常，HUD 该让人看一眼）
+    · WARNING → 黄（警告不算停批）
+    · 同一步超过 BAD_SEC → 红；超过 SLOW_SEC → 黄
+    正文里的「验证/上限」只在 **WARNING 及以上** 才参考 —— INFO 里这些词太常见
+    （「断点/上限/放宽按账号隔离」「3Q验证」），拿它刷红灯等于自废 HUD。
+    """
+    lv = str(level or "").upper()
+    if lv in ("ERROR", "CRITICAL"):
+        return "bad", C_BAD
+    if line and _RE_BAD_STRICT.search(line):
+        return "bad", C_BAD
+    if idle >= BAD_SEC:
+        return "bad", C_BAD
+    if idle >= SLOW_SEC or lv == "WARNING":
+        return "slow", C_SLOW
+    return "ok", C_OK
+
+
+def _dot_text(idle, state):
+    n = int(max(0, idle))
+    if state == "bad":
+        return "● %ds 要人看一眼" % n
+    if state == "slow":
+        return "● %ds 有点慢" % n
+    return "● %ds" % n
+
+
+# ------------------------------------------------------------------ 装
+def install(log=print):
+    try:
+        from rpa_replica import ui_theme
+    except Exception as exc:
+        log("[HUD] 装不上（不影响跑批）：%s" % exc)
+        return False
+    if not _on("BOSS_HUDSTAGE"):
+        log("[HUD] BOSS_HUDSTAGE=0，本次不接管 HUD")
+        return False
+    if getattr(ui_theme, "_hudstage_wrapped", False):
+        return True
+
+    orig_apply = ui_theme.apply
+
+    def apply2(root, scale=1.0, *a, **k):
+        out = orig_apply(root, scale, *a, **k)
+        try:
+            import sys
+            mod = sys.modules.get("__main__")
+            cls = getattr(mod, "BossGreetApp", None) if mod is not None else None
+            if cls is not None and not getattr(cls, "_hudstage", False):
+                _wrap(cls, root, log)
+                cls._hudstage = True
+                log("[HUD] 已挂：读岗位/一键准备一按下就点亮右下角；"
+                    "每秒刷新 ● 耗时（绿→黄 15s→红 60s/验证上限）；"
+                    "点击穿透和置顶保持原样，不抢焦点")
+        except Exception as exc:
+            try:
+                log("[HUD] 挂载失败（不影响主程序）：%s" % exc)
+            except Exception:
+                pass
+        return out
+
+    ui_theme.apply = apply2
+    ui_theme._hudstage_wrapped = True
+    return True
+
+
+# 「账号安全」也可能是普通菜单文字。只解释助手拿到的理由，不拿它推断
+# BOSS 已弹窗或已掉线。不改原始 reason / 暂停、恢复、停止条件。
+_ACCOUNT_HINT = re.compile(r"^界面出现「(账号安全|账户安全)」(?=（| —— 还剩 [0-9]+ 秒$|$)")
+_COUNTDOWN = re.compile(r" —— 还剩 [0-9]+ 秒$")
+
+
+def _pause_copy(text):
+    if _ACCOUNT_HINT.match(text):
+        return ("助手已暂停：未确认有验证弹窗",
+                text.replace("界面出现", "读到文字", 1),
+                "请查看 BOSS 窗口。如有验证请手动处理；没有弹窗时无需操作。")
+    return ("助手已暂停：请查看 BOSS 窗口", text,
+            "如有验证，请在 BOSS 窗口手动处理。助手确认状态恢复后会继续。")
+
+
+def _wrap_pause_notice(runner):
+    orig = getattr(runner, "_notice", None)
+    if not callable(orig) or getattr(orig, "_hs_notice", False):
+        return
+
+    def _notice(self, text):
+        prefix = "检测到风控/验证："
+        if isinstance(text, str) and text.startswith(prefix):
+            reason = text[len(prefix):].partition(" —— ")[0]
+            if _ACCOUNT_HINT.match(reason):
+                title, detail, _ = _pause_copy(reason)
+                text = "%s｜%s" % (title, detail)
+        elif isinstance(text, str) and text.startswith("验证处理完了，继续；"):
+            # 恢复只说明暂停条件已解除，不能证明用户刚过了验证。
+            text = text.replace("验证处理完了，继续；", "助手已解除暂停；", 1)
+        return orig(self, text)
+
+    _notice._hs_notice = True
+    _notice._inner = orig
+    runner._notice = _notice
+
+
+def _banner_renderer(orig, log):
+    # 原窗口在返回前就 update_idletasks()。在私有渲染副本中先换掉两句
+    # 断言式文案，避免首帧闪出旧标题；不改原函数、磁盘 pyc 或全局 Tk。
+    import types
+    title, _, hint = _pause_copy("")
+    copy = {"🚨 该你上手了：BOSS 弹了验证 / 掉线了": title,
+            "请到 BOSS 窗口里手动过一下验证；过完不用点任何按钮，程序会自己接着打招呼。": hint}
+    try:
+        code = orig.__code__
+        if not any(s in code.co_consts for s in copy):
+            return orig
+        strings = tuple(copy.get(s, s) if isinstance(s, str) else s for s in code.co_consts)
+        return types.FunctionType(code.replace(co_consts=strings), orig.__globals__,
+                                  orig.__name__, orig.__defaults__, orig.__closure__)
+    except (AttributeError, TypeError, ValueError):
+        log("[HUD] 横幅版本不同，仅在窗口创建后更新文案")
+        return orig
+
+
+def _wrap_pause_banner(cls, log):
+    orig = getattr(cls, "_risk_banner_sync", None)
+    if not callable(orig) or getattr(orig, "_hs_banner", False):
+        return
+    render = _banner_renderer(orig, log)
+
+    def _risk_banner_sync(self):
+        s = getattr(getattr(self, "runner", None), "summary", None)
+        if not self.busy or not getattr(s, "risk_paused", False):
+            self._hs_banner_row = None
+            return orig(self)               # 关闭仍由原窗口管理
+        text = str(getattr(s, "risk_pause_text", "") or "").strip()
+        key = getattr(self, "_risk_banner_key", None)
+        row = getattr(self, "_hs_banner_row", None)
+        if row is not None and key and text and _COUNTDOWN.sub("", key) == _COUNTDOWN.sub("", text):
+            try:
+                if row.winfo_exists():
+                    if key != text:
+                        row.configure(text=_pause_copy(text)[1])
+                        self._risk_banner_key = text
+                    return
+            except Exception:
+                pass                        # 窗口已换，交还原逻辑重建
+            self._risk_banner_key = None
+        self._hs_banner_row = None
+        result = render(self)
+        win = getattr(self, "_risk_banner", None)
+        if win is not None:
+            try:
+                # 使用原函数实际渲染的 key，防止 worker 刚好切换了暂停原因。
+                shown = getattr(self, "_risk_banner_key", "") or ""
+                labels = win.winfo_children()[0].winfo_children()
+                title, detail, hint = _pause_copy(shown)
+                labels[0].configure(text=title)
+                if detail:
+                    labels[1].configure(text=detail)
+                labels[2].configure(text=hint)
+                self._hs_banner_row = labels[1]
+            except Exception as exc:
+                log("[HUD] 暂停横幅布局不匹配，保留原提示：%s" % type(exc).__name__)
+        return result
+
+    _risk_banner_sync._hs_banner = True
+    _risk_banner_sync._inner = orig
+    cls._risk_banner_sync = _risk_banner_sync
+
+
+def _wrap(cls, root, log):
+    if _on("BOSS_HUD_PAUSE_COPY"):
+        _wrap_pause_banner(cls, log)
+        from rpa_replica import boss_greet
+        _wrap_pause_notice(boss_greet.GreetRunner)
+    orig_read = getattr(cls, "read_posts", None)
+    orig_prep = getattr(cls, "prepare_client", None)
+    orig_ui = getattr(cls, "_read_posts_ui", None)
+    orig_hide = getattr(cls, "_hud_hide", None)
+
+    if orig_read is not None:
+        def read_posts(self, *a, **k):
+            _begin(self, "读岗位")
+            try:
+                return orig_read(self, *a, **k)
+            finally:
+                _arm_tick(self)
+        cls.read_posts = read_posts
+        read_posts.__doc__ = getattr(orig_read, "__doc__", None)
+
+    if orig_prep is not None:
+        def prepare_client(self, *a, **k):
+            _begin(self, "一键准备")
+            try:
+                return orig_prep(self, *a, **k)
+            finally:
+                _arm_tick(self)
+        cls.prepare_client = prepare_client
+        prepare_client.__doc__ = getattr(orig_prep, "__doc__", None)
+
+    if orig_ui is not None:
+        def _read_posts_ui(self, on):
+            res = orig_ui(self, on)
+            if not on:
+                try:
+                    self._hs_done_at = time.time()
+                except Exception:
+                    pass
+            return res
+        cls._read_posts_ui = _read_posts_ui
+
+    if orig_hide is not None:
+        def _hud_hide(self):
+            try:
+                self._hs_win = None
+                self._hs_lbl = None
+            except Exception:
+                pass
+            return orig_hide(self)
+        cls._hud_hide = _hud_hide
+
+
+# ------------------------------------------------------------------ 生命周期
+def _begin(app, why):
+    """点下去就点亮 HUD。跑批忙时不动（那会抢 HUD，也会误导）。"""
+    try:
+        if getattr(app, "busy", False):
+            return
+        if getattr(app, "_hud", None) is not None:
+            app._hs_t0 = time.time()
+            return
+        show = getattr(app, "_hud_show", None)
+        if show is None:
+            return
+        show([], 0, True)          # prepare 版四行小窗
+        app._hs_t0 = time.time()
+        app._hs_done_at = 0.0
+        say = getattr(app, "_hud_say", None)
+        if callable(say):
+            say("%s…（0s）" % why)
+        _arm_tick(app)
+    except Exception:
+        pass
+
+
+def _arm_tick(app):
+    if getattr(app, "_hs_ticking", False):
+        return
+    try:
+        app._hs_ticking = True
+        app.root.after(1000, lambda: _tick(app))
+    except Exception:
+        pass
+
+
+def _tick(app):
+    try:
+        if getattr(app, "_hud", None) is None:
+            app._hs_ticking = False
+            return
+        _tick_once(app)
+    except Exception:
+        pass
+    try:
+        app.root.after(1000, lambda: _tick(app))
+    except Exception:
+        app._hs_ticking = False
+
+
+def _ensure_dot(app):
+    """HUD 窗口每次重建（_hud_show 会 destroy 重来），把 ● 那一行补回去。"""
+    import tkinter as tk
+    hud = getattr(app, "_hud", None)
+    if hud is None:
+        return None
+    lbl_tuple = getattr(app, "_hud_l", None)
+    if not lbl_tuple:
+        return None
+    old = getattr(app, "_hs_lbl", None)
+    if old is not None:
+        try:
+            if old.winfo_exists() and old.master is lbl_tuple[0].master:
+                return old
+        except Exception:
+            pass
+    try:
+        body = lbl_tuple[0].master
+        scale = float(getattr(app, "scale", 1.0) or 1.0)
+        lbl = tk.Label(body, text="● 0s", bg=_body_bg(lbl_tuple[0]),
+                       fg=C_OK, font=("Microsoft YaHei UI", max(7, int(8 * scale))),
+                       anchor="w")
+        lbl.pack(anchor="w", pady=(1, 0))
+        app._hs_lbl = lbl
+        _fit(app)
+        return lbl
+    except Exception:
+        return None
+
+
+def _body_bg(widget):
+    try:
+        return widget.cget("bg")
+    except Exception:
+        return "#ffffff"
+
+
+def _fit(app):
+    """加了新行以后按「右下角贴边」重排一次窗口（和 _hud_fit_width 同一个公式）。"""
+    try:
+        hud = app._hud
+        hud.update_idletasks()
+        scale = float(getattr(app, "scale", 1.0) or 1.0)
+        w = int(hud.winfo_width())
+        h = int(hud.winfo_height())
+        sw = int(app.root.winfo_screenwidth())
+        sh = int(app.root.winfo_screenheight())
+        x = max(0, sw - w - int(24 * scale))
+        y = max(0, sh - h - int(48 * scale))
+        hud.geometry("%dx%d+%d+%d" % (w, h, x, y))
+    except Exception:
+        pass
+
+
+def _modal_open(app):
+    """主界面之外还有没有模态/子窗口挂着（预检、试判确认、职位筛选那些）。
+
+    2026-12-07 晚实机：`_preflight` 建的是 `Toplevel` + `grab_set()` +
+    `wait_window()`。这段时间 `busy` 还是 False（批没开跑），HUD 的
+    「读完 8 秒就收」到点就把窗口拆了 —— 操作者看到的就是「弹一下」，
+    然后在里面配筛选条件的几分钟里右下角一直是空的。
+    """
+    hud = getattr(app, "_hud", None)
+    try:
+        g = app.root.grab_current()
+    except Exception:
+        g = None
+    if g is not None:
+        return True
+    try:
+        for w in app.root.winfo_children():
+            if w is hud:
+                continue
+            try:
+                if w.winfo_ismapped() and w.winfo_class() == "Toplevel":
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return False
+
+
+def _keep_alive(app):
+    """该不该先不收 HUD。返回 (bool, 理由)。"""
+    if getattr(app, "_reading_posts", False):
+        return True, "还在读岗位"
+    if getattr(app, "_start_pending", False):
+        return True, "开始打招呼在排队"
+    if getattr(app, "_starting", False):
+        return True, "正在准备开跑"
+    if _modal_open(app):
+        return True, "预检/筛选对话框还开着"
+    return False, ""
+
+
+def _should_hide(app, now):
+    """到点该不该收 HUD（纯判定，方便单测）。"""
+    done_at = float(getattr(app, "_hs_done_at", 0.0) or 0.0)
+    if not done_at or getattr(app, "busy", False):
+        return False
+    if getattr(app, "_hud_mode", "") != "prepare":
+        return False
+    if (now - done_at) <= 8:
+        return False
+    hold, _why = _keep_alive(app)
+    return not hold
+
+
+def _tick_once(app):
+    global TAIL
+    line, fresh = TAIL.poll()
+    now = time.time()
+    if fresh and not _RE_NOPROG.search(line or ""):
+        app._hs_step_at = now
+    last_step = float(getattr(app, "_hs_step_at", 0.0) or 0.0)
+    if not last_step:
+        last_step = float(getattr(app, "_hs_t0", now) or now)
+        app._hs_step_at = last_step
+    idle = now - last_step
+    state, color = _color(idle, line, getattr(TAIL, "level", ""))
+    dot = _ensure_dot(app)
+    if dot is not None:
+        txt = _dot_text(idle, state)
+        try:
+            if dot.cget("text") != txt:
+                dot.configure(text=txt)
+            if dot.cget("fg") != color:
+                dot.configure(fg=color)
+        except Exception:
+            pass
+    # 颜色一变才记一行，别刷屏
+    if state != getattr(app, "_hs_state", None):
+        app._hs_state = state
+        try:
+            log = __import__("rpa_replica.boss_greet", fromlist=["log"]).log
+            if state == "ok":
+                log.info("[HUD] 恢复绿：%s" % ("有进展" if fresh else "这个问题不用管"))
+            elif state == "slow":
+                log.warning("[HUD] 黄：同一步 %d 秒没推进 · 最近一行：%s"
+                            % (int(idle), (getattr(TAIL, "prog", "") or line or "")[:80]))
+            else:
+                why = ("同一步 %d 秒没推进" % int(idle) if idle >= BAD_SEC
+                       else "日志出现 %s" % (getattr(TAIL, "level", "") or "ERROR"))
+                log.error("[HUD] 红：要人看一眼 —— %s · 最近一行：%s"
+                          % (why, (getattr(TAIL, "prog", "") or line or "")[:100]))
+        except Exception:
+            pass
+    # prepare 模式：把最新一行日志翻译成第一行
+    try:
+        if getattr(app, "_hud_mode", "") == "prepare" and fresh and line \
+                and _RE_STEP.search(line) and len(line) > 4:
+            say = getattr(app, "_hud_say", None)
+            if callable(say):
+                say(line[:46])
+    except Exception:
+        pass
+    # 准备/读岗位跑完了：留 8 秒给人看一眼再收。
+    # 2026-12-07 晚：只要还停在「人还在配筛选条件」的阶段（预检/试判对话框开着、
+    # 读岗位还在跑、开始还在排队）就不收，把 8 秒重新计时；等真开跑或人走了才收。
+    done_at = float(getattr(app, "_hs_done_at", 0.0) or 0.0)
+    if _should_hide(app, now):
+        app._hs_hold_why = ""
+        try:
+            app._hud_hide()
+            app._hs_done_at = 0.0
+        except Exception:
+            pass
+    elif done_at and not getattr(app, "busy", False) \
+            and getattr(app, "_hud_mode", "") == "prepare" \
+            and (now - done_at) > 8:
+        # 到点了但不该收：把 8 秒重新计时，换理由才记一行日志
+        app._hs_done_at = now
+        _hold, why = _keep_alive(app)
+        if why and why != getattr(app, "_hs_hold_why", ""):
+            app._hs_hold_why = why
+            try:
+                log = __import__("rpa_replica.boss_greet", fromlist=["log"]).log
+                log.info("[HUD] 先不收：%s（收起来你就看不到筛选/预检进度了）" % why)
+            except Exception:
+                pass
+
+
+def _tail_line(path):
+    """给单元测试用的纯函数：读一个文件最后一行。"""
+    try:
+        with open(path, "rb") as fp:
+            fp.seek(0, os.SEEK_END)
+            n = min(4096, fp.tell())
+            fp.seek(-n, os.SEEK_END)
+            raw = fp.read().decode("utf-8", "replace")
+        lines = [x for x in raw.splitlines() if x.strip()]
+        return lines[-1] if lines else ""
+    except Exception:
+        return ""

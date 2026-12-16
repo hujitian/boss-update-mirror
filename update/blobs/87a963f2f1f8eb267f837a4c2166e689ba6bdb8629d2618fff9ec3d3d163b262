@@ -1,0 +1,1171 @@
+# -*- coding: utf-8 -*-
+"""关键词命中排名.pyw —— 扫本地简历，按关键词命中数从高到低排。
+
+为什么单独做一个
+----------------
+`符合度排名.pyw` 排的是**已经打过招呼的人**（读 logs/greet_log.jsonl 和跑批日志）；
+这个模块排的是**磁盘上的简历文件**，跟打没打过招呼无关，只看简历正文里
+岗位关键词命中了多少。用户原话：「再单独设置一个模块就是看简历里面关键词
+命中最多的然后排序」。
+
+数据从哪来
+----------
+1) `简历库/`：程序一键下载简历的落地目录（按岗位分子文件夹）。
+2) `简历投喂/`：手工把简历丢进 `简历投喂/<岗位全名>/`，支持 docx/txt/md 等。
+3) 自己选的目录：按钮「选文件夹」，路径记在 logs/kwrank_dirs.json。
+
+词从哪来
+--------
+跟跑批同一套口径，不另起炉灶：
+- 岗位方案 config.json -> greet.post_profiles[岗位] 的 keywords_must / keywords /
+  exclude_keywords；岗位没单独配就退回 greet 顶层的同名三组词。
+- 2026-12-04 起岗位方案按账号分舱：当前客户端登录的 uid 有
+  logs/accounts/uid<uid>/postcfg.json，就把它盖在团队底稿上再算（和跑批一致）；
+  没客户端/没登录才只用 config.json。
+- 命中判定直接调 rpa_replica.keyword.score：同义词归一、短英文按词边界、
+  全半角/大小写归一；`词=N` 的权重照算。同义词组只算一个词。
+- 排除词单独算，命中的人排到最后并标红，不参与前面的名次。
+
+抽文本用 rpa_replica.resume_score.extract_text（PDF 走 pypdf/fitz，docx 解
+word/document.xml，其余按纯文本读），抽不出来就记 0 命中并标明「没抽出文字」，
+绝不抛异常、绝不上传。
+"""
+import csv
+import ctypes
+import hashlib
+import io
+import json
+import os
+import re
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import filedialog, ttk
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import vtable  # noqa: E402
+from rpa_replica import keyword as kw_engine  # noqa: E402
+from rpa_replica import resume_score as rscore  # noqa: E402
+from rpa_replica import resume_store as rstore  # noqa: E402
+
+CONFIG = os.path.join(HERE, "config.json")
+LOG_DIR = os.path.join(HERE, "logs")
+CACHE = os.path.join(LOG_DIR, "kwrank_cache.json")
+DIRS = os.path.join(LOG_DIR, "kwrank_dirs.json")
+LIB_DIR = os.path.join(HERE, "简历库")
+FEED_DIR = os.path.join(HERE, "简历投喂")
+INDEX = os.path.join(LIB_DIR, "_index.json")
+
+TEXT_LIMIT = int(getattr(rscore, "TEXT_LIMIT", 20000) or 20000)
+UNSORTED = "未分类"
+
+# 配色跟「符合度排名」一套，切窗口不刺眼
+import ui_modern as ui
+
+BG = ui.BG
+CARD = ui.CARD
+BORDER = ui.BORDER
+INK = ui.INK
+MUTED = ui.MUTED
+ACCENT = ui.ACCENT
+ACCENT_SOFT = ui.ACCENT_SOFT
+SIDE_BG = "#0d151e"
+SIDE_FG = "#b7c3cf"
+SIDE_MUTED = "#8d9cab"
+GREEN = ui.GREEN
+AMBER = ui.AMBER
+RED = ui.RED
+FONT = ui.FONT
+
+COLS = [
+    ("rank", "排名", 52),
+    ("name", "姓名", 108),
+    ("post", "岗位", 190),
+    ("total", "命中", 56),
+    ("must", "必要", 66),
+    ("bonus", "加分", 56),
+    ("excl", "排除", 52),
+    ("words", "命中词", 430),
+    ("file", "文件", 210),
+    ("mtime", "修改时间", 118),
+]
+
+
+# ------------------------------------------------------------------ 配置
+def _account_profiles():
+    """岗位方案按账号分舱（2.15.81 起）：当前客户端 uid 有舱就用它。
+
+    没客户端 / 没登录 / 没舱 → None，按 config.json 团队底稿。
+    """
+    # 自检/临时目录把 CONFIG 指到别处时不叠账号舱，保证离线测试可复现
+    if os.path.abspath(CONFIG) != os.path.abspath(os.path.join(HERE, "config.json")):
+        return None
+    try:
+        from rpa_replica import whoami
+        uid, _src = whoami.client_uid()
+    except Exception:
+        return None
+    if not uid:
+        return None
+    p = os.path.join(HERE, "logs", "accounts", "uid" + str(uid),
+                     "postcfg.json")
+    try:
+        with io.open(p, encoding="utf-8") as fh:
+            d = json.load(fh)
+        pp = d.get("post_profiles")
+        return pp if isinstance(pp, dict) else None
+    except Exception:
+        return None
+
+
+def load_greet():
+    try:
+        with io.open(CONFIG, encoding="utf-8-sig") as fh:
+            data = json.load(fh)
+        greet = data.get("greet") or {}
+        greet = greet if isinstance(greet, dict) else {}
+    except Exception:
+        greet = {}
+    # 当前账号的岗位方案盖在团队底稿上（和跑批同一份口径）
+    try:
+        own = _account_profiles()
+        if own:
+            base = greet.get("post_profiles") or {}
+            merged = dict(base) if isinstance(base, dict) else {}
+            merged.update(own)
+            greet["post_profiles"] = merged
+    except Exception:
+        pass
+    return greet
+
+
+def norm_words(value):
+    """把配置里的词表变成干净的 list。字符串按换行/逗号/顿号/分号拆。"""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = re.split(r"[\r\n,，、;；]+", value)
+    out = []
+    for w in value or []:
+        s = str(w).strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def _pick(prof, greet, key):
+    if key in prof and prof[key] is not None:
+        return norm_words(prof[key])
+    return norm_words(greet.get(key))
+
+
+def kw_for(greet, post_key):
+    """某个岗位实际用的三组词。岗位方案优先，没配才退回全局。"""
+    profiles = greet.get("post_profiles") or {}
+    prof = profiles.get(post_key) if post_key else None
+    if not isinstance(prof, dict):
+        prof = {}
+    return {
+        "must": _pick(prof, greet, "keywords_must"),
+        "bonus": _pick(prof, greet, "keywords"),
+        "excl": _pick(prof, greet, "exclude_keywords"),
+        "alias": bool(greet.get("keyword_alias", True)),
+        "source": "岗位方案" if prof else "全局",
+    }
+
+
+def kw_fp(kws):
+    raw = json.dumps([kws["must"], kws["bonus"], kws["excl"], kws["alias"]],
+                     ensure_ascii=False, sort_keys=True)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def score_text(text, kws):
+    """返回命中明细。同义词组算一个；排除词单独算，不把前面的分归零。"""
+    bonus_score, bonus_hits, _ = kw_engine.score(
+        text, kws["bonus"], [], alias_auto=kws["alias"])
+    must_score, must_hits, _ = kw_engine.score(
+        text, kws["must"], [], alias_auto=kws["alias"])
+    _, _, excl_hits = kw_engine.score(
+        text, [], kws["excl"], alias_auto=kws["alias"])
+    return {
+        "total": int(must_score) + int(bonus_score),
+        "must": int(must_score),
+        "bonus": int(bonus_score),
+        "must_hits": list(must_hits),
+        "bonus_hits": list(bonus_hits),
+        "excl_hits": list(excl_hits),
+        "must_n": len(kws["must"]),
+        "bonus_n": len(kws["bonus"]),
+        "excl_n": len(kws["excl"]),
+    }
+
+
+def short_post(post):
+    return (post or "").split(" _ ")[0].strip() or UNSORTED
+
+
+def _base(word):
+    """同义词组归一后的基名；引擎抽风时退回原词。"""
+    try:
+        return kw_engine.base_name(word)
+    except Exception:
+        return word
+
+
+def _skeleton(text):
+    """岗位名比对骨架：去空白/下划线/中点，全角括号转半角，小写。"""
+    s = (text or "").replace("（", "(").replace("）", ")")
+    s = re.sub(r"[\s_·・\-—–]+", "", s)
+    return s.lower()
+
+
+def match_post(folder, profiles):
+    """把文件夹名对回 config 里的岗位全名；对不上返回 None。"""
+    if not folder:
+        return None
+    if folder in profiles:
+        return folder
+    try:
+        safe = rstore.safe_dirname(folder)
+    except Exception:
+        safe = folder
+    if safe in profiles:
+        return safe
+    sk = _skeleton(folder)
+    if not sk:
+        return None
+    for key in profiles:
+        if _skeleton(key) == sk or _skeleton(rstore.safe_dirname(key)) == sk:
+            return key
+    for key in profiles:
+        k = _skeleton(key)
+        head = _skeleton(short_post(key))
+        if k and (k.startswith(sk) or sk.startswith(head)):
+            return key
+    return None
+
+
+# ------------------------------------------------------------------ 文件
+def _walk_files(root):
+    """产出 (绝对路径, 相对路径分段)。跳过隐藏文件、Office 临时文件。"""
+    for dp, dn, fn in os.walk(root):
+        dn[:] = [d for d in dn
+                 if not d.startswith(".") and d != "__pycache__"
+                 and not d.startswith("~$")]
+        for f in fn:
+            if f.startswith(".") or f.startswith("~$"):
+                continue
+            ext = os.path.splitext(f)[1].lower()
+            if ext not in rstore.RESUME_EXTS:
+                continue
+            path = os.path.join(dp, f)
+            rel = os.path.relpath(path, root)
+            yield path, rel.split(os.sep)
+
+
+def _index_map():
+    """简历库索引：真实路径 -> 记录。索引没有也能靠文件夹名认岗位。"""
+    out = {}
+    try:
+        data = json.load(io.open(INDEX, encoding="utf-8"))
+    except Exception:
+        return out
+    for rec in data.get("records") or []:
+        p = rec.get("path")
+        if not p:
+            continue
+        if not os.path.isabs(p):
+            p = os.path.join(LIB_DIR, p)
+        out[os.path.normcase(os.path.abspath(p))] = rec
+    return out
+
+
+def load_extra_dirs():
+    try:
+        data = json.load(io.open(DIRS, encoding="utf-8"))
+        return [d for d in (data.get("dirs") or []) if os.path.isdir(d)]
+    except Exception:
+        return []
+
+
+def save_extra_dirs(dirs):
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with io.open(DIRS, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps({"dirs": dirs}, ensure_ascii=False, indent=1) + "\n")
+    except Exception:
+        pass
+
+
+def sources(extra_dirs):
+    """[(显示名, 根目录)]，去重、去掉被别的源包住的子目录。"""
+    out = []
+    seen = set()
+    for label, root in [("简历库", LIB_DIR), ("简历投喂", FEED_DIR)] + [
+            (os.path.basename(d.rstrip("\\/")) or d, d) for d in extra_dirs]:
+        if not os.path.isdir(root):
+            continue
+        rp = os.path.normcase(os.path.abspath(root))
+        if rp in seen:
+            continue
+        seen.add(rp)
+        out.append((label, os.path.abspath(root)))
+    kept = []
+    for label, root in out:
+        rp = os.path.normcase(root)
+        inside = False
+        for _l2, r2 in out:
+            r2n = os.path.normcase(os.path.abspath(r2))
+            if r2n != rp and rp.startswith(r2n + os.sep):
+                inside = True
+                break
+        if not inside:
+            kept.append((label, root))
+    return kept
+
+
+def load_cache():
+    try:
+        data = json.load(io.open(CACHE, encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_cache(cache):
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        tmp = CACHE + ".tmp"
+        with io.open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(cache, ensure_ascii=False) + "\n")
+        os.replace(tmp, CACHE)
+    except Exception:
+        pass
+
+
+def _name_of(path, post_key):
+    base = os.path.basename(path)
+    try:
+        info = rstore.parse_filename(base, post_key or "")
+        name = (info.get("name") or "").strip()
+    except Exception:
+        name = ""
+    if not name:
+        name = os.path.splitext(base)[0]
+    return name
+
+
+def scan_all(extra_dirs=None, progress=None, use_cache=True):
+    """扫所有源，返回排好序的行。纯函数，UI 和自检都调它。"""
+    t0 = time.time()
+    greet = load_greet()
+    profiles = greet.get("post_profiles") or {}
+    index = _index_map()
+    cache = load_cache() if use_cache else {}
+    new_cache = {}
+    rows = []
+    seen = set()
+    n = 0
+    for label, root in sources(extra_dirs or []):
+        for path, parts in _walk_files(root):
+            # 简历投喂 根目录只放说明文件，真正的简历必须落在 <岗位>/ 子目录
+            if label == "简历投喂" and len(parts) == 1:
+                continue
+            if os.path.basename(path) == "放简历到这里.txt":
+                continue
+            rp = os.path.normcase(os.path.abspath(path))
+            if rp in seen:
+                continue
+            seen.add(rp)
+            n += 1
+            try:
+                st = os.stat(path)
+                size, mtime = int(st.st_size), float(st.st_mtime)
+            except OSError:
+                continue
+            folder = parts[0] if len(parts) > 1 else ""
+            rec = index.get(rp) or {}
+            post_key = match_post(folder, profiles)
+            if not post_key and rec.get("post"):
+                post_key = match_post(str(rec.get("post")), profiles)
+            kws = kw_for(greet, post_key)
+            fp = kw_fp(kws)
+            sig = [mtime, size]
+            hit = cache.get(rp)
+            if (hit and hit.get("sig") == sig and hit.get("fp") == fp
+                    and hit.get("post_key") == post_key):
+                res = {k: hit[k] for k in (
+                    "total", "must", "bonus", "must_hits", "bonus_hits",
+                    "excl_hits", "must_n", "bonus_n", "excl_n", "chars",
+                    "no_text")}
+            else:
+                text = ""
+                try:
+                    text = rscore.extract_text(path, TEXT_LIMIT) or ""
+                except Exception:
+                    text = ""
+                res = score_text(text, kws)
+                res["chars"] = len(text)
+                res["no_text"] = not bool(text.strip())
+                hit = {"sig": sig, "fp": fp, "post_key": post_key}
+                hit.update(res)
+            new_cache[rp] = hit
+            hit_bases = set(_base(w) for w in res["must_hits"])
+            must_missing = [w for w in kws["must"] if _base(w) not in hit_bases]
+            post = post_key or (folder if folder else UNSORTED)
+            rows.append({
+                "path": path,
+                "name": _name_of(path, post_key),
+                "post_key": post_key or "",
+                "post": short_post(post) if post_key else post,
+                "source": label,
+                "file": os.path.basename(path),
+                "size": size,
+                "mtime": mtime,
+                "mtime_text": time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime)),
+                "mtime_short": time.strftime("%m-%d %H:%M", time.localtime(mtime)),
+                "kw_source": kws["source"],
+                "must_missing": must_missing,
+                **res,
+            })
+            if progress:
+                progress(n, rows[-1])
+    if use_cache:
+        save_cache(new_cache)
+    rows.sort(key=lambda r: (
+        1 if r["excl_hits"] else 0,
+        -int(r["total"]),
+        -int(r["must"]),
+        -int(r["bonus"]),
+        -r["mtime"],
+        r["name"],
+    ))
+    return rows, time.time() - t0
+
+
+# ------------------------------------------------------------------ 小控件
+class NavItem(tk.Frame):
+    def __init__(self, master, text, count, on_click, active=False):
+        tk.Frame.__init__(self, master, bg=SIDE_BG, cursor="hand2")
+        self.on_click = on_click
+        self.active = active
+        self.full = text
+        self.name = tk.Label(self, text=elide(text, 11), anchor="w", bg=SIDE_BG,
+                             fg=SIDE_FG, font=(FONT, 10), padx=14, pady=7)
+        self.name.pack(side="left", fill="x", expand=True)
+        self.badge = tk.Label(self, text=str(count), bg=SIDE_BG, fg=SIDE_MUTED,
+                              font=(FONT, 9), padx=13)
+        self.badge.pack(side="right")
+        for w in (self, self.name, self.badge):
+            w.bind("<Button-1>", self._click)
+            w.bind("<Enter>", self._enter)
+            w.bind("<Leave>", self._leave)
+        self._paint()
+
+    def _paint(self):
+        bg = ACCENT if self.active else SIDE_BG
+        fg = "#ffffff" if self.active else SIDE_FG
+        for w in (self, self.name, self.badge):
+            w.configure(bg=bg)
+        self.name.configure(fg=fg, font=(FONT, 10, "bold" if self.active else "normal"))
+        self.badge.configure(fg="#dbeafe" if self.active else SIDE_MUTED)
+
+    def _click(self, _e=None):
+        self.on_click(self.full)
+
+    def _enter(self, _e=None):
+        if not self.active:
+            for w in (self, self.name, self.badge):
+                w.configure(bg="#1e293b")
+
+    def _leave(self, _e=None):
+        if not self.active:
+            for w in (self, self.name, self.badge):
+                w.configure(bg=SIDE_BG)
+
+    def set_active(self, active):
+        self.active = active
+        self._paint()
+
+
+class Chip(tk.Label):
+    def __init__(self, master, text, command, active=False):
+        self.active = active
+        self.command = command
+        tk.Label.__init__(self, master, text=text,
+                          bg=ACCENT if active else CARD,
+                          fg="#ffffff" if active else MUTED,
+                          font=(FONT, 9), padx=12, pady=5, cursor="hand2")
+        self.bind("<Button-1>", lambda e: self.command())
+        self.bind("<Enter>", self._enter)
+        self.bind("<Leave>", self._leave)
+
+    def _enter(self, _e=None):
+        if not self.active:
+            self.configure(bg="#eef2ff")
+
+    def _leave(self, _e=None):
+        self.configure(bg=ACCENT if self.active else CARD,
+                       fg="#ffffff" if self.active else MUTED)
+
+    def set_active(self, active):
+        self.active = active
+        self._leave()
+
+
+def elide(text, n):
+    text = text or ""
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
+# ------------------------------------------------------------------ 主界面
+class App(object):
+    def __init__(self, root):
+        self.root = root
+        self.rows = []
+        self.view = []
+        self.sort_col = "total"
+        self.sort_desc = True
+        self.post_filter = "全部"
+        self.min_hits = 0
+        self.hide_excl = False
+        self.extra_dirs = load_extra_dirs()
+        self._sel_path = None
+        self._nav_items = {}
+        self._sig = None
+        self._q = None
+        self._scanning = False
+        self._last_secs = 0.0
+
+        root.title("关键词命中排名 · 简历")
+        self.scale = ui.prep(root, 1280, 840, 1040, 560)
+        self._style()
+        self._build()
+        self.refresh(first=True)
+
+    # ---------------------------------------------------------- 样式
+    def _style(self):
+        ui.apply(self.root, "Rank.Treeview", row_h=int(32 * self.scale))
+        # VirtualTable 仍保留；共享样式只负责外壳、菜单、字体和滚动条。
+        self.root.option_add("*Menu.font", "{%s} 9" % FONT)
+
+    def _card(self, parent, pad=(16, 14)):
+        outer = tk.Frame(parent, bg=CARD, highlightbackground=BORDER,
+                         highlightthickness=1)
+        outer.pack(fill="x", pady=(0, 12))
+        inner = tk.Frame(outer, bg=CARD)
+        inner.pack(fill="x", padx=pad[0], pady=pad[1])
+        return inner
+
+    def _build(self):
+        side = tk.Frame(self.root, bg=SIDE_BG, width=int(232 * self.scale))
+        side.pack(side="left", fill="y")
+        side.pack_propagate(False)
+
+        brand = tk.Frame(side, bg=SIDE_BG)
+        brand.pack(fill="x", padx=16, pady=(18, 4))
+        tk.Label(brand, text="关键词命中", bg=SIDE_BG, fg="#ffffff",
+                 font=(FONT, 15, "bold")).pack(anchor="w")
+        tk.Label(brand, text="本地简历 · 按命中数排", bg=SIDE_BG, fg=SIDE_MUTED,
+                 font=(FONT, 8)).pack(anchor="w", pady=(2, 0))
+
+        tk.Frame(side, bg="#1e293b", height=1).pack(fill="x", padx=14, pady=12)
+        tk.Label(side, text="岗位", bg=SIDE_BG, fg=SIDE_MUTED,
+                 font=(FONT, 8, "bold")).pack(anchor="w", padx=16)
+        self.nav_holder = tk.Frame(side, bg=SIDE_BG)
+        self.nav_holder.pack(fill="x", pady=(6, 0))
+
+        bottom = tk.Frame(side, bg=SIDE_BG)
+        bottom.pack(side="bottom", fill="x", padx=14, pady=14)
+        tk.Frame(bottom, bg="#1e293b", height=1).pack(fill="x", pady=(0, 10))
+        self.btn_feed = tk.Label(bottom, text="打开简历投喂目录", bg=SIDE_BG,
+                                 fg="#93c5fd", font=(FONT, 8), cursor="hand2",
+                                 anchor="w")
+        self.btn_feed.pack(fill="x", pady=(0, 8))
+        self.btn_feed.bind("<Button-1>", lambda e: self.open_feed())
+        self.side_hint = tk.Label(bottom, text="", bg=SIDE_BG, fg=SIDE_MUTED,
+                                  font=(FONT, 8), justify="left",
+                                  wraplength=int(200 * self.scale))
+        self.side_hint.pack(anchor="w")
+
+        main = tk.Frame(self.root, bg=BG)
+        main.pack(side="left", fill="both", expand=True, padx=18, pady=14)
+
+        bar = self._card(main, (16, 12))
+        top = tk.Frame(bar, bg=CARD)
+        top.pack(fill="x")
+        tk.Label(top, text="关键词命中排名", bg=CARD, fg=INK,
+                 font=(FONT, 16, "bold")).pack(side="left")
+        tk.Label(top, text="扫简历正文 · 同义词组算一个 · 排除词排最后", bg=CARD,
+                 fg=MUTED, font=(FONT, 9)).pack(side="left", padx=(10, 0), pady=(4, 0))
+
+        self.btn_scan = self._button(top, "重扫", self.refresh, ACCENT, "#ffffff",
+                                     "#1d4ed8")
+        self.btn_scan.pack(side="right")
+        self.btn_export = self._button(top, "导出 CSV", self.export, "#f1f5f9", INK,
+                                       "#e2e8f0")
+        self.btn_export.pack(side="right", padx=(0, 8))
+        self.btn_dir = self._button(top, "选文件夹", self.add_dir, "#f1f5f9", INK,
+                                    "#e2e8f0")
+        self.btn_dir.pack(side="right", padx=(0, 8))
+
+        row2 = tk.Frame(bar, bg=CARD)
+        row2.pack(fill="x", pady=(12, 0))
+        search_wrap = tk.Frame(row2, bg=CARD, highlightbackground=BORDER,
+                               highlightthickness=1)
+        search_wrap.pack(side="left")
+        tk.Label(search_wrap, text="⌕", bg=CARD, fg=MUTED,
+                 font=("Segoe UI Symbol", 12)).pack(side="left", padx=(8, 0))
+        self.q_var = tk.StringVar()
+        self.q_entry = tk.Entry(search_wrap, textvariable=self.q_var, width=22,
+                                relief="flat", bg=CARD, fg=INK,
+                                insertbackground=INK, font=(FONT, 9),
+                                highlightthickness=0)
+        self.q_entry.pack(side="left", padx=(6, 4), pady=5)
+        self.q_entry.bind("<Return>", lambda e: self.refresh())
+        self.q_entry.bind("<Escape>", self._q_clear)
+        self.btn_qclear = tk.Label(search_wrap, text="×", bg=CARD, fg=MUTED,
+                                   font=(FONT, 10, "bold"), padx=4, cursor="hand2")
+        self.btn_qclear.bind("<Button-1>", lambda e: self._q_clear())
+        self.btn_qclear.pack(side="left", padx=(0, 8), pady=5)
+        self.btn_qclear.pack_forget()
+        self._q_job = None
+        self.q_var.trace_add("write", self._on_q_type)
+
+        tk.Label(row2, text="最低命中", bg=CARD, fg=MUTED,
+                 font=(FONT, 9)).pack(side="left", padx=(16, 6))
+        self.hit_chips = {}
+        for val, label in [(0, "全部"), (3, "3+"), (5, "5+"), (8, "8+")]:
+            chip = Chip(row2, label, lambda v=val: self.set_min(v))
+            chip.pack(side="left", padx=3)
+            self.hit_chips[val] = chip
+        self.hit_chips[0].set_active(True)
+
+        self.chip_excl = Chip(row2, "隐藏排除", self.toggle_excl)
+        self.chip_excl.pack(side="left", padx=(16, 0))
+
+        self.status = tk.Label(bar, text="准备扫描…", bg=CARD, fg=MUTED,
+                               font=(FONT, 9), anchor="w")
+        self.status.pack(fill="x", pady=(10, 0))
+
+        kpis = tk.Frame(main, bg=BG)
+        kpis.pack(fill="x", pady=(0, 12))
+        self.kpi = {}
+        strips = {"total": ACCENT, "hit": "#0ea5e9", "top": GREEN, "excl": RED}
+        for i, (key, cap, color) in enumerate([
+                ("total", "简历份数", INK), ("hit", "有命中", INK),
+                ("top", "最高命中", GREEN), ("excl", "命中排除词", RED)]):
+            box = tk.Frame(kpis, bg=CARD, highlightbackground=BORDER,
+                           highlightthickness=1)
+            tk.Frame(box, bg=strips[key], height=3).pack(fill="x")
+            box.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 10, 0))
+            kpis.columnconfigure(i, weight=1)
+            inner = tk.Frame(box, bg=CARD)
+            inner.pack(fill="x", padx=16, pady=10)
+            val = tk.Label(inner, text="—", bg=CARD, fg=color,
+                           font=(FONT, 17, "bold"))
+            val.pack(anchor="w")
+            tk.Label(inner, text=cap, bg=CARD, fg=MUTED,
+                     font=(FONT, 9)).pack(anchor="w")
+            self.kpi[key] = val
+
+        table_card = tk.Frame(main, bg=CARD, highlightbackground=BORDER,
+                              highlightthickness=1)
+        table_card.pack(fill="both", expand=True)
+        wrap = tk.Frame(table_card, bg=CARD)
+        wrap.pack(fill="both", expand=True, padx=6, pady=6)
+        self.wrap = wrap
+
+        self.tree = vtable.VirtualTable(
+            wrap, columns=[(k, t, int(w * self.scale)) for k, t, w in COLS],
+            row_h=int(32 * self.scale), head_h=int(30 * self.scale),
+            font=(FONT, 10), head_font=(FONT, 9), bg=CARD, fg=INK,
+            scale=self.scale)
+        for key, title, width in COLS:
+            self.tree.heading(key, text=title,
+                              command=lambda k=key: self.sort_by(k))
+            anchor = "center" if key in ("rank", "total", "must", "bonus",
+                                         "excl", "mtime") else "w"
+            self.tree.column(key, width=int(width * self.scale), anchor=anchor,
+                             stretch=(key == "words"))
+        vsb = ttk.Scrollbar(wrap, orient="vertical", command=self.tree.yview)
+        self.tree.set_yscrollcommand(vsb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        self.tree.tag_configure("alt", background="#fafbfe")
+        self.tree.tag_configure("hi", foreground=GREEN)
+        self.tree.tag_configure("hi_alt", background="#fafbfe", foreground=GREEN)
+        self.tree.tag_configure("bad", foreground=RED)
+        self.tree.tag_configure("bad_alt", background="#fafbfe", foreground=RED)
+        self.tree.tag_configure("empty", foreground="#94a3b8")
+        self.tree.tag_configure("empty_alt", background="#fafbfe",
+                                foreground="#94a3b8")
+
+        self.tree.bind("<Double-1>", self.open_resume)
+        self.tree.bind("<Return>", self.open_resume)
+        self.tree.bind("<Button-3>", self.popup)
+        self.tree.bind("<Control-c>", self.copy_name)
+        self.tree.bind("<<TreeviewSelect>>", self.on_select)
+        self.tree.bind("<Configure>", self._fit_columns, add="+")
+
+        detail_card = tk.Frame(main, bg=CARD, highlightbackground=BORDER,
+                               highlightthickness=1)
+        detail_card.pack(fill="x", pady=(12, 0))
+        inner = tk.Frame(detail_card, bg=CARD)
+        inner.pack(fill="x", padx=16, pady=10)
+        self.detail = tk.Label(inner, text="选一行看详情 · 双击打开简历", bg=CARD,
+                               fg=MUTED, font=(FONT, 9), anchor="w",
+                               justify="left", wraplength=int(880 * self.scale))
+        self.detail.pack(side="left", fill="x", expand=True)
+
+        self.btn_open = self._button(inner, "打开简历", self.open_resume, "#f1f5f9",
+                                     INK, "#e2e8f0")
+        self.btn_open.pack(side="right")
+        self.btn_folder = self._button(inner, "所在文件夹", self.open_folder,
+                                       "#f1f5f9", INK, "#e2e8f0")
+        self.btn_folder.pack(side="right", padx=(0, 8))
+        self.btn_cname = self._button(inner, "复制姓名", self.copy_name, "#f1f5f9",
+                                      INK, "#e2e8f0")
+        self.btn_cname.pack(side="right", padx=(0, 8))
+
+        self.menu = tk.Menu(self.root, tearoff=0)
+        self.menu.add_command(label="打开简历", command=self.open_resume)
+        self.menu.add_command(label="打开所在文件夹", command=self.open_folder)
+        self.menu.add_separator()
+        self.menu.add_command(label="复制姓名", command=self.copy_name)
+        self.menu.add_command(label="复制文件路径", command=self.copy_path)
+
+        self.root.bind("<Control-f>", self.focus_search)
+        self.root.bind("<F5>", lambda e: self.refresh())
+
+    def _button(self, parent, text, command, bg, fg, hover):
+        btn = tk.Label(parent, text=text, bg=bg, fg=fg, font=(FONT, 9, "bold"),
+                       padx=12, pady=6, cursor="hand2")
+        btn.bind("<Button-1>", lambda e: command())
+        btn.bind("<Enter>", lambda e: btn.configure(bg=hover))
+        btn.bind("<Leave>", lambda e: btn.configure(bg=bg))
+        return btn
+
+    # ---------------------------------------------------------- 扫描
+    def refresh(self, first=False, _evt=None):
+        if self._scanning:
+            return
+        self._scanning = True
+        self._q = []
+        self.status.config(text="扫描中…（简历多、PDF 多时要等几秒）")
+        self.root.update_idletasks()
+
+        def progress(n, row):
+            if n % 3 == 0:
+                self._q.append(n)
+
+        def work():
+            try:
+                rows, secs = scan_all(self.extra_dirs, progress=progress)
+                self._q.append(("done", rows, secs, None))
+            except Exception as exc:  # 扫描失败也要把界面放出来
+                self._q.append(("done", [], 0.0, exc))
+
+        threading.Thread(target=work, daemon=True).start()
+        self.root.after(120, self._poll, first)
+
+    def _poll(self, first=False):
+        q = self._q or []
+        if not q:
+            self.root.after(120, self._poll, first)
+            return
+        last = q[-1]
+        if isinstance(last, tuple) and last and last[0] == "done":
+            self._scanning = False
+            _tag, rows, secs, exc = last
+            if exc is not None:
+                self.status.config(text="扫描出错：%s" % exc)
+                rows = []
+            self.rows = rows
+            self._last_secs = secs
+            self.build_nav()
+            self._sig = None
+            self.refresh_view(first=first)
+            self.status.config(text="扫描完成：%d 份简历 · %.1f 秒 · 来源 %s"
+                               % (len(rows), secs,
+                                  "、".join(l for l, _r in sources(self.extra_dirs))
+                                  or "无"))
+        else:
+            self.status.config(text="扫描中… 已看 %d 份" % last)
+            self.root.after(120, self._poll, first)
+
+    def refresh_view(self, first=False):
+        yview = self.tree.yview()[0] if not first else 0.0
+        q = self.q_var.get().strip().lower()
+        view = []
+        for r in self.rows:
+            if self.post_filter != "全部" and r["post"] != self.post_filter:
+                continue
+            if r["total"] < self.min_hits:
+                continue
+            if self.hide_excl and r["excl_hits"]:
+                continue
+            if q:
+                blob = " ".join([r["name"], r["post"], r["file"],
+                                 " ".join(r["must_hits"]), " ".join(r["bonus_hits"]),
+                                 " ".join(r["excl_hits"])]).lower()
+                if q not in blob:
+                    continue
+            view.append(r)
+        key = {"rank": "total", "name": "name", "post": "post",
+               "total": "total", "must": "must", "bonus": "bonus",
+               "excl": "excl_hits", "words": "total", "file": "file",
+               "mtime": "mtime"}.get(self.sort_col, "total")
+        if key == "excl_hits":
+            view.sort(key=lambda x: (bool(x["excl_hits"]), x["total"]),
+                      reverse=self.sort_desc)
+        else:
+            view.sort(key=lambda x: x.get(key, ""), reverse=self.sort_desc)
+            if key in ("total", "must", "bonus"):
+                # 不管升序降序，命中排除词的人都压到最后（稳定排序）
+                view.sort(key=lambda x: bool(x["excl_hits"]))
+        self.view = view
+        sig = (self.post_filter, q, self.min_hits, self.hide_excl,
+               self.sort_col, self.sort_desc,
+               tuple((r["path"], r["total"], r["excl_hits"]) for r in view))
+        if sig == self._sig:
+            self.update_kpi()
+            return
+        self._sig = sig
+        self.render()
+        self.update_kpi()
+        if first:
+            self.tree.yview_moveto(0.0)
+        elif yview:
+            self.tree.yview_moveto(yview)
+        if self._sel_path:
+            for i, r in enumerate(self.view, 1):
+                if r["path"] == self._sel_path:
+                    self.tree.selection_set(str(i))
+                    break
+
+    def build_nav(self):
+        counts = {}
+        for r in self.rows:
+            counts[r["post"]] = counts.get(r["post"], 0) + 1
+        key = tuple(sorted(counts.items()))
+        if key == getattr(self, "_nav_key", None):
+            self.side_hint.config(text=self._hint_text())
+            return
+        self._nav_key = key
+        wanted = ["全部"] + sorted(counts, key=lambda p: -counts[p])
+        for w in self.nav_holder.winfo_children():
+            w.destroy()
+        self._nav_items = {}
+        for name in wanted:
+            n = len(self.rows) if name == "全部" else counts.get(name, 0)
+            item = NavItem(self.nav_holder, name, n, self.set_post,
+                           active=(name == self.post_filter))
+            item.pack(fill="x")
+            self._nav_items[name] = item
+        self.side_hint.config(text=self._hint_text())
+
+    def _hint_text(self):
+        pool = self.rows if self.post_filter == "全部" else [
+            r for r in self.rows if r["post"] == self.post_filter]
+        hit = sum(1 for r in pool if r["total"] > 0)
+        top = max([r["total"] for r in pool] or [0])
+        src = "、".join(l for l, _r in sources(self.extra_dirs)) or "无"
+        return ("%s\n%d 份 · 有命中 %d · 最高 %d\n来源：%s\n"
+                "双击打开简历，F5 重扫" % (self.post_filter, len(pool), hit, top, src))
+
+    def update_kpi(self):
+        pool = self.rows if self.post_filter == "全部" else [
+            r for r in self.rows if r["post"] == self.post_filter]
+        self.kpi["total"].config(text=str(len(pool)))
+        self.kpi["hit"].config(text=str(sum(1 for r in pool if r["total"] > 0)))
+        self.kpi["top"].config(text=str(max([r["total"] for r in pool] or [0])))
+        self.kpi["excl"].config(text=str(sum(1 for r in pool if r["excl_hits"])))
+
+    def render(self):
+        ids = [str(i) for i in range(1, len(self.view) + 1)]
+        old = list(self.tree.get_children())
+        inplace = (old == ids)
+        if not inplace:
+            self.tree.delete_rows(*old)
+        for i, r in enumerate(self.view, 1):
+            if r["excl_hits"]:
+                tag = "bad_alt" if i % 2 == 0 else "bad"
+            elif r["no_text"]:
+                tag = "empty_alt" if i % 2 == 0 else "empty"
+            elif r["total"] >= 5:
+                tag = "hi_alt" if i % 2 == 0 else "hi"
+            else:
+                tag = "alt" if i % 2 == 0 else ""
+            must = ("%d/%d" % (len(r["must_hits"]), r["must_n"])
+                    if r["must_n"] else "—")
+            words = " ".join(r["must_hits"] + r["bonus_hits"])
+            if r["excl_hits"]:
+                words = ("排除：" + " ".join(r["excl_hits"])
+                         + (" ｜ " + words if words else ""))
+            if r["no_text"]:
+                words = "（没抽出文字）" + (" ｜ " + words if words else "")
+            vals = (i, r["name"], r["post"], r["total"], must, r["bonus"],
+                    "!" if r["excl_hits"] else "", elide(words, 60),
+                    elide(r["file"], 28), r["mtime_short"])
+            if inplace:
+                self.tree.item(str(i), values=vals, tags=(tag,) if tag else ())
+            else:
+                self.tree.insert_row("", "end", iid=str(i),
+                                     tags=(tag,) if tag else (), values=vals)
+        self.draw_sort_marks()
+
+    def _fit_columns(self, _event=None):
+        avail = self.tree.winfo_width()
+        if avail <= 50:
+            return
+        fixed = sum(int(w * self.scale) for k, _t, w in COLS if k != "words")
+        last = getattr(self, "_words_w", 0)
+        words_w = max(int(220 * self.scale), avail - fixed - 6)
+        if abs(words_w - last) < 6:
+            return
+        self._words_w = words_w
+        self.tree.column("words", width=words_w)
+        self.tree.flush()
+
+    def draw_sort_marks(self):
+        titles = {c[0]: c[1] for c in COLS}
+        for key, _t, _w in COLS:
+            arrow = ""
+            if key == self.sort_col:
+                arrow = " ↓" if self.sort_desc else " ↑"
+            self.tree.heading(key, text=titles[key] + arrow,
+                              command=lambda k=key: self.sort_by(k))
+
+    # ---------------------------------------------------------- 交互
+    def set_post(self, name):
+        self.post_filter = name
+        for k, item in self._nav_items.items():
+            item.set_active(k == name)
+        self._sig = None
+        self.refresh_view()
+        self.side_hint.config(text=self._hint_text())
+
+    def set_min(self, val):
+        self.min_hits = val
+        for k, chip in self.hit_chips.items():
+            chip.set_active(k == val)
+        self._sig = None
+        self.refresh_view()
+
+    def toggle_excl(self):
+        self.hide_excl = not self.hide_excl
+        self.chip_excl.set_active(self.hide_excl)
+        self._sig = None
+        self.refresh_view()
+
+    def sort_by(self, col):
+        if self.sort_col == col:
+            self.sort_desc = not self.sort_desc
+        else:
+            self.sort_col = col
+            self.sort_desc = col not in ("name", "post", "file")
+        self._sig = None
+        self.refresh_view()
+
+    def _sel_row(self):
+        sel = self.tree.selection()
+        if not sel:
+            return None
+        try:
+            return self.view[int(sel[0]) - 1]
+        except Exception:
+            return None
+
+    def on_select(self, _evt=None):
+        r = self._sel_row()
+        if not r:
+            self.detail.config(text="选一行看详情 · 双击打开简历")
+            return
+        self._sel_path = r["path"]
+        must = "、".join(r["must_hits"]) or "—"
+        bonus = "、".join(r["bonus_hits"]) or "—"
+        excl = "、".join(r["excl_hits"]) or "—"
+        txt = ("%s ｜ %s ｜ 命中 %d（必要 %d/%d，加分 %d）｜ 词表：%s\n"
+               "必要命中：%s ｜ 加分命中：%s ｜ 排除词：%s\n"
+               "%s ｜ %d 字%s"
+               % (r["name"], r["post_key"] or r["post"], r["total"],
+                  len(r["must_hits"]), r["must_n"], r["bonus"], r["kw_source"],
+                  must, bonus, excl, r["path"], r["chars"],
+                  " ｜ 没抽出文字" if r["no_text"] else ""))
+        if r["must_missing"]:
+            txt += "\n未命中的必要词：%s" % "、".join(r["must_missing"])
+        self.detail.config(text=txt)
+
+    def _flash(self, text):
+        self.status.config(text=text)
+
+    def open_resume(self, _evt=None):
+        r = self._sel_row()
+        if not r:
+            return "break"
+        try:
+            os.startfile(r["path"])
+        except Exception as exc:
+            self._flash("打不开：%s" % exc)
+        return "break"
+
+    def open_folder(self):
+        r = self._sel_row()
+        if not r:
+            return
+        try:
+            os.startfile(os.path.dirname(r["path"]))
+        except Exception as exc:
+            self._flash("打不开文件夹：%s" % exc)
+
+    def copy_name(self, _evt=None):
+        r = self._sel_row()
+        if not r:
+            return "break"
+        self.root.clipboard_clear()
+        self.root.clipboard_append(r["name"])
+        self._flash("已复制姓名：%s" % r["name"])
+        return "break"
+
+    def copy_path(self):
+        r = self._sel_row()
+        if not r:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(r["path"])
+        self._flash("已复制路径：%s" % r["path"])
+
+    def popup(self, event):
+        iid = self.tree.identify_row(event.y)
+        if iid:
+            self.tree.selection_set(iid)
+            self.menu.tk_popup(event.x_root, event.y_root)
+
+    def open_feed(self):
+        try:
+            os.makedirs(FEED_DIR, exist_ok=True)
+            os.startfile(FEED_DIR)
+        except Exception as exc:
+            self._flash("打不开投喂目录：%s" % exc)
+
+    def add_dir(self):
+        d = filedialog.askdirectory(title="选一个放简历的文件夹")
+        if not d:
+            return
+        d = os.path.abspath(d)
+        if os.path.normcase(d) in [os.path.normcase(x) for x in self.extra_dirs]:
+            self._flash("这个目录已经在了")
+            return
+        self.extra_dirs.append(d)
+        save_extra_dirs(self.extra_dirs)
+        self._nav_key = None
+        self.refresh()
+
+    def _on_q_type(self, *_a):
+        if self._q_job:
+            try:
+                self.root.after_cancel(self._q_job)
+            except Exception:
+                pass
+            self._q_job = None
+        if self.q_var.get().strip():
+            if not self.btn_qclear.winfo_ismapped():
+                self.btn_qclear.pack(side="left", padx=(0, 8), pady=5)
+        elif self.btn_qclear.winfo_ismapped():
+            self.btn_qclear.pack_forget()
+        self._q_job = self.root.after(300, self._q_apply)
+
+    def _q_apply(self):
+        self._q_job = None
+        self._sig = None
+        self.refresh_view()
+
+    def _q_clear(self, _evt=None):
+        if self._q_job:
+            try:
+                self.root.after_cancel(self._q_job)
+            except Exception:
+                pass
+            self._q_job = None
+        self.q_var.set("")
+        self._sig = None
+        self.refresh_view()
+        return "break"
+
+    def focus_search(self, _evt=None):
+        self.q_entry.focus_set()
+        self.q_entry.select_range(0, "end")
+        return "break"
+
+    def export(self):
+        base = os.path.join(LOG_DIR, "关键词命中排名-%s.csv"
+                            % time.strftime("%Y%m%d-%H%M%S"))
+        path = base
+        try:
+            self._write_csv(path)
+        except PermissionError:
+            n = 2
+            while True:
+                path = "%s(%d).csv" % (base[:-4], n)
+                if not os.path.exists(path):
+                    break
+                n += 1
+            try:
+                self._write_csv(path)
+            except Exception as exc:
+                self._flash("导出失败：%s" % exc)
+                return
+        except Exception as exc:
+            self._flash("导出失败：%s" % exc)
+            return
+        self._flash("已导出：%s" % path)
+        try:
+            os.startfile(path)
+        except Exception:
+            pass
+
+    def _write_csv(self, path):
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with io.open(path, "w", encoding="utf-8-sig", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["排名", "姓名", "岗位", "岗位全名", "命中", "必要命中",
+                        "必要词数", "加分", "排除词", "必要命中词", "加分命中词",
+                        "排除命中词", "字数", "文件", "修改时间", "来源"])
+            for i, r in enumerate(self.view, 1):
+                w.writerow([i, r["name"], r["post"], r["post_key"], r["total"],
+                            len(r["must_hits"]), r["must_n"], r["bonus"],
+                            "、".join(r["excl_hits"]),
+                            "、".join(r["must_hits"]),
+                            "、".join(r["bonus_hits"]),
+                            "、".join(r["excl_hits"]), r["chars"],
+                            r["path"], r["mtime_text"], r["source"]])
+
+
+def _enable_dpi():
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def main():
+    ui.enable_dpi()
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

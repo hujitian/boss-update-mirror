@@ -1,0 +1,911 @@
+# -*- coding: utf-8 -*-
+"""uiafast.py —— 读取吞吐提速（2026-11-27）。
+
+用户原话：「我自己翻看 BOSS 没觉得越看越卡，但是你去看就会这样；把打招呼的
+速度再快一点，只考虑程序的识别和各个流程的原因，以读取总人数速度为标杆。」
+
+跑批诊断（批次 090330-e76e，10 个招呼 / 295 人 / 466 秒）里的大头：
+
+    滚动        101 次  p50 0.55s  合计 165s   ← 每次滚屏读了 **两遍整树**
+    看门狗      112 次  p50 0.72s  合计 104s
+      └ 白屏    112 次  p50 0.67s  合计  82s   ← 每次整树 FindAll(Text)
+    单人合计     10 次  p50 3.35s  合计  37s
+    点招呼       10 次  p50 1.62s  合计  17s
+    判人        327 次             合计   1s
+
+滚动为什么贵：`_scan_cards` 调 `_scroll_cards()` 时不带 before/anchors，
+`_scroll_cards_raw` 就自己 `_fp_bounded()` 读一遍整棵树的 ListItem 当基线，
+滚完再读一遍当指纹 —— 树 1500 节点时一遍 1.2 秒，一次滚屏光指纹就 2.4 秒。
+而上一屏刚读过卡片，那份矩形就在手里，根本不用再扫。
+
+这里做三件事，全是「同一份数据不重复读」，不改任何判定/筛选/打招呼逻辑：
+
+① 滚屏复用上一屏读到的卡片矩形当指纹 + 锚点（锚点没动就不用再读指纹）；
+② 白屏检测复用「刚读成功」的凭证，不再每 25 秒整树 FindAll(Text) 一遍；
+③ UIA 元素/条件释放 + 方法指针缓存（越跑越慢的另一半是 COM 引用只增不减）。
+
+刻意**不做**：卡片文本跨屏缓存。虚拟列表会回收 ListItem，文字换了人而
+automation_id 不变，拿旧文字判新卡就是打错人 —— 这条不能省。
+
+回滚：从 `bootstrap.PATCHES` 里去掉 "uiafast" 即可（文件留着）。
+"""
+import ctypes
+import io
+import json
+import os
+import sys
+import threading
+import time
+
+from ctypes import c_long, c_void_p
+
+STATE = {
+    "scroll_cached": 0,      # 用上缓存指纹/锚点的滚屏次数
+    "scroll_total": 0,
+    "elem_released": 0,
+    "elem_skip_thread": 0,   # 析构发生在别的线程/进程退出中 → 不敢裸调 Release
+    "box_hits": 0,           # 列表容器读屏次数
+    "box_miss": 0,           # 容器不可用、退回整窗的次数
+    "box_refind": 0,         # 容器缓存失效、整窗重找 List 的次数
+    "box_xthread": 0,        # 容器是别的线程存的、不拿来用（UIA 元素只归创建它的线程）
+    "box_big": 0,            # 容器认得出但已加载 >16 张：卡片读取走容器，其余仍走整窗原逻辑
+    "fp_hits": 0,            # list_fingerprint 走容器的次数
+    "fp_miss": 0,            # list_fingerprint 退回整窗的次数
+    "verify_ok": 0,          # 容器路定期复核：跟整窗原路对上了
+    "verify_bad": 0,         # 容器路定期复核：对不上（之后这个进程只走原路）
+    "nodes_fast": 0,         # 全树节点数走「容器外逐个数 + 每卡记一次」的次数
+    "nodes_full": 0,         # 全树节点数退回整窗 FindAll 的次数
+    "nodes_edge": 0,         # 快速计数贴着闸门线（±2%）→ 改走原路数个准的次数
+    "proof_reused": 0,       # 白屏检测复用「刚读成功」凭证的次数
+    "panel_btn": 0,          # 详情面板宽版「打招呼」按钮补全命中次数
+}
+
+
+def _box_items(box):
+    """容器直接子节点里的 ListItem（实测 130 个：枚举 36ms + 读类型 40ms）。
+
+    以前用 box.find_all("ListItem")：扫的是容器下面**整棵子树**（每张卡 ~35 个节点），
+    已加载 130 张卡时要 1.0 秒；卡片全是 List 的直接子节点，读一层就够。
+    读不完整返回 None（调用方按「容器不可用」回落原路）。
+    """
+    try:
+        kids = box.children
+    except Exception:
+        return None
+    out = []
+    for k in kids:
+        try:
+            if k.control_type == "ListItem":
+                out.append(k)
+        except Exception:
+            return None
+    return out
+
+
+def _box_big(r):
+    return bool(r) and r[2] - r[0] >= 400 and r[3] - r[1] >= 250
+
+
+def _find_box(win):
+    """win 下面「卡片列表」那个 List：够宽够高、直接子节点里有一张够大的卡片。"""
+    try:
+        lists = win.find_all("List")
+    except Exception:
+        return None
+    for e in lists:
+        try:
+            r = e.rect
+        except Exception:
+            continue
+        if not _box_big(r):
+            continue
+        lis = _box_items(e)
+        # 只认「直接子节点里有一张够大的卡片」的列表：消息页的会话列表也是个大 List、
+        # 里面也全是 ListItem，但每行只有几十像素高，_has_big_card 把它挡掉。
+        # （以前还限「≤16 张」，理由是 List.find_all(ListItem) 要扫整棵子树、读它比读
+        #   整窗还慢；现在改读直接子节点，130 张卡 36ms，这条限制没有存在理由了 ——
+        #   新版客户端把已加载的卡全挂在同一个 List 下，带着它这条捷径一次都命中不了，
+        #   每次白扫一遍 List 再回落整窗。）
+        if not lis or not _has_big_card(lis, None):
+            continue
+        return e
+    return None
+
+
+def _fast_list_box(loc):
+    """推荐列表那个 List 容器：只包住卡片和打招呼按钮。
+
+    实测（2026-11-27 10:4x，窗口 1280x800）：
+        root.find_all(ListItem)        289ms（树 1500+ 时 1.2~5s）
+        List.find_all(ListItem)         15ms
+    容器元素跨屏有效，缓存起来；rect 变了/读空了就重找一次（整窗找 List ~0.2s）。
+
+    2026-12-06 实机改（2560x1600，已加载 130 张卡 / 树 4711 节点）：见 _find_box /
+    _box_items。缓存失效只剩两种：rect 读不出/变小（客户端重开、页面重排），或者
+    调用方发现容器里的东西不像卡片（_fast_box_elem 置 None，下次重找）。
+    """
+    if _VER["off"]:
+        # 复核对用过一次：这个进程不再走容器路，四条读法全部整窗原路
+        return None
+    box = getattr(loc, "_fast_box_elem", None)
+    if box is not None:
+        # UIA 元素只归创建它的线程用（见 uia.automation 的说明）：别的线程存的容器不拿来用
+        if getattr(loc, "_fast_box_tid", None) == threading.get_ident():
+            try:
+                if _box_big(box.rect):
+                    return box
+            except Exception:
+                pass
+        else:
+            STATE["box_xthread"] += 1
+        loc._fast_box_elem = None
+        STATE["box_refind"] += 1
+
+    win = None
+    try:
+        win = loc.window()
+    except Exception:
+        win = None
+    if win is None:
+        return None
+    box = _find_box(win)
+    if box is None:
+        return None
+    loc._fast_box_elem = box
+    loc._fast_box_tid = threading.get_ident()
+    loc._fast_box_at = time.time()
+    return box
+
+
+def _has_big_card(items, boss_greet):
+    """容器里至少要有一张「够大的卡片」，才认定它是推荐列表。
+
+    消息页的会话列表也是个大 List、里面也全是 ListItem，但每行只有几十像素高。
+    没有这道闸，容器逻辑会把聊天行当候选人，读出来 0 张卡，跑批直接以为没人。
+    """
+    for it in items or ():
+        try:
+            r = it.rect
+        except Exception:
+            continue
+        if r[2] - r[0] >= 400 and r[3] - r[1] >= 150:
+            if boss_greet is None:
+                return True
+            try:
+                if boss_greet._rect_visible(r):
+                    return True
+            except Exception:
+                return True
+    return False
+
+
+_DUMP_SEEN = set()
+
+
+def _dump_cards(out):
+    """把每一屏读到的卡片原文落盘：logs/卡片原文.jsonl。
+
+    为什么落这个：用户问「极速模式到底看到什么」——账本里只留判定理由，
+    看不出读到的原文。这里按人记一条，能直接跟在线简历对照：
+        {"t": "...", "name": "...", "len": 427, "card": "..."}
+    同一张卡（名字+前 40 字相同）本轮只记一次；超过 20MB 轮转成 .1。
+    """
+    if not out:
+        return
+    try:
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        path = os.path.join(root, "logs", "卡片原文.jsonl")
+        seen = _DUMP_SEEN
+        lines = []
+        for ent in out:
+            name = (ent.get("name") or "").strip()
+            card = ent.get("card") or ""
+            if not card:
+                continue
+            key = (name, card[:40])
+            if key in seen:
+                continue
+            if len(seen) > 4000:
+                seen.clear()
+            seen.add(key)
+            lines.append(json.dumps({
+                "t": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "name": name,
+                "len": len(card),
+                "rect": list(ent.get("rect") or ()),
+                "card": card,
+            }, ensure_ascii=False))
+        if not lines:
+            return
+        try:
+            if os.path.getsize(path) > 20 * 1024 * 1024:
+                os.replace(path, path + ".1")
+        except OSError:
+            pass
+        with io.open(path, "a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except Exception:
+        pass
+
+
+def install(log=print):
+    try:
+        from . import boss_greet, uia
+    except Exception as exc:
+        log("[提速] 装不上（不影响跑批）：%s" % exc)
+        return False
+
+    _patch_uia(uia, log)
+    _patch_locator(boss_greet, uia, log)
+    _patch_scroll(boss_greet, log)
+    _patch_blank(boss_greet, log)
+    nodes = _patch_nodes(uia, log)
+    log("[提速] 已装：滚屏复用上一屏指纹/锚点；白屏复扫复用刚读凭证；"
+        "UIA 元素/条件释放 + 方法指针缓存；列表容器改读直接子节点"
+        "（card_items / list_fingerprint 不再整窗扫，每 40 次跟整窗原路复核一次）%s"
+        % ("；全树节点数改「容器外逐个数 + 每卡记一次」" if nodes else ""))
+    return True
+
+
+# ------------------------------------------------- 全树节点数（健康账 / 读完整性门）
+# (线程, hwnd) -> {"sizes": [每张卡自己的节点数（含自己）], "cur": 抽查游标}
+# 只跨调用留「账」，不留 UIA 元素（元素只归创建它的线程、也会失效）
+_NODES = {}
+
+
+# 容器路的定期复核：每 VERIFY_EVERY 次里的一次（且隔 VERIFY_GAP 秒以上）跟整窗原路比一回
+_VER = {"n": 0, "t": 0.0, "off": False}
+VERIFY_EVERY = 40
+VERIFY_GAP = 15.0
+
+
+def _verify_due():
+    _VER["n"] += 1
+    if _VER["off"]:
+        return False
+    return (_VER["n"] % VERIFY_EVERY == 0) and (time.time() - _VER["t"] >= VERIFY_GAP)
+
+
+def _vis_sig(items, bg):
+    """可见大卡的矩形集合（跟 list_fingerprint / _cards_from_items 同口径，不读文字）。"""
+    out = []
+    for it in items or ():
+        try:
+            r = it.rect
+        except Exception:
+            continue
+        if not bg._rect_visible(r):
+            continue
+        if r[2] - r[0] < 400 or r[3] - r[1] < 150:
+            continue
+        out.append((int(r[0]), int(r[1]), int(r[2]), int(r[3])))
+    out.sort()
+    return out
+
+
+def _len_of(v):
+    try:
+        return len(v)
+    except Exception:
+        return -1
+
+
+def _verify(loc, fast, orig, bg, log, sig):
+    """容器路读出来的东西，定期拿整窗原路对一遍。对不上就对这个进程关掉容器路。
+
+    比的是 sig（卡片：可见大卡的矩形集合；指纹：原样）—— 原路看见的可见卡，
+    容器路一张都不能少、也不能多。文字不比（读 130 张卡的名字又要整秒）。
+    """
+    if not _verify_due():
+        return fast
+    _VER["t"] = time.time()
+    try:
+        full = orig(loc)
+        bad = sig(full, bg) != sig(fast, bg)
+    except Exception:
+        return fast          # 原路自己都读不了，没得比
+    if bad:
+        _VER["off"] = True
+        STATE["verify_bad"] += 1
+        try:
+            loc._fast_box_elem = None
+        except Exception:
+            pass
+        log("[提速] 容器路复核对不上（整窗原路 %d 项 / 容器路 %d 项，可见卡不同）"
+            "—— 这个进程退回整窗读，不再走容器路" % (_len_of(full), _len_of(fast)))
+        return full
+    STATE["verify_ok"] += 1
+    return fast
+
+
+def _thresholds():
+    """谁在拿节点数当闸门用：活树 <60、treealive / 树守卫里的重开线危险线、读完整性门的下限。
+    快速计数落在这些线 ±2% 以内时改走原路数个准的 —— 闸门线那一下不许有误差。"""
+    out = [60]
+    for name in ("treealive", "clickverify", "treeguard"):
+        mod = sys.modules.get("rpa_replica." + name)
+        if mod is None:
+            continue
+        for k, v in vars(mod).items():
+            if (k.isupper() and "NODES" in k and isinstance(v, int)
+                    and not isinstance(v, bool) and v > 0):
+                out.append(int(v))
+    return out
+
+
+def _count_fast(el, count_matching):
+    """el 下面有多少个后代 = 容器之外的节点逐个数 + 每张卡自己的节点数（按序号记一次，之后复用）。
+
+    原路（整窗 FindAll 取回全部元素、用完逐个跨进程释放）4711 节点实测 6.9 秒；这里读完约 0.2 秒。
+    卡片是往容器后面追加的（每滚一屏多 10 张），所以「第 i 张卡有多大」按序号记一次就够，
+    每次再轮换抽 4 张重量。任何一步读不完整都抛，调用方回落原路。
+    """
+    try:
+        h = int(el._prop(30020) or 0)      # UIA_NativeWindowHandlePropertyId
+    except Exception:
+        h = 0
+    if not h:
+        raise ValueError("不是窗口")
+    key = (threading.get_ident(), h)
+    # 每次都从根重新认容器（认法跟 _find_box 同一条：够宽够高的 List、直接子节点里有够大的卡片），
+    # 不跨调用留容器元素 —— 上一次那只包装可能已经不在线，拿它认节点不如现认。
+    n_out = 0
+    lis = None
+    stack = list(reversed(el.children))      # 数的是「后代」，根本身不算
+    while stack:
+        n = stack.pop()
+        n_out += 1
+        if lis is None:
+            cand = None
+            try:
+                if n.control_type == "List":
+                    cand = n.rect
+            except Exception:
+                cand = None
+            if _box_big(cand):
+                got = _box_items(n)
+                if got and _has_big_card(got, None):
+                    lis = got
+                    continue          # 卡片子树不进去，下面按张记
+        stack.extend(reversed(n.children))
+    if lis is None:
+        # 这只窗口下面没有卡片列表（消息页 / 详情页 / 别的窗口）→ 原路
+        _NODES.pop(key, None)
+        raise ValueError("没有卡片列表")
+    items = lis
+    st = _NODES.setdefault(key, {"sizes": [], "cur": 0})
+    sizes = st["sizes"]
+    if len(items) < len(sizes):
+        # 卡片变少了 = 列表重拉过：序号从头算，旧账作废
+        sizes = st["sizes"] = []
+        st["cur"] = 0
+    while len(sizes) < len(items):
+        i = len(sizes)
+        sizes.append(1 + int(count_matching(items[i])))
+    k = min(4, len(items))
+    bad = 0
+    for j in range(k):
+        i = (st["cur"] + j) % len(items)
+        s = 1 + int(count_matching(items[i]))
+        if s != sizes[i]:
+            bad += 1
+            sizes[i] = s
+    st["cur"] = (st["cur"] + k) % len(items)
+    if bad >= 2 and len(items) > 4:
+        # 抽 4 张有 2 张以上跟记的账不一样 = 多半换了列表（换岗位 / 重拉到一样长），旧账作废重量
+        sizes = st["sizes"] = [1 + int(count_matching(it)) for it in items]
+        st["cur"] = 0
+    return int(n_out + sum(sizes))
+
+
+def _patch_nodes(uia, log):
+    """uia.count_descendants：不再整窗 FindAll 取回全部元素（见 _count_fast）。
+
+    treealive._nodes（健康账、重开线）、读完整性门 _alive()、活根 / 树守卫的活树判断都走它。
+    读不完整、容器认不出、贴着闸门线 → 一律原路。
+    """
+    orig = getattr(uia, "count_descendants", None)
+    cm = getattr(uia, "count_matching", None)
+    if not callable(orig) or not callable(cm) or getattr(uia, "_fast_nodes", False):
+        return False
+    uia._fast_nodes = True
+
+    def count_descendants_fast(el=None):
+        try:
+            n = int(_count_fast(el, cm))
+            for t in _thresholds():
+                if abs(n - t) <= max(3, int(t * 0.02)):
+                    STATE["nodes_edge"] += 1
+                    return int(orig(el))      # 贴着闸门线：数个准的
+            STATE["nodes_fast"] += 1
+            return n
+        except Exception:
+            STATE["nodes_full"] += 1
+            return orig(el)
+
+    count_descendants_fast.__name__ = "count_descendants"
+    uia.count_descendants = count_descendants_fast
+    return True
+
+
+# ---------------------------------------------------------------- UIA 卫生
+def _patch_uia(uia, log):
+    if getattr(uia, "_fast_patched", False):
+        return
+    uia._fast_patched = True
+
+    # 方法指针缓存：每次 COM 调用都重新 WINFUNCTYPE + cast + 查 vtable，
+    # 一屏几百次调用白花几十毫秒。函数地址对同一接口是稳定的。
+    cache = {}
+    orig_method = uia._method
+
+    def method_fast(ptr, index, *argtypes):
+        try:
+            fn = uia._vtbl(ptr)[index]
+        except Exception:
+            return orig_method(ptr, index, *argtypes)
+        key = (int(fn), tuple(argtypes))
+        cb = cache.get(key)
+        if cb is None:
+            proto = ctypes.WINFUNCTYPE(c_long, c_void_p, *argtypes)
+            cb = proto(fn)
+            if len(cache) < 2048:
+                cache[key] = cb
+        return cb
+
+    uia._method = method_fast
+
+    # 元素析构即释放：find_all 一屏取回几百个元素，以前全靠进程退出才放，
+    # 健康账每采一次样就漏几千个 COM 引用 —— 这是「越看越卡」的直接来源。
+    #
+    # 但 Release 只能在**创建它的那个 STA 线程**里调：Python 的 GC 不保证在哪个线程
+    # 触发 __del__，跨线程裸调 IUnknown::Release 是经典的无日志 0xC0000005
+    # （换新瞬间代理失效、后台 scene.tick 与主线程抢 GC 时最容易撞上）。
+    # 所以：同线程才释放；跨线程/进程退出中只记数、不碰指针（那几个对象就留给进程）。
+    def element_del(self):
+        try:
+            if not self.ptr:
+                return
+            tid = getattr(self, "_tid", None)
+            if tid is not None and tid != threading.get_ident():
+                STATE["elem_skip_thread"] += 1
+                return
+            if sys.is_finalizing():
+                STATE["elem_skip_thread"] += 1
+                return
+            method_fast(self.ptr, 2)(self.ptr)
+            self.ptr = c_void_p()
+            STATE["elem_released"] += 1
+        except Exception:
+            pass
+
+    if getattr(uia.Element, "__del__", None) is None:
+        uia.Element.__del__ = element_del
+
+    # find / find_all 自己拼的条件用完就放。原来只在 count_matching 里放了，
+    # 读卡片这条路每屏要拼十来个条件，一直漏。
+    def _release_cond(cond):
+        if not cond:
+            return
+        try:
+            method_fast(cond, 2)(cond)
+        except Exception:
+            pass
+
+    orig_find = uia.Element.find
+    orig_find_all = uia.Element.find_all
+
+    def find_fast(self, control_type=None, name=None, automation_id=None,
+                  class_name=None, scope="descendants"):
+        cond = self._cond(control_type, name, automation_id, class_name)
+        out = c_void_p()
+        sc = (uia.SCOPE_DESCENDANTS if scope == "descendants"
+              else uia.SCOPE_CHILDREN)
+        try:
+            uia._check(method_fast(self.ptr, 5, ctypes.c_int, c_void_p,
+                                   ctypes.POINTER(c_void_p))(
+                                       self.ptr, sc, cond,
+                                       ctypes.byref(out)),
+                       "FindFirst")
+            if out:
+                return uia.Element(out, self._auto)
+            return None
+        finally:
+            _release_cond(cond)
+
+    def find_all_fast(self, control_type=None, name=None, automation_id=None,
+                      class_name=None, scope="descendants"):
+        cond = self._cond(control_type, name, automation_id, class_name)
+        sc = (uia.SCOPE_DESCENDANTS if scope == "descendants"
+              else uia.SCOPE_CHILDREN)
+        arr = c_void_p()
+        try:
+            uia._check(method_fast(self.ptr, 6, ctypes.c_int, c_void_p,
+                                   ctypes.POINTER(c_void_p))(
+                                       self.ptr, sc, cond,
+                                       ctypes.byref(arr)),
+                       "FindAll")
+            if not arr:
+                return []
+            try:
+                n = ctypes.c_int(0)
+                uia._check(method_fast(arr, 3, ctypes.POINTER(ctypes.c_int))(
+                    arr, ctypes.byref(n)), "get_Length")
+                items = []
+                get = method_fast(arr, 4, ctypes.c_int,
+                                  ctypes.POINTER(c_void_p))
+                for i in range(n.value):
+                    e = c_void_p()
+                    uia._check(get(arr, i, ctypes.byref(e)),
+                               "GetElement(%d)" % i)
+                    if e:
+                        items.append(uia.Element(e, self._auto))
+                return items
+            finally:
+                method_fast(arr, 2)(arr)
+        finally:
+            _release_cond(cond)
+
+    uia.Element.find = find_fast
+    uia.Element.find_all = find_all_fast
+    log("[提速] UIA：元素析构释放 + 条件用完即放 + 方法指针缓存")
+
+
+def _with_panel_greet_btns(self, out, uia=None, boss_greet=None):
+    """详情面板打开时，只读补入右侧抽屉的宽版「打招呼」按钮并排最前。
+
+    冻结 BossLocator._filter_greet_btns 宽度上限 260px，而详情抽屉里的绿色
+    「打招呼」按钮实测约 285×40，会被尺寸闸滤掉，导致 _greet_in_panel 选到
+    左侧列表窄按钮或直接返回 fail。这里仅在 self._overlay_rect() 非空（面板
+    确实打开）时，扫全窗 Button，挑名称严格等于「打招呼」、位于窗口右半屏、
+    宽 180~420px、高 28~80px、中心在窗口可视区内且不在顶部 120px 头栏的按钮；
+    找不到时原样返回 out；列表页（无面板）不做额外扫描。
+    开关：BOSS_BTNSCAN=0 关闭。
+    """
+    try:
+        if str(os.environ.get("BOSS_BTNSCAN", "1")).strip().lower() in (
+                "0", "off", "false", "no"):
+            return out
+    except Exception:
+        pass
+    try:
+        box = self._overlay_rect()
+    except Exception:
+        box = None
+    if not box:
+        return out
+    try:
+        win = self.window()
+        if win is None:
+            return out
+        try:
+            wr = self.window_rect()
+        except Exception:
+            wr = None
+        if not wr:
+            wr = win.rect
+        wl, wt, wr2, wb = [int(v) for v in wr]
+        sw = sh = None
+        try:
+            from . import win32 as _w32
+            sw, sh = _w32.screen_size()
+            sw, sh = int(sw), int(sh)
+        except Exception:
+            sw = sh = None
+        vis_l = max(wl, 0)
+        vis_t = max(wt, 0)
+        vis_r = min(wr2, sw) if sw else wr2
+        vis_b = min(wb, sh) if sh else wb
+        mid = (wl + wr2) // 2
+        top_bar = max(120, wt + 120)
+        panel = []
+        seen = set()
+        for b in (win.find_all("Button") or []):
+            try:
+                nm = str(getattr(b, "name", "") or "").strip()
+                if nm != "打招呼":
+                    continue
+                r = b.rect
+                x1, y1, x2, y2 = [int(v) for v in r]
+                w_, h_ = x2 - x1, y2 - y1
+                if w_ < 180 or w_ > 420 or h_ < 28 or h_ > 80:
+                    continue
+                cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+                if cx <= mid:
+                    continue
+                if cx < vis_l or cx > vis_r or cy < vis_t or cy > vis_b:
+                    continue
+                if cy < top_bar:
+                    continue
+                key = (x1, y1, x2, y2)
+                if key in seen:
+                    continue
+                seen.add(key)
+                panel.append((y1, x1, b))
+            except Exception:
+                continue
+        if not panel:
+            return out
+        panel.sort(key=lambda t: (t[0], t[1]))
+        front = [t[2] for t in panel]
+        rest = []
+        out_keys = set(seen)
+
+        def _key(b):
+            try:
+                r = b.rect
+                return (int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+            except Exception:
+                return None
+
+        for b in (out or []):
+            k = _key(b)
+            if k is not None:
+                if k in out_keys:
+                    continue
+                out_keys.add(k)
+            rest.append(b)
+        try:
+            STATE["panel_btn"] = int(STATE.get("panel_btn", 0)) + 1
+        except Exception:
+            pass
+        return front + rest
+    except Exception:
+        return out
+
+
+# ---------------------------------------------------------------- 卡片缓存
+def _patch_locator(boss_greet, uia, log):
+    cls = getattr(boss_greet, "BossLocator", None)
+    if cls is None:
+        log("[提速] 找不到 BossLocator，跳过卡片缓存")
+        return
+    if getattr(cls, "_fast_cards", False):
+        return
+    cls._fast_cards = True
+
+    # 列表容器：整窗 FindAll 换成「只扫推荐列表那个 List」
+    orig_card_items = getattr(cls, "card_items", None)
+    if orig_card_items is not None:
+        def card_items_fast(self):
+            box = _fast_list_box(self)
+            if box is not None:
+                items = _box_items(box)
+                if items and _has_big_card(items, boss_greet):
+                    STATE["box_hits"] += 1
+                    return _verify(self, list(items), orig_card_items, boss_greet,
+                                   log, _vis_sig)
+            STATE["box_miss"] += 1
+            self._fast_box_elem = None
+            return orig_card_items(self)
+
+        card_items_fast.__name__ = "card_items"
+        cls.card_items = card_items_fast
+
+    orig_fp = getattr(cls, "list_fingerprint", None)
+    if orig_fp is not None and not getattr(cls, "_fast_fp", False):
+        cls._fast_fp = True
+
+        def list_fingerprint_fast(self):
+            box = _fast_list_box(self)
+            if box is not None:
+                items = _box_items(box)
+                if items and _has_big_card(items, boss_greet):
+                    try:
+                        out = []
+                        for it in items:
+                            r = it.rect
+                            if not boss_greet._rect_visible(r):
+                                continue
+                            if r[2] - r[0] < 400 or r[3] - r[1] < 150:
+                                continue
+                            out.append((int(r[1]), int(r[3])))
+                        out.sort()
+                        STATE["fp_hits"] += 1
+                        return _verify(self, tuple(out), orig_fp, boss_greet, log,
+                                       lambda v, _bg: tuple(v or ()))
+                    except Exception:
+                        pass
+            STATE["fp_miss"] += 1
+            return orig_fp(self)
+
+        list_fingerprint_fast.__name__ = "list_fingerprint"
+        cls.list_fingerprint = list_fingerprint_fast
+
+    orig_snapshot = getattr(cls, "screen_snapshot", None)
+    if orig_snapshot is not None:
+        def screen_snapshot_fast(self):
+            box = _fast_list_box(self)
+            if box is not None:
+                items = _box_items(box)
+                if items and _has_big_card(items, boss_greet):
+                    if len(items) > 16:
+                        # 容器认得出，但这条路（按钮要扫全部已加载卡）仍走整窗原逻辑；
+                        # 容器留着给 card_items / list_fingerprint 用。
+                        STATE["box_big"] += 1
+                        return orig_snapshot(self)
+                    try:
+                        btns = [b for b in box.find_all("Button")
+                                if "打招呼" in (b.name or "")]
+                        btns = self._filter_greet_btns(btns)
+                        cards = self._cards_from_items(items) if items else []
+                        STATE["box_hits"] += 1
+                        return (btns, cards)
+                    except Exception:
+                        pass
+            STATE["box_miss"] += 1
+            self._fast_box_elem = None
+            return orig_snapshot(self)
+
+        screen_snapshot_fast.__name__ = "screen_snapshot"
+        cls.screen_snapshot = screen_snapshot_fast
+
+    orig_greet_buttons = getattr(cls, "greet_buttons", None)
+    if orig_greet_buttons is not None:
+        def greet_buttons_fast(self):
+            box = _fast_list_box(self)
+            if box is not None:
+                items = _box_items(box)
+                if items and _has_big_card(items, boss_greet):
+                    if len(items) > 16:
+                        STATE["box_big"] += 1
+                        return _with_panel_greet_btns(
+                            self, orig_greet_buttons(self), uia, boss_greet)
+                    try:
+                        cands = [b for b in box.find_all("Button")
+                                 if "打招呼" in (b.name or "")]
+                        if cands and len(cands) <= 40:
+                            return _with_panel_greet_btns(
+                                self, self._filter_greet_btns(cands),
+                                uia, boss_greet)
+                    except Exception:
+                        pass
+            return _with_panel_greet_btns(
+                self, orig_greet_buttons(self), uia, boss_greet)
+
+        greet_buttons_fast.__name__ = "greet_buttons"
+        cls.greet_buttons = greet_buttons_fast
+
+
+    orig_from_items = getattr(cls, "_cards_from_items", None)
+    if orig_from_items is not None:
+        def _cards_from_items_fast(self, items):
+            out = orig_from_items(self, items)
+            # 这份矩形就是 list_fingerprint() 的口径：可见 + 够大
+            fp = []
+            for it in items or ():
+                try:
+                    r = it.rect
+                except Exception:
+                    continue
+                if not boss_greet._rect_visible(r):
+                    continue
+                if r[2] - r[0] < 400 or r[3] - r[1] < 150:
+                    continue
+                fp.append((int(r[1]), int(r[3])))
+            fp.sort()
+            self._last_card_fp = tuple(fp)
+            self._last_card_fp_at = time.time()
+            _dump_cards(out)
+            return out
+
+        _cards_from_items_fast.__name__ = "_cards_from_items"
+        cls._cards_from_items = _cards_from_items_fast
+
+    # 卡片文本**不做**跨屏缓存：Chromium 的虚拟列表会回收 ListItem，
+    # automation_id 留在节点上、内容换了人 —— 拿旧文字判新卡就是打错人。
+    # 原版 `_drop_read_cache()` 每滚一屏清一次，口径一样，别绕过去。
+
+
+# ---------------------------------------------------------------- 白屏检测
+def _patch_blank(boss_greet, log):
+    """白屏检测的文本复扫改成复用手里的「刚读成功」凭证。
+
+    `_blank_guard` 本来就有这条捷径（TREE_PROOF_TTL=20 秒），但活着的 pyc 里
+    只有 `_greet_approved` 会写 `_tree_proof_at` —— 纯扫列表的批次一次都不写，
+    于是每 25 秒还要整树 FindAll(Text) 一遍。跑批诊断 090330-e76e 里
+    看门狗·白屏 112 次合计 82 秒，全是这一遍。
+    """
+    cls = getattr(boss_greet, "GreetRunner", None)
+    if cls is None:
+        return
+    orig = getattr(cls, "_blank_guard", None)
+    if orig is None or getattr(cls, "_fast_blank", False):
+        return
+    cls._fast_blank = True
+
+    def _blank_guard_fast(self):
+        try:
+            loc = getattr(self, "loc", None)
+            at = float(getattr(loc, "_last_card_fp_at", 0) or 0)
+            ttl = float(getattr(boss_greet, "TREE_PROOF_TTL", 20) or 20)
+            if at and time.time() - at <= ttl:
+                self._tree_proof_at = at
+                STATE["proof_reused"] += 1
+        except Exception:
+            pass
+        return orig(self)
+
+    _blank_guard_fast.__name__ = "_blank_guard"
+    cls._blank_guard = _blank_guard_fast
+
+
+# ---------------------------------------------------------------- 滚屏
+def _patch_scroll(boss_greet, log):
+    cls = getattr(boss_greet, "GreetRunner", None)
+    if cls is None:
+        log("[提速] 找不到 GreetRunner，跳过滚屏优化")
+        return
+    if getattr(cls, "_fast_scroll", False):
+        return
+    cls._fast_scroll = True
+
+    orig = getattr(cls, "_scroll_cards_raw", None)
+    if orig is None:
+        log("[提速] 找不到 _scroll_cards_raw，跳过滚屏优化")
+        return
+
+    def _scroll_cards_raw_fast(self, before=None, post=None, anchors=None):
+        loc = getattr(self, "loc", None)
+        used = False
+        if before is None and not anchors and loc is not None:
+            fp = getattr(loc, "_last_card_fp", None)
+            at = float(getattr(loc, "_last_card_fp_at", 0) or 0)
+            # 空指纹不当基线：那一屏压根没卡片（加载中/弹层压着），
+            # 拿 () 去比会把「滚没滚」永远判成没滚，白白多按三次 PageDown。
+            if fp and time.time() - at <= 8.0:
+                before = fp
+                items = getattr(loc, "_screen_items", None) or []
+                an = []
+                for el in items:
+                    try:
+                        r = el.rect
+                    except Exception:
+                        continue
+                    if not boss_greet._rect_visible(r):
+                        continue
+                    if r[2] - r[0] < 400 or r[3] - r[1] < 150:
+                        continue
+                    an.append((el, int(r[1]), int(r[3])))
+                    if len(an) >= 3:
+                        break
+                if an:
+                    anchors = tuple(an)
+                used = True
+        STATE["scroll_total"] += 1
+        if used:
+            STATE["scroll_cached"] += 1
+        ok = orig(self, before, post, anchors)
+        if ok and loc is not None:
+            try:
+                loc._last_card_fp = None
+                loc._last_card_fp_at = 0.0
+            except Exception:
+                pass
+        return ok
+
+    _scroll_cards_raw_fast.__name__ = "_scroll_cards_raw"
+    cls._scroll_cards_raw = _scroll_cards_raw_fast
+
+    # 重建/重载列表后矩形全变，缓存作废，必须下次重新读
+    for name in ("_rebuild_list", "_reload_list_page"):
+        fn = getattr(cls, name, None)
+        if fn is None:
+            continue
+
+        def make(fn_orig):
+            def wrapped(self, *a, **k):
+                res = fn_orig(self, *a, **k)
+                try:
+                    if getattr(self, "loc", None) is not None:
+                        self.loc._last_card_fp = None
+                        self.loc._last_card_fp_at = 0.0
+                        self.loc._fast_box_elem = None
+                except Exception:
+                    pass
+                return res
+            return wrapped
+
+        w = make(fn)
+        w.__name__ = name
+        setattr(cls, name, w)

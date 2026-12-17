@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.61",
- "build": 202612171400,
- "patch_stamp": "121273e7",
- "patches": 154,
- "created_at": "2026-12-17 14:00:32",
+ "version": "2.16.63",
+ "build": 202612180150,
+ "patch_stamp": "fbeba202",
+ "patches": 155,
+ "created_at": "2026-12-18 01:49:33",
  "host": "Win10-2026JPCXK",
- "notes": "2.16.61 检查通过后发布：包含 2.16.60 全部内容（搜索页卡死修复 + 停止与阈值设置 124 项 / 永不停模式 / 数据视角 / 动态阈值补丁，154 补丁）。与 2.16.60 代码内容一致，仅版本号与发布说明更新。",
+ "notes": "2.16.63：在 2.16.62 基础上合入速度与识别准确率增强（健康采样 p50 触发重建、回执生产方读回校验与耗时、uid 过期单账号容忍与开批短重试、界面词/卡片首字段过滤、零放行抽样结构化与 UNREAD 哨兵、诊断包 metrics-summary.json、批次新旧口径对照、gap=0 不节流）；含 nowpage 运行状态独立页，155 补丁。",
  "files": [
   {
    "path": "boot.pyw",
@@ -47,9 +47,9 @@
   },
   {
    "path": "rpa_replica/acctscope.py",
-   "sha256": "4cea11d93e2aaef10068c36426d3ab31606120431402f905a9b9bd26236d125f",
-   "size": 68208,
-   "mtime": 1797358730
+   "sha256": "27cae5939f30189e1a661eb97e7fe3935e8b51b7b6fe2c024fdc12f003f0998d",
+   "size": 69549,
+   "mtime": 1797528250
   },
   {
    "path": "rpa_replica/ageanchor.py",
@@ -101,9 +101,9 @@
   },
   {
    "path": "rpa_replica/batchship.py",
-   "sha256": "87d2ad621372520a5ae536cc0c5faec6f41ab110d920c6ac368dd77cdb8c0280",
-   "size": 23575,
-   "mtime": 1797128298
+   "sha256": "9957eb207338a74ec8e392edb7c304dfe0bd9cb7c7be153849d4f127d439f5f0",
+   "size": 24925,
+   "mtime": 1797529635
   },
   {
    "path": "rpa_replica/bigbatch.py",
@@ -113,9 +113,9 @@
   },
   {
    "path": "rpa_replica/bootstrap.py",
-   "sha256": "8e9896a9557d0875654da550ff022fc1ad52010d4f1d57584f06c6cf7515902e",
-   "size": 163539,
-   "mtime": 1797455945
+   "sha256": "7f7202f5981eac4e3747523cb37040ee95267025b70471bb457fbd56a36d0ebb",
+   "size": 163934,
+   "mtime": 1797514669
   },
   {
    "path": "rpa_replica/brandicon.py",
@@ -461,9 +461,9 @@
   },
   {
    "path": "rpa_replica/logship.py",
-   "sha256": "2ccd69006776222a732b7dba96b7d3dd5f5d138db572dbe456aa391588c17d84",
-   "size": 41407,
-   "mtime": 1797312002
+   "sha256": "a6f2f7cd97ed80b91e8260962f7da9d6e270bb979754140cc5498b31f9b2150b",
+   "size": 50905,
+   "mtime": 1797528524
   },
   {
    "path": "rpa_replica/longrun.py",
@@ -503,9 +503,9 @@
   },
   {
    "path": "rpa_replica/nameguard.py",
-   "sha256": "310b04d474cd49611cd0ceab6e25d2b1e96b25c93f3590d2db21e22ab2a89515",
-   "size": 5124,
-   "mtime": 1795443369
+   "sha256": "395793d40af5c1345553a66e7faa3e058eafe69544dd095408fcbb74a9efb61f",
+   "size": 6798,
+   "mtime": 1797528214
   },
   {
    "path": "rpa_replica/navback.py",
@@ -560,6 +560,12 @@
    "sha256": "bd5ffa4ec55ef45aac952cfd20679c6229370b5e3f61d9b64d3d860aa67bd9ba",
    "size": 2363,
    "mtime": 1795351167
+  },
+  {
+   "path": "rpa_replica/nowpage.py",
+   "sha256": "584041889a24fb07d4f99d34283582ca2c2f6dd9bc10c7651d51777b415f259e",
+   "size": 13598,
+   "mtime": 1797514795
   },
   {
    "path": "rpa_replica/occlcolor.py",
@@ -659,9 +665,9 @@
   },
   {
    "path": "rpa_replica/postguard.py",
-   "sha256": "3f7d779bcae005afc5a398af415c0adecea74bd59d114707f2822c92a1f719a2",
-   "size": 115548,
-   "mtime": 1797470827
+   "sha256": "d27a1edda7f31d5cdfebea491d5820df4aa11a38426af06454292f0b45a634d1",
+   "size": 119821,
+   "mtime": 1797528321
   },
   {
    "path": "rpa_replica/postpick.py",
@@ -911,9 +917,9 @@
   },
   {
    "path": "rpa_replica/stopctl.py",
-   "sha256": "377fb426e7cd084a48657056b0970c28f10f9e991d963e711cb2c2ea1e3a8553",
-   "size": 139456,
-   "mtime": 1797456916
+   "sha256": "624d217bc2b241be72b4307b8129bfc0273d7ea477f9420029b28b71d3b63e0d",
+   "size": 149825,
+   "mtime": 1797525760
   },
   {
    "path": "rpa_replica/stoplock.py",
@@ -959,9 +965,9 @@
   },
   {
    "path": "rpa_replica/tuning.py",
-   "sha256": "43970500f27ac8882f4b42075ad04cb53f188b36fa1d89605ea330968596ee31",
-   "size": 19016,
-   "mtime": 1795585237
+   "sha256": "08bc3469775fc7605bb2170a7347c55e88e47a7900c925a0d74143937ed8f09a",
+   "size": 25536,
+   "mtime": 1797528279
   },
   {
    "path": "rpa_replica/uia.py",
@@ -1025,9 +1031,9 @@
   },
   {
    "path": "rpa_replica/verifyproof.py",
-   "sha256": "e737ce6dc0c8cb77c63a4720ee5fc7763fa404d5623a22ead658d05e6c757104",
-   "size": 4638,
-   "mtime": 1797131036
+   "sha256": "b40fe8c6a4db2766e07dcb892003504f54add4e3eedf7961597b8b3b5ce28296",
+   "size": 12669,
+   "mtime": 1797529187
   },
   {
    "path": "rpa_replica/w32u.py",
@@ -1043,9 +1049,9 @@
   },
   {
    "path": "rpa_replica/whoami.py",
-   "sha256": "0db02c8bcef3671f24685428911e4a2d243b567317a937d2ebfa075b4b3eac9a",
-   "size": 64056,
-   "mtime": 1797453092
+   "sha256": "8e53d959e64f259722810f524081559ef53cb8f88e8d05226b26a34c0b6df51f",
+   "size": 64625,
+   "mtime": 1797528220
   },
   {
    "path": "rpa_replica/winbig.py",
@@ -1205,9 +1211,9 @@
   },
   {
    "path": "使用说明.txt",
-   "sha256": "4b2f20ad49bb76a2b51ea6892ec8b17e024f0569404ee38123c365550a9d5bcd",
-   "size": 423338,
-   "mtime": 1797456707
+   "sha256": "95f5d7c218c14200198fb0fc937b0d88683b71cd01146cf8eeb17db0d0e52a81",
+   "size": 424691,
+   "mtime": 1797525802
   },
   {
    "path": "修复记录-20261103-01-年龄滑轨放到勾选之后拖.md",
@@ -1943,7 +1949,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612171400,
+ "min_build": 202612180150,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1956,7 +1962,14 @@
   "https://testingcf.jsdelivr.net/gh/hujitian/boss-update-mirror@main/update",
   "https://raw.githack.com/hujitian/boss-update-mirror/main/update"
  ],
- "expires": "2027-03-17",
- "sig_ed": "686a7b1966ec7d7556e67f285b60bdcb965e72d6c01d640af092010d2d9f69377bd6b6e7cb7987427d6b9416f31d2eec945fb8e3f71c49b46ab5fca263ea7d0f",
- "sig": "980521258201f9cc452b9791d4cd1578d2904ab68d3d5a611af2219d0b217e5b"
+ "expires": "2027-03-18",
+ "installer": {
+  "path": "setup/BOSS-Setup-v2.16.63.exe",
+  "sha256": "cc4fa5b45ddf4471686eee690563481e3ab299c0319d54fb7ecd6747274443eb",
+  "size": 55947904,
+  "version": "2.16.63",
+  "build": 202612180150
+ },
+ "sig_ed": "0d8c732658deb0977936cfc0083feb4383180f6fc72dced33df70d7b0da85284b765e065355e27399d16a27676eba5e945fe5b48ff6520865d765bf013c7300e",
+ "sig": "05364a6070fa11bcd859b6a907d9fc3bc2902497f481ff40bb70f3a049b4531d"
 }

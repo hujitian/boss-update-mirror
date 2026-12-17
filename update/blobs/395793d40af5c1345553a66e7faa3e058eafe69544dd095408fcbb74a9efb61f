@@ -1,0 +1,153 @@
+# -*- coding: utf-8 -*-
+"""nameguard.py —— 卡片的「人名」判定收紧（2026-11-23 23:0x）。
+
+现场问题
+--------
+23:xx 之前的跑批日志里，跳过名单长这样：
+
+    岗位 失效分析…：跳过 10 人（chirs、严然、叶梦辉、陆光宇、赵森、
+    **热搜牛人推荐**、覃嘉桥、周鸿文、段顺豪、**深圳**）
+
+「热搜牛人推荐」「深圳」「东莞」「电子信息类」都被当成了人名。根因是
+字节码里的名字判定只有两条：
+
+    _NAME_RE  = ^[一-龥·]{2,6}$          # 2~6 个汉字都算名字
+    _NOT_NAME = {推荐, 牛人, 本科, 不限, 城市…}   # 只做「整串完全相等」
+
+所以：
+
+    「深圳」          2 个汉字      → 通过
+    「东莞」          2 个汉字      → 通过
+    「电子信息类」      5 个汉字      → 通过
+    「热搜牛人推荐」     6 个汉字      → 通过（≠「推荐」，也不是≠「牛人」）
+
+后果分两档：
+
+* 极速档：只是名字难看、账本里多几行垃圾；
+* 详情页右切档（kw_verify / resume）：**名字就是点卡片的定位键**
+  （`card_item_for(名字)`），「深圳」这种城市词每张卡片上都有，
+  很容易定位到错的那张 —— 轻则白判一次，重则点到已经打过招呼的人身上。
+
+怎么修
+------
+只收不改：包一层 `boss_greet._looks_like_name`（`_name_from_cells._pick` 和
+`BossLocator.card_name_for` 都是 LOAD_GLOBAL 调它，包模块级函数就全覆盖），
+在原来的正则之上再挡三类：
+
+1. 城市名（精确相等）；
+2. 明显不是人名的后缀：推荐 / 类 / 专业 / 学历 / 经验 / 工程师 / 经理 …
+3. 明显的推荐位前缀：热搜 / 为你 / 猜你。
+
+**不放松**：拉丁字母昵称（chirs 这种）本来就过不了原正则，这次也不放开 ——
+宁可少判一个，也不要拿别的控件当人点。
+
+这个补丁只影响「这是不是人名」的判断，不动关键词、不动阈值、不动判定逻辑。
+命中被挡掉的名字会写一行 debug 日志，方便回头核对有没有误杀。
+"""
+import logging
+
+JUNK_EXACT = frozenset((
+    # 常见城市（BOSS 卡片上「城市」那一行经常和名字同一排）
+    "深圳", "东莞", "广州", "惠州", "佛山", "中山", "珠海", "汕头", "揭阳",
+    "北京", "上海", "天津", "重庆", "杭州", "苏州", "南京", "无锡", "常州",
+    "宁波", "温州", "嘉兴", "合肥", "青岛", "济南", "烟台", "厦门", "福州",
+    "泉州", "南昌", "武汉", "长沙", "郑州", "成都", "西安", "昆明", "贵阳",
+    "南宁", "海口", "兰州", "太原", "石家庄", "沈阳", "大连", "长春",
+    "哈尔滨", "呼和浩特", "乌鲁木齐", "拉萨", "西宁", "银川", "香港", "澳门",
+    "台北", "全国", "其他", "外地", "本地",
+    # 2026-12-18：在线简历校准界面的按钮/标签词混进过人名字段（实测「输出报告」）
+    "输出报告", "导出报告", "报告", "复制", "已复制", "收藏", "举报", "分享",
+    "打印", "展开", "收起", "查看详情", "在线简历", "附件简历", "继续沟通",
+    "已打招呼", "换个招呼语", "打招呼", "推荐牛人", "热搜牛人", "筛选",
+    "搜索", "刷新", "加载中", "没有更多", "返回", "关闭", "确定", "取消",
+))
+
+JUNK_SUFFIX = (
+    "推荐", "牛人", "类", "专业", "学历", "经验", "院校", "行业", "岗位",
+    "职位", "城市", "地区", "薪资", "要求", "证书", "方向", "工程师",
+    "经理", "主管", "专员", "助理", "顾问", "技师", "文员", "老师",
+    "活跃", "在线", "简历",
+    # 2026-12-18：界面动作/面板词，不是人名
+    "报告", "记录", "详情", "数据", "统计", "设置", "筛选", "搜索", "刷新",
+    "下载", "导出", "复制", "收藏", "举报", "分享", "打印", "展开", "收起",
+)
+
+JUNK_PREFIX = ("热搜", "为你", "猜你", "推荐", "精选", "附近",
+               "输出", "导出", "复制", "收藏", "举报", "分享", "打印",
+               "展开", "收起")
+
+
+def junk_reason(text):
+    """不是人名的原因；是人名返回空串。"""
+    s = (text or "").strip()
+    if not s:
+        return "空"
+    if s in JUNK_EXACT:
+        return "城市/通用词/界面词"
+    for suf in JUNK_SUFFIX:
+        if s.endswith(suf):
+            return "后缀「%s」" % suf
+    for pre in JUNK_PREFIX:
+        if s.startswith(pre):
+            return "前缀「%s」" % pre
+    return ""
+
+
+def card_name_reason(card, name):
+    """结构化校验：卡片原文首字段必须就是这个 name（返回空串=通过）。
+
+    现场「输出报告」不是人名，却混进过 `seen`，在线简历校准去点它的按钮当然
+    点不到（`_relocate_card` 按名字找按钮）。只做只读校验，不改变任何人名判定。
+    """
+    s = str(card or "").strip()
+    n = str(name or "").strip()
+    if not s or not n:
+        return "卡片或名字为空"
+    head = s.split("|", 1)[0].split("｜", 1)[0].strip()
+    if head == n:
+        return ""
+    nh = head.replace(" ", "").replace("\u3000", "")
+    nn = n.replace(" ", "").replace("\u3000", "")
+    if nh and nh == nn:
+        return ""
+    return "卡片首字段「%s」≠ 名字「%s」" % (head[:20], n[:20])
+
+
+def install(log=print):
+    """包 boss_greet._looks_like_name。返回 True = 这次真的装上了。"""
+    try:
+        from . import boss_greet
+    except Exception as exc:
+        log("[名字加固] 装不上（不影响跑批）：%s" % exc)
+        return False
+    orig = getattr(boss_greet, "_looks_like_name", None)
+    if orig is None:
+        log("[名字加固] 找不到 _looks_like_name（版本对不上？）")
+        return False
+    if getattr(orig, "_nameguard", False):
+        return False
+
+    glog = getattr(boss_greet, "log", None) or logging.getLogger("nameguard")
+    blocked = {"n": 0}
+
+    def _looks_like_name_guard(text, *a, **k):
+        if not orig(text, *a, **k):
+            return False
+        why = junk_reason(text)
+        if not why:
+            return True
+        blocked["n"] += 1
+        if blocked["n"] <= 30:
+            try:
+                glog.info("[名字加固] 不当人名：「%s」（%s）", (text or "").strip(), why)
+            except Exception:
+                pass
+        return False
+
+    _looks_like_name_guard.__name__ = "_looks_like_name"
+    _looks_like_name_guard.__doc__ = getattr(orig, "__doc__", None)
+    _looks_like_name_guard._nameguard = True
+    boss_greet._looks_like_name = _looks_like_name_guard
+    log("[名字加固] 已装：城市名/职业词/推荐位不再当人名"
+        "（详情页右切档的名字定位键就靠这个）")
+    return True

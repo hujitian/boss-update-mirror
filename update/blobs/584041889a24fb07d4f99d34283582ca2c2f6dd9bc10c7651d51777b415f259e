@@ -1,0 +1,373 @@
+# -*- coding: utf-8 -*-
+"""nowpage.py —— 把「现在正在干什么」从主窗口底部搬到独立页签（2026-12-17）。
+
+用户原话：「下面这个在干什么单独放里面的一个界面，这一页专门给筛选条件，
+要不然看都看不来，就那么一点位置」。
+
+冻结主窗口把「现在正在干什么」面板和「接着上次继续」续跑条都
+`pack(side='bottom')` 在主内容区底部，任何页面（包括岗位设置 › ② 筛选条件）
+都会被它们占掉一百多像素。冻结 pyc 不能改，但 `BossGreetApp._sync_nav` 是
+现成的可包装点：在左侧导航重建之前，给主 Notebook 追加一个「运行状态」页签，
+把冻结代码读写的那些控件属性（lbl_now / tree_recent / lbl_recent_empty /
+btn_now / frm_now_body / btn_resume / lbl_resume）重定向到新页签里的同名控件，
+旧底部两块 `pack_forget()` 收起。
+
+冻结的 `_live_sync`、`_recent_empty`、`_refresh_resume_hint`、`resume_batch`、
+`_run_batch`、startfb 都是通过 `self.<属性>` 或 `getattr(self, '<属性>')` 取控件，
+所以重定向后它们照常驱动新页签，不改判定、词表、阈值、次数、点击节奏。
+新页签不放进 `_adv_tabs`：简单模式（默认只有首页）下也能从左侧导航直接看到，
+不会把原来的状态入口弄丢；高级模式照常显示。
+
+回滚：删 `bootstrap.PATCHES` 里的 `"nowpage"`，或 `BOSS_NOWPAGE=0`。
+"""
+import sys
+import tkinter as tk
+from tkinter import ttk
+
+FONT = "Microsoft YaHei UI"
+MARK = "[nowpage]"
+TAB_TEXT = "  运行状态  "
+# 与 uikit.tune_nav 的深色侧栏配色保持一致；图标用 MDL2 的 StatusCircle。
+NAV_BG = "#0d151e"
+NAV_HOVER = "#13202b"
+NAV_ICON = "#7f8fa1"
+NAV_ACTIVE = "#16263d"
+NAV_ACTIVE_ICON = "#9bb6ff"
+NAV_ICON_GLYPH = "\ue7ba"
+
+# 与冻结 _build 里的列定义保持一致（列 id / 表头 / 宽 / 最小宽 / 对齐）。
+_COLS = (
+    ("t", "时间", 62, 52, "center"),
+    ("who", "谁", 118, 80, "w"),
+    ("ok", "结论", 56, 44, "center"),
+    ("why", "为什么", 470, 180, "w"),
+    ("stage", "怎么判", 62, 52, "center"),
+)
+
+
+def _color(app, key, fallback):
+    try:
+        return app._c(key, fallback)
+    except Exception:
+        return fallback
+
+
+def _scale(app):
+    try:
+        return max(1.0, float(getattr(app, "scale", 1.0) or 1.0))
+    except Exception:
+        return 1.0
+
+
+def _make_page(app, log=print):
+    """在 nb 末尾建「运行状态」页，返回 (page, widgets dict)。"""
+    nb = getattr(app, "nb", None)
+    if nb is None:
+        raise RuntimeError("主 Notebook 还没建好")
+    k = _scale(app)
+
+    page = ttk.Frame(nb)
+    outer = ttk.Frame(page)
+    outer.pack(fill="both", expand=True, padx=18, pady=(14, 12))
+
+    # 页头：一行标题 + 一句短说明，不堆解释文字。
+    head = ttk.Frame(outer)
+    head.pack(fill="x", pady=(0, 10))
+    ttk.Label(head, text="运行状态", font=(FONT, 16, "bold"),
+              foreground=_color(app, "ink", "#101820")).pack(side="left")
+    ttk.Label(head, text="当前进度 · 最近判定 · 断点续跑", style="Muted.TLabel"
+              ).pack(side="left", padx=(12, 0), pady=(5, 0))
+
+    # 续跑条先钉底，上面留给状态/判定表。
+    resume = ttk.Frame(outer)
+    resume.pack(side="bottom", fill="x", pady=(10, 0))
+    lbl_resume = ttk.Label(resume, text="", anchor="w",
+                           foreground=_color(app, "muted", "#555555"))
+    lbl_resume.pack(side="left", fill="x", expand=True)
+    btn_resume = ttk.Button(resume, text="接着上次继续", width=14,
+                            command=getattr(app, "resume_batch", None),
+                            state="disabled", style="Accent.TButton")
+    btn_resume.pack(side="right", padx=(10, 0))
+
+    now = ttk.LabelFrame(outer, text=" 现在正在干什么 ")
+    now.pack(side="top", fill="both", expand=True)
+
+    now_head = ttk.Frame(now)
+    now_head.pack(fill="x", padx=10, pady=(8, 4))
+    lbl_now = ttk.Label(
+        now_head,
+        text="还没开始。点「开始打招呼」以后，这一行会一步一步往下走。",
+        anchor="w", justify="left",
+        foreground=_color(app, "accent", "#1a4b8c"),
+        font=(FONT, 11, "bold"),
+    )
+    lbl_now.pack(side="left", fill="x", expand=True)
+    btn_now = ttk.Button(
+        now_head, text="▸ 明细", width=8, style="Ghost.TButton",
+        cursor="hand2", command=getattr(app, "_toggle_now", None),
+    )
+    btn_now.pack(side="right", padx=(8, 0))
+
+    body = ttk.Frame(now)
+    body.pack(fill="both", expand=True, padx=(10, 6), pady=(0, 10))
+
+    tree = ttk.Treeview(
+        body, columns=tuple(c[0] for c in _COLS), show="headings",
+        height=6, selectmode="none",
+    )
+    for cid, txt, w, mn, anc in _COLS:
+        tree.heading(cid, text=txt)
+        tree.column(cid, width=int(w * k), minwidth=int(mn * k),
+                    anchor=anc, stretch=(cid == "why"))
+    tree.tag_configure("yes", foreground=_color(app, "ok", "#0a7a2f"))
+    tree.tag_configure("no", foreground=_color(app, "dim", "#8a8a8a"))
+    sb = ttk.Scrollbar(body, orient="vertical", command=tree.yview)
+    tree.configure(yscrollcommand=sb.set)
+    tree.pack(side="left", fill="both", expand=True, padx=(0, 0), pady=(0, 0))
+    sb.pack(side="right", fill="y", padx=(4, 0), pady=(0, 0))
+
+    lbl_empty = ttk.Label(
+        body,
+        text="还没有判定记录。跑起来以后，判过的人会一行一行出现在这里。",
+        style="Hint.TLabel", anchor="center",
+    )
+
+    return page, {
+        "lbl_now": lbl_now,
+        "btn_now": btn_now,
+        "frm_now_body": body,
+        "tree_recent": tree,
+        "lbl_recent_empty": lbl_empty,
+        "lbl_resume": lbl_resume,
+        "btn_resume": btn_resume,
+        "frm_now": now,
+        "resume_bar": resume,
+    }
+
+
+def _ensure_page(app, log=print):
+    """幂等：首次拿到完整主窗口后建页并重定向属性。"""
+    if getattr(app, "_nowpage_done", False):
+        return False
+    nb = getattr(app, "nb", None)
+    # _apply_adv_mode 在 _build 中途也会调 _sync_nav；那时底部两块还没建，
+    # 等 _build_nav_rail 最后一次调 _sync_nav 再搬。
+    if nb is None or getattr(app, "frm_now", None) is None \
+            or getattr(app, "resume_bar", None) is None:
+        return False
+
+    page, w = _make_page(app, log=log)
+    nb.add(page, text=TAB_TEXT)
+
+    old_now = getattr(app, "frm_now", None)
+    old_resume = getattr(app, "resume_bar", None)
+    for old in (old_now, old_resume):
+        try:
+            old.pack_forget()
+        except Exception:
+            pass
+
+    app.lbl_now = w["lbl_now"]
+    app.btn_now = w["btn_now"]
+    app.frm_now_body = w["frm_now_body"]
+    app.tree_recent = w["tree_recent"]
+    app.lbl_recent_empty = w["lbl_recent_empty"]
+    app.lbl_resume = w["lbl_resume"]
+    app.btn_resume = w["btn_resume"]
+    app.frm_now = w["frm_now"]
+    app.resume_bar = w["resume_bar"]
+    app._nowpage_tab = page
+    app._nowpage_done = True
+
+    # 冻结的刷新函数有文字/行签名缓存：换控件后必须清掉，否则第一次不落字。
+    app._now_text = None
+    app._recent_sig = None
+    app._resume_hint_ts = 0.0
+
+    # 独立页默认把判定表展开；冻结 _now_open 会 pack(fill='x')，这里用
+    # 包装后的 _now_open 把明细区撑满整页。
+    try:
+        app._now_open(True)
+    except Exception:
+        try:
+            w["frm_now_body"].pack(fill="both", expand=True,
+                                   padx=(10, 6), pady=(0, 10))
+        except Exception:
+            pass
+    try:
+        app._live_sync()
+    except Exception as exc:
+        try:
+            log("%s 首次刷新状态行失败（不影响跑批）：%s" % (MARK, exc))
+        except Exception:
+            pass
+    try:
+        app._refresh_resume_hint(True)
+    except Exception:
+        pass
+    return True
+
+
+def _decorate_nav_row(app):
+    """给「运行状态」导航行补一颗图标，避免文字比别的行靠左一截。"""
+    page = getattr(app, "_nowpage_tab", None)
+    rows = getattr(app, "nava_rows", None) or {}
+    try:
+        row = rows.get(page)
+    except Exception:
+        row = None
+    if row is None:
+        return
+    try:
+        if not row.winfo_exists():
+            return
+        kids = list(row.winfo_children())
+    except Exception:
+        return
+    if any(getattr(w, "_nowpage_icon", False) for w in kids):
+        return
+    text_lbl = None
+    for w in kids:
+        try:
+            if w.winfo_class() == "Label" and "运行状态" in str(w.cget("text")):
+                text_lbl = w
+                break
+        except Exception:
+            continue
+    if text_lbl is None:
+        return
+    try:
+        active = str(app.nb.select()) == str(page)
+    except Exception:
+        active = False
+    bg = NAV_ACTIVE if active else NAV_BG
+    fg = NAV_ACTIVE_ICON if active else NAV_ICON
+    try:
+        icon = tk.Label(row, text=NAV_ICON_GLYPH, anchor="center", width=2,
+                        bd=0, highlightthickness=0, background=bg,
+                        foreground=fg, font=("Segoe MDL2 Assets", 13),
+                        cursor="hand2")
+        icon._nowpage_icon = True
+        icon.pack(side="left", fill="y", before=text_lbl)
+    except Exception:
+        return
+    try:
+        cb = getattr(app, "_nav_click", None)
+        if callable(cb):
+            icon.bind("<Button-1>", lambda _e, t=page: cb(t))
+        else:
+            icon.bind("<Button-1>", lambda _e, t=page: app.nb.select(t))
+    except Exception:
+        pass
+    if not active:
+        parts = tuple(row.winfo_children())
+
+        def _enter(_e=None, ws=parts):
+            for x in ws:
+                try:
+                    x.configure(background=NAV_HOVER)
+                except Exception:
+                    pass
+
+        def _leave(_e=None, ws=parts):
+            for x in ws:
+                try:
+                    x.configure(background=NAV_BG)
+                except Exception:
+                    pass
+
+        for w in parts:
+            try:
+                w.bind("<Enter>", _enter)
+                w.bind("<Leave>", _leave)
+            except Exception:
+                pass
+
+
+def _patch_class(cls, log=print):
+    """包 _sync_nav（先建页再让原函数画导航）和 _now_open（明细区撑满）。"""
+    base_sync = getattr(cls, "_sync_nav", None)
+    if callable(base_sync) and not getattr(cls, "_nowpage_nav", False):
+        def sync_nav(self, *a, **k):
+            try:
+                _ensure_page(self, log=log)
+            except Exception as exc:
+                try:
+                    log("%s 挂运行状态页失败（不影响主程序）：%s" % (MARK, exc))
+                except Exception:
+                    pass
+            out = base_sync(self, *a, **k)
+            try:
+                _decorate_nav_row(self)
+            except Exception:
+                pass
+            return out
+
+        sync_nav.__name__ = getattr(base_sync, "__name__", "_sync_nav")
+        sync_nav.__doc__ = getattr(base_sync, "__doc__", None)
+        sync_nav._nowpage_sync = True
+        cls._sync_nav = sync_nav
+        cls._nowpage_nav = True
+
+    base_open = getattr(cls, "_now_open", None)
+    if callable(base_open) and not getattr(cls, "_nowpage_nowopen", False):
+        def now_open(self, on):
+            if getattr(self, "_nowpage_tab", None) is None:
+                return base_open(self, on)
+            try:
+                self.var_now_open.set(bool(on))
+            except Exception:
+                pass
+            body = getattr(self, "frm_now_body", None)
+            btn = getattr(self, "btn_now", None)
+            try:
+                if on:
+                    body.pack(fill="both", expand=True,
+                              padx=(10, 6), pady=(0, 10))
+                else:
+                    body.pack_forget()
+            except Exception:
+                pass
+            try:
+                btn.configure(text="▾ 收起" if on else "▸ 明细")
+            except Exception:
+                pass
+
+        now_open.__name__ = getattr(base_open, "__name__", "_now_open")
+        now_open.__doc__ = getattr(base_open, "__doc__", None)
+        now_open._nowpage_open = True
+        cls._now_open = now_open
+        cls._nowpage_nowopen = True
+    return bool(getattr(cls, "_nowpage_nav", False))
+
+
+def install(log=print):
+    import os
+    if os.environ.get("BOSS_NOWPAGE", "1").strip().lower() in ("0", "false", "off", "no"):
+        log("%s BOSS_NOWPAGE=0，不搬「现在正在干什么」" % MARK)
+        return False
+    from rpa_replica import ui_theme
+
+    if getattr(ui_theme, "_nowpage_wrapped", False):
+        return False
+    orig = ui_theme.apply
+
+    def apply2(root, scale=1.0, *a, **k):
+        out = orig(root, scale, *a, **k)
+        try:
+            mod = sys.modules.get("__main__")
+            cls = getattr(mod, "BossGreetApp", None) if mod is not None else None
+            if cls is not None and _patch_class(cls, log=log):
+                log("%s 已挂：左侧导航新增「运行状态」页（现在正在干什么 + 最近判定 + 接着上次继续）" % MARK)
+        except Exception as exc:
+            try:
+                log("%s 挂载失败（不影响主程序）：%s" % (MARK, exc))
+            except Exception:
+                pass
+        return out
+
+    apply2.__name__ = getattr(orig, "__name__", "apply")
+    apply2.__doc__ = getattr(orig, "__doc__", None)
+    ui_theme.apply = apply2
+    ui_theme._nowpage_wrapped = True
+    return True

@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.60",
- "build": 202612171312,
+ "version": "2.16.61",
+ "build": 202612171400,
  "patch_stamp": "121273e7",
  "patches": 154,
- "created_at": "2026-12-17 13:12:42",
+ "created_at": "2026-12-17 14:00:32",
  "host": "Win10-2026JPCXK",
- "notes": "2.16.60 搜索页卡死修复：_rebuild_list/_refresh_reco_tab 在非推荐页先点回「推荐」再执行；navback/navmatch/postguard/navwait/navscan 不再把搜索页误判成推荐列表；包含当前工作区 154 补丁（winfront/displayinfo/acctlive 等已就绪改动）。",
+ "notes": "2.16.61 检查通过后发布：包含 2.16.60 全部内容（搜索页卡死修复 + 停止与阈值设置 124 项 / 永不停模式 / 数据视角 / 动态阈值补丁，154 补丁）。与 2.16.60 代码内容一致，仅版本号与发布说明更新。",
  "files": [
   {
    "path": "boot.pyw",
@@ -1943,7 +1943,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612171312,
+ "min_build": 202612171400,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1957,6 +1957,6 @@
   "https://raw.githack.com/hujitian/boss-update-mirror/main/update"
  ],
  "expires": "2027-03-17",
- "sig_ed": "c2a517610da9521590a1d3937e6058755391c2a55d0f4fef085fb77ba14abe4c51fda21c5b84dbe52382d4dcac71eb20690d2116a27a6f698d17d55afbf4d605",
- "sig": "e97911ff17b8e7c6e36d4ae6489e1ff465c1fe317c30e901889f6b7b3e7fc3b5"
+ "sig_ed": "686a7b1966ec7d7556e67f285b60bdcb965e72d6c01d640af092010d2d9f69377bd6b6e7cb7987427d6b9416f31d2eec945fb8e3f71c49b46ab5fca263ea7d0f",
+ "sig": "980521258201f9cc452b9791d4cd1578d2904ab68d3d5a611af2219d0b217e5b"
 }

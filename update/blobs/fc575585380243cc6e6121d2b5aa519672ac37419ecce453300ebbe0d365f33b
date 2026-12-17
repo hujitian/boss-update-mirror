@@ -1,0 +1,227 @@
+# -*- coding: utf-8 -*-
+"""navmatch.py —— 「列表页特征」判据修正（缺陷⑩，2026-12-06 实机确证）。
+
+操作者原话
+----------
+「重启之后找不到打招呼页面」「程序卡住、重启」「要考虑到各种分辨率和屏幕尺寸对
+我们打招呼稳定性的影响」「包括过去一直未发现的问题」。
+
+根因（这一条以前没人发现）
+--------------------------
+`backhome._on_list` 和 `postguard.nav_click_recommend` 用来核对「是不是真的回到
+列表页了」的谓词是同一句：
+
+    s == "筛选"   or  "不合适" in s   or  "打招呼" in s
+
+实机（`probe\\_live_navmatch_audit.py` / `_audit2.py`，2026-12-06 15:35~15:36，
+主窗 hwnd=4986136、窗口 2582x1562、nodes=632、`pagename.page_id` 报
+`kind='list' page='推荐牛人' filter='yes'` 的**完全健康**的列表页）：
+
+    精确等于「筛选」   0 条     ← 工具栏入口真名是「筛选·16」（Text, 2137,68,2210,91）
+    含「不合适」       0 条     ← 列表页上根本没有这个控件
+    含「打招呼」       0 条     ← 14 个全是 **Button**；`scene._short_texts` 只收
+                                  control_type="Text" 且到 limit 就 break ——
+                                  limit 试到 800（= 全量 536 条）仍然是 0
+    → backhome._on_list(main) 实测返回 **False**
+    → postguard 同一个谓词实测 **False**
+
+也就是说这三个词**一个都不成立**，`_on_list` 在真列表页上恒 False。后果：
+
+  · `backhome._verify_list` 永远判失败 → 点「推荐」哪怕**点对了**也记成
+    「点了 N 次「推荐」仍没核对到列表页，不硬来」→ `STATE["back"]` 永远不涨；
+  · `postguard.nav_click_recommend` 的锚点兜底同一谓词 → 同样永远失败；
+  · `backhome.wait_settled` 里 `if kind == "chat" or not _on_list(h)` 恒真 →
+    明明已经站在列表页上，还要去点「推荐」；
+  · `msgnav` / `postguard` 内部调 `nav_click_recommend` 的两处一起废。
+
+**这就是「重启之后找不到打招呼页面」：点其实点对了，是核对这一关永远过不去。**
+
+为什么 liveread 没解决它
+------------------------
+`liveread.py` 的注释（18~20 行）写得很清楚：`_on_list` 靠 `scene._short_texts`
+认列表页 → 恒 False → 重启之后永远认不出打招呼页面。但 liveread 那一刀切在
+「换根」上（主根读不出字 → 改读渲染子窗），它修的是**读不到**。换根之后读得到了
+（实测 536 条 Text），`_on_list` **依然**恒 False —— 因为判据本身是错的。
+这是**独立于 liveread 的第二层缺陷**，以前一直没被发现。
+
+本补丁怎么修
+------------
+只改判据，别的什么都不动：
+
+  · 列表页唯一可靠的标记 = **工具栏筛选入口**，名字是「筛选」或「筛选·N」（N 全数字）。
+    实测 `筛选·16`；`docroot` / `agedrift` / `filterguard` / `clickxy` 早就都用
+    `startswith("筛选")` 了，只有这两处还在用 `== "筛选"`。
+  · 刻意**不**把「不合适」「打招呼」当 Text 判据：`cardgate.py:33-34` 已实测
+    「不合适」在聊天页也命中（聊天面板里的拒绝按钮），聊天消息正文里也可能出现
+    「打招呼」—— 拿它们当列表页标记会把消息页误判成列表页，比原来更糟。
+  · 判据收紧成 `^筛选(·\\s*\\d+)?$`，比 cardgate 的 `in` 还严：聊天页连
+    「含筛选」都是 0 命中（cardgate.py:62 注释 + 141 行 `FILTER_MARK in t`），
+    收紧到「整串就是筛选入口」不可能把消息页误判成列表页。
+  · 2026-12-17 补：搜索页也带「筛选」字样和候选人卡片，但 UIA 里会有
+    「综合排序/活跃优先/匹配度优先/搜索畅聊卡」等搜索页标记；命中任何一个
+    直接判不是推荐列表页（`is_search_texts`），防止 `_feed_now` / 回推荐核对
+    把搜索页当成推荐页而拒绝点「推荐」。
+
+不改 / 不做
+-----------
+· 不点任何东西、不发鼠标键盘、不移动光标、不抢前台、不锁屏、不杀进程、
+  不自己拉客户端、不碰登录态/验证码、不碰筛选条件/词表/keywords_must/阈值/次数/节奏。
+· 不改 `backhome._recommend_points`（实测在列表页上返回 0 个点，但它的用途是
+  「不在列表页时点推荐」，消息页树里本来就没有叫「推荐」的元素，本来就该走
+  postguard 的锚点兜底；判据修好之后 `click_recommend` 在列表页上会提前 return True，
+  根本到不了它）。
+· 不改 `navback` 的 `== "消息"` 锚点：实测当前列表页上精确「消息」命中 1 条
+  （Text 64,276,104,299），锚点是好的。
+
+回滚
+----
+· 删 `bootstrap.PATCHES` 里的 `"navmatch"`，或 `BOSS_NAVMATCH=0`（判据退回原样）；
+· 两处调用点的改动另有 `.bak_20261206_navmatch` 可整文件回滚。
+"""
+import os
+import re
+
+from . import patchutil as pu
+
+# 「筛选」或「筛选·N」。整串必须就是筛选入口，不接受「筛选条件」（抽屉标题）
+# 也不接受任何带前后缀的文本 —— 聊天消息正文不会被误判。
+_FILTER_RE = re.compile(r"^筛选(?:·\s*\d+)?$")
+
+# 2026-12-17：搜索页也长得像候选人列表（有卡片、有「筛选」字样），但排序条/
+# 畅聊卡提示是推荐页没有的。看到任何一个就明确不是推荐列表页。
+SEARCH_MARKS = ("综合排序", "活跃优先", "匹配度优先", "搜索畅聊卡")
+
+STATE = {
+    "calls": 0,          # on_list_texts 被调了几次
+    "hit": 0,            # 判成列表页
+    "miss": 0,           # 判成不是列表页
+    "legacy": 0,         # BOSS_NAVMATCH=0 时走原判据的次数
+    "errors": 0,
+    "last_mark": "",     # 最近一次认出来的筛选入口名字
+    "last_n": 0,         # 最近一次读了多少条短文本
+    "last_why": "",
+}
+
+
+def enabled():
+    """BOSS_NAVMATCH=0 → 判据退回原样（`== "筛选"` / 不合适 / 打招呼）。"""
+    try:
+        v = os.environ.get("BOSS_NAVMATCH")
+    except Exception:
+        return True
+    if v is None:
+        return True
+    return str(v).strip() not in ("0", "false", "False", "no", "off")
+
+
+def is_filter_entry(name):
+    """这个名字是不是工具栏筛选入口（「筛选」/「筛选·16」）。"""
+    try:
+        return bool(_FILTER_RE.match(str(name or "").strip()))
+    except Exception:
+        return False
+
+
+def is_search_texts(texts):
+    """这堆短文本里有没有搜索页标记（综合排序/活跃优先/匹配度优先/搜索畅聊卡）。"""
+    try:
+        items = list(texts or ())
+    except Exception:
+        return False
+    for t in items:
+        s = str(t or "")
+        if any(m in s for m in SEARCH_MARKS):
+            return True
+    return False
+
+
+def legacy_on_list_texts(texts):
+    """原判据，一个字没改 —— 只在 BOSS_NAVMATCH=0 时用。"""
+    for t in texts or ():
+        s = str(t).strip()
+        if s == "筛选" or "不合适" in s or "打招呼" in s:
+            return True
+    return False
+
+
+def on_list_texts(texts):
+    """这一堆短文本里有没有工具栏筛选入口。有 → 这就是列表页。"""
+    STATE["calls"] += 1
+    try:
+        items = list(texts or ())
+    except Exception as exc:
+        STATE["errors"] += 1
+        STATE["last_why"] = "文本不是可迭代：%r" % (exc,)
+        STATE["miss"] += 1
+        return False
+    STATE["last_n"] = len(items)
+    if is_search_texts(items):
+        STATE["miss"] += 1
+        STATE["last_why"] = "看到搜索页标记（综合排序/活跃优先/匹配度优先/搜索畅聊卡）—— 不是推荐列表页"
+        return False
+    if not enabled():
+        STATE["legacy"] += 1
+        out = legacy_on_list_texts(items)
+        STATE["hit" if out else "miss"] += 1
+        STATE["last_why"] = "BOSS_NAVMATCH=0，走原判据"
+        return out
+    for t in items:
+        if is_filter_entry(t):
+            STATE["hit"] += 1
+            STATE["last_mark"] = str(t).strip()
+            STATE["last_why"] = "认出筛选入口「%s」" % STATE["last_mark"]
+            return True
+    STATE["miss"] += 1
+    STATE["last_why"] = ("%d 条短文本里没有「筛选」/「筛选·N」" % len(items))
+    return False
+
+
+def on_list(hwnd, limit=200):
+    """直接读这只窗口的短文本再判。读不到 → False（和原版一样 fail-closed）。"""
+    try:
+        from . import scene
+        texts = scene._short_texts(int(hwnd), limit=int(limit)) or []
+    except Exception as exc:
+        STATE["errors"] += 1
+        STATE["last_why"] = "读短文本抛 %r" % (exc,)
+        STATE["miss"] += 1
+        return False
+    return on_list_texts(texts)
+
+
+def report():
+    return dict(STATE)
+
+
+def install(log=None):
+    """判据本身是纯函数，调用点已经在 postguard / backhome 里改成调这里；
+    install 只做一次自检 + 留一行日志。"""
+    if not enabled():
+        pu.say(log, "[列表判据] BOSS_NAVMATCH=0：退回原判据"
+                    "（== \"筛选\" / 不合适 / 打招呼）—— 实测在真列表页上恒 False")
+        return False
+    if getattr(install, "_navmatch", False):
+        return False
+    # 自检：判据必须认得实测到的真名，也必须拒绝两个会误判的词。
+    try:
+        ok = (is_filter_entry("筛选") and is_filter_entry("筛选·16")
+              and is_filter_entry("筛选·0")
+              and not is_filter_entry("筛选条件")
+              and not is_filter_entry("不合适")
+              and not is_filter_entry("打招呼")
+              and not is_filter_entry("我们不合适")
+              and not is_filter_entry("给他打个招呼"))
+    except Exception as exc:
+        pu.say(log, "[列表判据] 自检抛 %r —— 不装" % (exc,))
+        return False
+    if not ok:
+        pu.say(log, "[列表判据] 自检没过 —— 不装（调用点会照原判据走）")
+        return False
+    install._navmatch = True
+    pu.say(log, "[列表判据] 已装：列表页判据从 `== \"筛选\" or 不合适 in s or 打招呼 in s`"
+                "改成「工具栏筛选入口（筛选 / 筛选·N）」—— 实测原判据在健康列表页上"
+                "恒 False（精确「筛选」0 条，真名是「筛选·16」；「打招呼」14 个全是 Button，"
+                "scene._short_texts 只收 Text，limit 试到 800 仍 0 条；「不合适」列表页上"
+                "根本没有这个控件），所以 backhome._verify_list / postguard 的回推荐核对"
+                "100%% 判失败 —— 这就是「重启之后找不到打招呼页面」。BOSS_NAVMATCH=0 可退回。")
+    return True

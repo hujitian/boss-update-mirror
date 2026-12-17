@@ -1,0 +1,819 @@
+# -*- coding: utf-8 -*-
+"""navback.py —— 第 34 步卡在「消息」页：先点左侧「推荐」回列表，别死刷 F5（2026-12-04）。
+
+现场
+----
+操作者截图（2026-12-04）：
+
+    `第 34 步 列表刷不出新人，F5 重载页面`
+    岗位 1/6 验证工程师(VMP/体系)_深圳 14-19K ｜ 已打招呼 21/100 ｜ 已用 23:47
+    客户端停在 BOSS「消息」页，右栏「未选中联系人」
+
+原话：「这个你改一下代码啊，不能一直卡在这个界面，这个点一下左边的推荐一下子
+就到刷人界面了」。
+
+字节码实据（`rpa_replica/boss_greet.pyc`）
+------------------------------------------
+`GreetRunner._unstick_empty_list` 的阶梯是：
+    ① `_refresh_reco_tab` → ② `_reload_list_page`（第 34 步，F5）→ ③ 整只重启
+三级都假定「人站在推荐页上」。人一旦被点到消息页：
+    · 换页签：消息页没有「最新/推荐」页签；
+    · F5：重载的还是消息页；
+    · 整只重启：新客户端可能又落回消息页，最后整批停。
+
+`_reload_list_page` → `_goto_recommend` → `_click_nav_by_coords` 里有一道闸：
+    `login_state() != 'logged_in'` 就写
+    「导航兜底不点：当前页面状态是 %s（登录/验证页只能人来做）」
+而 postguard 把消息页判成 logged_in 的条件是「≥2 个消息页标记 **且** 窗口文本
+≥40 条」。消息页刚好是空会话（右栏「未选中联系人」）时文本条数不够，判成
+`other` → `login_state` 保持 `unknown` → 拒点 → 回推荐这条链整条断掉。
+uinav 按名字找左侧「推荐」也找不到：消息页的 UIA 树里没有叫「推荐」的
+Hyperlink/Text，只有「消息」「全部职位」「更多」「未选中联系人」。
+
+修法（只加一条失败兜底，不改任何判定/词表/阈值）
+------------------------------------------------
+本补丁包四个地方，都只在「人不在推荐页」时才动手：
+
+  ① `GreetRunner._reload_list_page`：进 F5 之前先试着点左侧「推荐」；
+     列表回来了就直接返回 True，这一级算成功，不按 F5、更不重启。
+  ② `GreetRunner._goto_recommend`：原版说成功、但屏上既没卡片也没筛选栏
+     （假成功）→ 再按坐标点一次，核对到推荐页才放行。
+  ③ `BossLocator.login_state`：原版 `unknown` 时，消息页特征**只要有 1 个**
+     （未选中联系人/新招呼/沟通中/已约面/全部职位/列表只展示近30天）就认
+     `logged_in`；登录/验证页（扫码/验证码/异常访问等）一律不认。
+  ④ 点「推荐」四条路，按顺序试：
+     a. UIA 元素名字精确等于「推荐」，且在窗口左侧 20% 带内；
+     b. 左侧导航「消息」下面那一行（按「消息/更多」锚点算行距，点元素中心）；
+     c. 都没有 → 按锚点插值算坐标，用 PostMessage 点（postguard 同一套算法）；
+     d. 还不行 → 同一坐标改物理点击，只在本客户端确实在前台时才点。
+
+闸门（跟 msgnav/postguard 同口径）
+----------------------------------
+  · dry_run 一律不动；锁屏不动手；
+  · 登录页/验证页（扫码、验证码、安全验证、异常访问…）绝对不点；
+  · 每岗最多 4 次、两次至少隔 10 秒；
+  · 只点左侧「推荐」，不碰筛选、不碰关键词、不碰阈值、不碰打招呼按钮；
+  · 点不回推荐页就原样交给 F5/重启阶梯，不硬来。
+
+2026-12-17 补（搜索页卡「第 33 步 · 重拉列表」）
+------------------------------------------------
+现场：HUD 停在「第 33 步：列表太长（搜不到新人，重拉列表（续航 1/3））」，
+BOSS 客户端其实在「搜索」页；操作者点一下左侧「推荐」立刻恢复。
+
+根因：搜索页也有候选人卡片和「筛选」字样，旧 `_feed_now` 用
+`"筛选" in 文本 + 有卡片` 会把它误判成推荐列表页 → `_recover` 提前返回、
+拒绝点「推荐」；而 `endurance`/`gainstop`/`recyclegate` 又会直接调冻结的
+`_rebuild_list`（只点推荐页的「筛选→确定」），在搜索页上打不开抽屉，就卡在
+第 33 步的等待里。
+
+本补丁新增：
+  ① `_feed_now` 先认搜索页标记（综合排序/活跃优先/匹配度优先/搜索畅聊卡）
+     和 `pagename`（活根 Document 不是推荐页 → kind=other），不再把搜索页
+     当列表页；
+  ② 包 `_rebuild_list` / `_refresh_reco_tab`：不在推荐页时先走同一套安全
+     回推荐（只点左侧「推荐」），成功就返回 True 让主循环接着扫，不进
+     筛选抽屉、不卡第 33 步；
+  ③ 公开 `search_now` / `off_feed` 给 navscan/navwait 复用，避免它们凭
+     「搜索页也有卡片」误判列表已恢复。
+  额度独立：`rebuild` / `tab` 各 8 次、隔 6 秒；dry-run、锁屏、登录/验证页
+  仍然一律不动。
+
+回滚：`bootstrap.PATCHES` 删掉 "navback"；或 `BOSS_NAVBACK=0`；文件留着。
+"""
+import os
+import time
+
+NAV_NAME = "推荐"
+LEFT_BAND = 0.20          # 左侧导航带：窗口左边 20% 以内
+BUDGET_PER_POST = 4
+COOLDOWN = 10.0
+# 2026-12-04 下午：第 34 步「先把当前列表读一遍」会直接卡在消息页 ——
+# 那条路根本不经过 _reload_list_page / _unstick_empty_list，所以单开一个额度，
+# 让 navscan 在读列表前后也能点「推荐」，不被上面那 4 次额度卡住。
+SCAN_BUDGET = 12
+SCAN_COOLDOWN = 8.0
+# navwait 等页面回来时要一直点（每 12 秒一次、最多等 420 秒），额度要够。
+WAIT_BUDGET = 60
+WAIT_COOLDOWN = 8.0
+WAIT_AFTER_CLICK = 7.0
+# 第 19 步切岗：顶部岗位选择器读不到时先回推荐；select_post 两次重试也够用。
+STEP19_BUDGET = 6
+STEP19_COOLDOWN = 6.0
+# 2026-12-17：搜索页被误判成列表页后，_rebuild_list 会直接点「筛选→确定」卡死。
+# 重建/换页签前先回推荐的额度单独记账，别跟 F5 的 4 次互相挤占。
+REBUILD_BUDGET = 8
+REBUILD_COOLDOWN = 6.0
+TAB_BUDGET = 8
+TAB_COOLDOWN = 6.0
+SEARCH_MARKS = ("综合排序", "活跃优先", "匹配度优先", "搜索畅聊卡")
+
+# 消息页特征（只要 1 个就算；比 postguard 的「≥2 个且 ≥40 条文本」宽）
+CHAT_MARKS = ("未选中联系人", "新招呼", "沟通中", "已约面", "全部职位",
+              "列表只展示近30天")
+# 登录/验证页：出现任何一个，一律不点
+STOP_MARKS = ("APP扫码", "扫码登录", "使用招聘者身份登录", "自动登录该设备",
+              "异常访问行为", "完成以下验证", "验证码", "短信验证",
+              "安全验证", "完成验证后即可正常使用", "请完成验证")
+# 推荐页特征：筛选栏 + 任意一个操作词
+FEED_ANCHOR = "筛选"
+FEED_MARKS = ("打招呼", "不合适", "查看简历", "立即沟通")
+
+STATE = {"post": "", "used": 0, "last": 0.0, "ok": 0, "nav": 0, "seen": 0}
+SLOTS = {
+    "nav": STATE,
+    "scan": {"post": "", "used": 0, "last": 0.0},
+    "wait": {"post": "", "used": 0, "last": 0.0},
+    "step19": {"post": "", "used": 0, "last": 0.0},
+    "rebuild": {"post": "", "used": 0, "last": 0.0},
+    "tab": {"post": "", "used": 0, "last": 0.0},
+}
+SLOT_LIMITS = {
+    "nav": (BUDGET_PER_POST, COOLDOWN),
+    "scan": (SCAN_BUDGET, SCAN_COOLDOWN),
+    "wait": (WAIT_BUDGET, WAIT_COOLDOWN),
+    "step19": (STEP19_BUDGET, STEP19_COOLDOWN),
+    "rebuild": (REBUILD_BUDGET, REBUILD_COOLDOWN),
+    "tab": (TAB_BUDGET, TAB_COOLDOWN),
+}
+
+
+def _on():
+    return str(os.environ.get("BOSS_NAVBACK", "1") or "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def _say(log, msg, *a):
+    try:
+        text = (msg % a) if a else msg
+    except Exception:
+        text = msg
+    for fn in (getattr(log, "info", None), log if callable(log) else None):
+        try:
+            if fn is not None:
+                fn(text)
+                return
+        except Exception:
+            continue
+
+
+def _post_key(self):
+    for attr in ("_reload_post_key", "_restart_post_key", "_cur_post_name"):
+        try:
+            v = getattr(self, attr, None)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        except Exception:
+            pass
+    try:
+        return str(getattr(self, "_cur_post", "") or "").strip()
+    except Exception:
+        return ""
+
+
+def _budget(self, log, slot="nav"):
+    """冷却 + 每岗额度。返回 True 表示这次可以点。
+
+    slot：nav = F5/回推荐原路；scan = 第 34 步读列表；wait = 等人期间反复点。
+    三条路各自记账，互不挤占 —— 否则原路先点满 4 次，等人时一次都点不了。
+    """
+    key = _post_key(self)
+    st = SLOTS.get(slot) or STATE
+    limit, cooldown = SLOT_LIMITS.get(slot, (BUDGET_PER_POST, COOLDOWN))
+    if key != st.get("post"):
+        st["post"] = key
+        st["used"] = 0
+    if st["used"] >= limit:
+        return False
+    now = time.time()
+    if now - st.get("last", 0.0) < cooldown:
+        return False
+    st["used"] += 1
+    st["last"] = now
+    return True
+
+
+def _hwnd(self):
+    try:
+        hwnd = int(self._hwnd_int() or 0)
+    except Exception:
+        hwnd = 0
+    if not hwnd:
+        try:
+            hwnd = int(getattr(self.loc, "hwnd", 0) or 0)
+        except Exception:
+            hwnd = 0
+    return hwnd
+
+
+def _rect(el):
+    try:
+        r = el.rect
+        return (int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+    except Exception:
+        return None
+
+
+def _texts(hwnd):
+    """[(名字, 屏幕矩形)]；读不到就空表（沿用 postguard 的读法）。"""
+    try:
+        from . import postguard
+        _loc, items = postguard._texts(hwnd)
+        return items or []
+    except Exception:
+        return []
+
+
+def _win_rect(hwnd):
+    try:
+        from . import win32 as w
+        r = w.window_rect(int(hwnd))
+        if not r:
+            return None
+        return (int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+    except Exception:
+        return None
+
+
+def _short(hwnd, limit=220):
+    try:
+        from . import scene
+        return scene._short_texts(hwnd, limit=limit) or []
+    except Exception:
+        return []
+
+
+def _feed_now(self, hwnd=None):
+    """现在是不是站在推荐/候选人列表页（有筛选栏 + 操作词，或读得到卡片）。
+
+    2026-12-17：搜索页也带候选人卡片和「筛选」字样，但 UIA 里有
+    综合排序/活跃优先/匹配度优先/搜索畅聊卡等搜索页标记；另外 pagename 读到
+    活根 Document 明确不是推荐页（kind=other）时也直接判否。否则会把搜索页
+    当成推荐页，回推荐/重建前的检查全部提前返回，人就被晾在搜索页。
+    """
+    texts = _short(hwnd) if hwnd else []
+    norm = [str(t or "").strip() for t in texts]
+    if any(m in t for m in SEARCH_MARKS for t in norm):
+        return False
+    pn_kind = ""
+    if hwnd:
+        try:
+            from . import pagename as pn
+            info = pn.page_id(int(hwnd)) or {}
+            pn_kind = str(info.get("kind") or "")
+            if pn_kind == "other":
+                return False
+            if pn_kind in ("list", "list_nofilter"):
+                return True
+        except Exception:
+            pass
+    try:
+        from . import navmatch as nm
+        has_filter = any(nm.is_filter_entry(t) for t in norm)
+    except Exception:
+        has_filter = any(FEED_ANCHOR in t for t in norm)
+    if has_filter and any(any(m in t for m in FEED_MARKS) for t in norm):
+        return True
+    # 卡片缓存可能还是上一页的 —— 必须同时看到「筛选」栏才算列表页
+    try:
+        return has_filter and len(self.loc.card_items() or []) > 0
+    except Exception:
+        return False
+
+
+def _stop_hits(names):
+    return [m for m in STOP_MARKS if any(m in n for n in names)]
+
+
+def _chat_hits(names):
+    return [m for m in CHAT_MARKS if any(m in n for n in names)]
+
+
+def _left_box(wr):
+    wl, wt, wr_, _wb = wr
+    x_max = wl + max(120, int((wr_ - wl) * LEFT_BAND))
+    return lambda r: r[0] >= wl - 8 and r[2] <= x_max and r[1] >= wt - 8
+
+
+def _pick(items, name, wr, last=False):
+    """左侧带内名字精确匹配的元素矩形；多个取最上/最下。"""
+    ww = max(1, wr[2] - wr[0])
+    cand = []
+    for nm, r in items:
+        if str(nm).strip() != name:
+            continue
+        if (r[0] - wr[0]) > ww * LEFT_BAND:
+            continue
+        cand.append(r)
+    if not cand:
+        return None
+    return max(cand, key=lambda x: x[1]) if last else min(cand, key=lambda x: x[1])
+
+
+def _named_reco(hwnd, wr):
+    """UIA 里真有一个叫「推荐」的元素（Hyperlink/Text/Button/ListItem）→ 矩形。"""
+    try:
+        from . import uia as _uia
+        root = _uia.automation().element_from_handle(int(hwnd))
+    except Exception:
+        return None
+    if root is None:
+        return None
+    box = _left_box(wr)
+    best = None
+    for ct in ("Hyperlink", "Text", "Button", "ListItem", "TabItem"):
+        try:
+            els = root.find_all(control_type=ct, scope="descendants") or []
+        except Exception:
+            continue
+        for e in els:
+            try:
+                nm = (getattr(e, "name", "") or "").strip()
+                if nm != NAV_NAME:
+                    continue
+                r = _rect(e)
+                if not r or not box(r):
+                    continue
+                w, h = r[2] - r[0], r[3] - r[1]
+                if w < 16 or h < 10 or w > 420 or h > 120:
+                    continue
+                area = w * h
+                if best is None or area < best[0]:
+                    best = (area, r)
+            except Exception:
+                continue
+    return best[1] if best else None
+
+
+def _pitch(items, wr):
+    """「消息」→「推荐」的行距：有「更多」用 8 行反推，没有就按窗口高估。"""
+    msg = _pick(items, "消息", wr)
+    if msg is None:
+        return None, None, None
+    ww = max(1, wr[2] - wr[0])
+    x = int(round((msg[0] + msg[2]) / 2.0 - wr[0]))
+    y_msg = (msg[1] + msg[3]) / 2.0 - wr[1]
+    more = _pick(items, "更多", wr, last=True)
+    if more is not None:
+        y_more = (more[1] + more[3]) / 2.0 - wr[1]
+        p = (y_more - y_msg) / 8.0
+        if 30.0 <= p <= 120.0:
+            return x, y_msg, p
+    # 没有「更多」锚点：1923×1215 实测行距 69，按窗口高线性估
+    p = max(40.0, (wr[3] - wr[1]) * 0.0568)
+    return x, y_msg, p
+
+
+def _row_below(items, wr, x_msg, y_msg, pitch):
+    """左侧导航「消息」下面那一行的元素矩形（不要求它叫「推荐」）。"""
+    ww = max(1, wr[2] - wr[0])
+    x_max = ww * LEFT_BAND
+    cand = []
+    for nm, r in items:
+        if str(nm).strip() == "消息":
+            continue
+        if (r[0] - wr[0]) > x_max:
+            continue
+        cy = (r[1] + r[3]) / 2.0 - wr[1]
+        d = cy - y_msg
+        if 0.40 * pitch < d < 1.75 * pitch:
+            cand.append((abs(d - pitch), r))
+    if not cand:
+        return None
+    return min(cand, key=lambda x: x[0])[1]
+
+
+def _targets(hwnd, wr, items, log):
+    """按顺序给出 (说明, x, y, 方式) —— 坐标是**屏幕坐标**。
+
+    2026-12-06：clickxy 上线之后 filter_ui.click / w.click 收的都是屏幕坐标，
+    这里原来给窗口相对（注释还写着「filter_ui 直接用」），窗口不在 (0,0) 时
+    四种点法全部点在窗口外面。内部仍按窗口相对算（方便跟左侧带比），出口统一
+    加回窗口原点。
+    """
+    out = []
+    r = _named_reco(hwnd, wr)
+    if r is not None:
+        out.append(("UIA「推荐」元素", int((r[0] + r[2]) / 2 - wr[0]),
+                    int((r[1] + r[3]) / 2 - wr[1]), "ui"))
+    x_msg, y_msg, pitch = _pitch(items, wr)
+    if x_msg is not None:
+        row = _row_below(items, wr, x_msg, y_msg, pitch)
+        if row is not None:
+            out.append(("「消息」下面那一行", int((row[0] + row[2]) / 2 - wr[0]),
+                        int((row[1] + row[3]) / 2 - wr[1]), "ui"))
+        out.append(("锚点插值（消息+%.0f）" % pitch, int(x_msg),
+                    int(y_msg + pitch), "ui"))
+        # 最后一条：同样的锚点，改物理点击（PostMessage 打不进渲染窗时兜底）
+        out.append(("锚点插值·物理点击（消息+%.0f）" % pitch, int(x_msg),
+                    int(y_msg + pitch), "phys"))
+    # 出口统一换成屏幕坐标
+    ox, oy = int(wr[0]), int(wr[1])
+    out = [(label, int(x) + ox, int(y) + oy, mode) for label, x, y, mode in out]
+    # 去重（同坐标同方式只点一次）
+    seen, uniq = set(), []
+    for label, x, y, mode in out:
+        key = (x, y, mode)
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append((label, x, y, mode))
+    return uniq
+
+
+def _click(x, y, hwnd, log):
+    try:
+        from . import filter_ui
+        filter_ui.click(int(x), int(y), int(hwnd), 0.05)
+        return True
+    except Exception as exc:
+        _say(log, "[回推荐] 点 (%d,%d) 失败：%s" % (x, y, exc))
+        return False
+
+
+def _click_phys(x, y, wr, hwnd, log):
+    """物理点一下（只在 BOSS 确实在前台时）：PostMessage 打不进渲染窗的兜底。
+
+    入参已经是屏幕坐标（2026-12-06 起 `_targets` 出口统一加过窗口原点），
+    这里不能再加一遍。
+    """
+    try:
+        from . import win32 as w
+        from . import boss_greet as bg
+        front = False
+        try:
+            front = bool(bg.boss_in_front())
+        except Exception:
+            front = False
+        if not front:
+            try:
+                w.set_foreground(int(hwnd))
+            except Exception:
+                pass
+            time.sleep(0.20)
+            try:
+                front = bool(bg.boss_in_front())
+            except Exception:
+                front = False
+        if not front:
+            _say(log, "[回推荐] 客户端不在前台 —— 物理点击这一次跳过（不点到别的窗口）")
+            return False
+        w.click(int(x), int(y))
+        return True
+    except Exception as exc:
+        _say(log, "[回推荐] 物理点击 (%d,%d) 失败：%s", x, y, exc)
+        return False
+
+
+def _recover(self, why, log, bg, wait=None, slot="nav"):
+    """人不在推荐页 → 点左侧「推荐」。回到列表返回 True；不确定/失败返回 False。"""
+    wait_secs = WAIT_AFTER_CLICK if wait is None else float(wait)
+    hwnd = _hwnd(self)
+    if not hwnd:
+        return False
+    try:
+        if bg is not None and bg.desktop_locked():
+            _say(log, "[回推荐] %s，但电脑锁屏 —— 不动手", why)
+            return False
+    except Exception:
+        pass
+    if _feed_now(self, hwnd):
+        return False                      # 本来就在列表页，交给原流程
+    wr = _win_rect(hwnd)
+    if wr is None:
+        return False
+    items = _texts(hwnd)
+    names = [str(nm or "") for nm, _r in items]
+    stop = _stop_hits(names)
+    if stop:
+        _say(log, "[回推荐] %s：认出登录/验证页（%s），绝不点导航",
+             why, "、".join(stop[:3]))
+        return False
+    chat = _chat_hits(names)
+    if not items and _short(hwnd, 60):
+        names = _short(hwnd, 60)
+        stop = _stop_hits(names)
+        if stop:
+            _say(log, "[回推荐] %s：认出登录/验证页（%s），绝不点导航",
+                 why, "、".join(stop[:3]))
+            return False
+        chat = _chat_hits(names)
+    if not chat and _pick(items, "消息", wr) is None and _named_reco(hwnd, wr) is None:
+        # 没有消息页特征、也没有「消息」锚点/「推荐」元素 —— 不盲点
+        return False
+    if not _budget(self, log, slot):
+        return False
+    tg = _targets(hwnd, wr, items, log)
+    if not tg:
+        _say(log, "[回推荐] %s：媒体树里找不到「推荐」也找不到「消息」锚点，这次不点", why)
+        return False
+    if chat:
+        STATE["seen"] += 1
+        _say(log, "[回推荐] %s —— 认出消息页（%s；文本 %d 条），先点回「推荐」",
+             why, "、".join(chat[:3]), len(names))
+    else:
+        _say(log, "[回推荐] %s —— 列表页特征不在了，点左侧「推荐」试一次", why)
+    for label, x, y, mode in tg:
+        if mode == "phys":
+            ok = _click_phys(x, y, wr, hwnd, log)
+        else:
+            ok = _click(x, y, hwnd, log)
+        if not ok:
+            continue
+        end = time.time() + wait_secs
+        while time.time() < end:
+            time.sleep(0.7)
+            try:
+                self._stop_gate()
+            except Exception:
+                pass
+            if _feed_now(self, hwnd):
+                STATE["nav"] += 1
+                STATE["ok"] += 1
+                _say(log, "[回推荐] 点了左侧「%s」（%s，%d,%d），列表回来了，接着扫",
+                     NAV_NAME, label, x, y)
+                return True
+        _say(log, "[回推荐] 点了左侧「%s」（%s，%d,%d），%.0f 秒没看到列表，换下一种点法",
+             NAV_NAME, label, x, y, wait_secs)
+    _say(log, "[回推荐] %s：三种点法都没把列表点回来，交给原来的 F5/重启阶梯", why)
+    return False
+
+
+def _wrap_reload(cls, log, bg):
+    orig = getattr(cls, "_reload_list_page", None)
+    if orig is None or getattr(orig, "_navback_rl", False):
+        return False
+
+    def reload_navback(self, post=None, done=0, *a, **k):
+        try:
+            if not getattr(self, "dry_run", False):
+                if _recover(self, "第 34 步要按 F5 之前", log, bg):
+                    return True
+        except Exception as exc:
+            _say(log, "[回推荐] F5 前检查出错（照原样按 F5）：%s", exc)
+        return orig(self, post, done, *a, **k)
+
+    reload_navback.__name__ = "_reload_list_page"
+    reload_navback.__doc__ = getattr(orig, "__doc__", None)
+    reload_navback._navback_rl = True
+    cls._reload_list_page = reload_navback
+    return True
+
+
+def _wrap_goto(cls, log, bg):
+    orig = getattr(cls, "_goto_recommend", None)
+    if orig is None or getattr(orig, "_navback_goto", False):
+        return False
+
+    def goto_navback(self, *a, **k):
+        try:
+            ok = bool(orig(self, *a, **k))
+        except Exception as exc:
+            _say(log, "[回推荐] 原版点「推荐」抛了：%s", exc)
+            ok = False
+        if getattr(self, "dry_run", False):
+            return ok
+        if ok:
+            hwnd = _hwnd(self)
+            if not hwnd or _feed_now(self, hwnd):
+                return True
+            # 原版说成功、屏上却不是列表页 —— 典型假成功，再点一次
+            if _recover(self, "点「推荐」后没真的回列表", log, bg):
+                return True
+            return False
+        return _recover(self, "原版点「推荐」没成", log, bg)
+
+    goto_navback.__name__ = "_goto_recommend"
+    goto_navback.__doc__ = getattr(orig, "__doc__", None)
+    goto_navback._navback_goto = True
+    cls._goto_recommend = goto_navback
+    return True
+
+
+def _wrap_rebuild(cls, log, bg):
+    """重建列表前先认页面：不是推荐页（尤其搜索页）就点回「推荐」，别开筛选抽屉。
+
+    2026-12-17 现场：HUD 卡在「第 33 步 · 列表太长（搜不到新人，重拉列表（续航 1/3））」，
+    BOSS 客户端其实停在「搜索」页；冻结 `_rebuild_list` 只会去点推荐页的
+    「筛选→确定」，在搜索页上打不开抽屉，人就被卡在 10~20 秒等待里。
+    """
+    orig = getattr(cls, "_rebuild_list", None)
+    if orig is None or getattr(orig, "_navback_rb", False):
+        return False
+
+    def rebuild_navback(self, post=None, why="", idx=0, *a, **k):
+        try:
+            if not getattr(self, "dry_run", False):
+                if _recover(self, "重建列表前不在推荐页", log, bg, slot="rebuild"):
+                    _say(log, "[回推荐] 重建前先点回「推荐」—— 跳过这次筛选抽屉重建，直接接着扫")
+                    return True
+        except Exception as exc:
+            _say(log, "[回推荐] 重建前检查出错（照原样重建）：%s", exc)
+        return orig(self, post, why, idx, *a, **k)
+
+    rebuild_navback.__name__ = "_rebuild_list"
+    rebuild_navback.__doc__ = getattr(orig, "__doc__", None)
+    rebuild_navback._navback_rb = True
+    cls._rebuild_list = rebuild_navback
+    return True
+
+
+def _wrap_tab(cls, log, bg):
+    """换「最新/推荐」页签前先认页面：不在推荐页就点回「推荐」，别在搜索页空找页签。"""
+    orig = getattr(cls, "_refresh_reco_tab", None)
+    if orig is None or getattr(orig, "_navback_tab", False):
+        return False
+
+    def tab_navback(self, post=None, done=0, *a, **k):
+        try:
+            if not getattr(self, "dry_run", False):
+                if _recover(self, "换推荐页签前不在推荐页", log, bg, slot="tab"):
+                    _say(log, "[回推荐] 换页签前先点回「推荐」—— 列表已回来，不用再切页签")
+                    return True
+        except Exception as exc:
+            _say(log, "[回推荐] 换页签前检查出错（照原样切）：%s", exc)
+        return orig(self, post, done, *a, **k)
+
+    tab_navback.__name__ = "_refresh_reco_tab"
+    tab_navback.__doc__ = getattr(orig, "__doc__", None)
+    tab_navback._navback_tab = True
+    cls._refresh_reco_tab = tab_navback
+    return True
+
+
+def _wrap_login_state(loc_cls, log):
+    orig = getattr(loc_cls, "login_state", None)
+    if orig is None or getattr(orig, "_navback_ls", False):
+        return False
+    seen = {"said": False}
+
+    def login_state_navback(self, *a, **k):
+        st = orig(self, *a, **k)
+        if st == "logged_in":
+            return st
+        hwnd = getattr(self, "hwnd", None)
+        if not hwnd:
+            return st
+        names = _short(hwnd, 80)
+        if not names:
+            return st
+        stop = _stop_hits(names)
+        if stop:
+            return st
+        chat = _chat_hits(names)
+        if not chat:
+            return st
+        if not seen["said"]:
+            seen["said"] = True
+            _say(log, "[回推荐] 消息页判为已登录（%s）—— 原先这里是 unknown，"
+                      "导航兜底会因此拒点", "、".join(chat[:3]))
+        return "logged_in"
+
+    login_state_navback.__name__ = "login_state"
+    login_state_navback.__doc__ = getattr(orig, "__doc__", None)
+    login_state_navback._navback_ls = True
+    loc_cls.login_state = login_state_navback
+    return True
+
+
+# ---- 给 navwait 用的公开小接口（同一套判定，不另写一份） ----
+def hwnd_of(self):
+    return _hwnd(self)
+
+
+def names_of(self):
+    """当前窗口能读到的短文本（读不到给空表）。"""
+    hwnd = _hwnd(self)
+    if not hwnd:
+        return []
+    names = [str(nm or "") for nm, _r in _texts(hwnd)]
+    if not names:
+        names = [str(x or "") for x in _short(hwnd, 60)]
+    return names
+
+
+def on_feed(self, hwnd=None):
+    return _feed_now(self, hwnd or _hwnd(self))
+
+
+def search_now(self):
+    """搜索页标记（综合排序/活跃优先/匹配度优先/搜索畅聊卡）；空表=不是搜索页。"""
+    hwnd = _hwnd(self)
+    if not hwnd:
+        return []
+    names = [str(nm or "") for nm, _r in _texts(hwnd)]
+    if not names:
+        names = [str(x or "") for x in _short(hwnd, 60)]
+    return [m for m in SEARCH_MARKS if any(m in n for n in names)]
+
+
+def off_feed(self):
+    """明确不是推荐页（页面身份 other 或看到搜索页标记）→ True。"""
+    if search_now(self):
+        return True
+    hwnd = _hwnd(self)
+    if not hwnd:
+        return False
+    try:
+        from . import pagename as pn
+        info = pn.page_id(hwnd) or {}
+        return str(info.get("kind") or "") == "other"
+    except Exception:
+        return False
+
+
+def stop_now(self):
+    """登录页/验证页/扫码页：返回命中的标记（空表=不是停止页）。"""
+    return _stop_hits(names_of(self))
+
+
+def chat_now(self):
+    return _chat_hits(names_of(self))
+
+
+def settle(self, secs=8.0):
+    """列表回来了但卡片还没画全：等它画一下。"""
+    try:
+        self._wait_list_ready(float(secs))
+    except Exception:
+        time.sleep(min(float(secs), 2.0))
+
+
+def recover_once(self, why, log, bg=None, wait=None):
+    return _recover(self, why, log, bg, wait=wait)
+
+
+def recover_scan(self, why, log, bg=None, wait=None):
+    """第 34 步读列表专用额度：点「推荐」不被 F5 那 4 次额度挤掉。"""
+    return _recover(self, why, log, bg, wait=wait, slot="scan")
+
+
+def recover_wait(self, why, log, bg=None, wait=None):
+    """navwait 等人期间专用额度：每 12 秒点一次也够用。"""
+    return _recover(self, why, log, bg, wait=wait, slot="wait")
+
+
+def recover_step19(self, why, log, bg=None, wait=None):
+    """第 19 步切岗专用额度：顶部岗位选择器读不到时先回推荐，不挤占 F5/读列表。"""
+    return _recover(self, why, log, bg, wait=wait, slot="step19")
+
+
+def recover_rebuild(self, why, log, bg=None, wait=None):
+    """重建列表前专用额度：不在推荐页先点回推荐。"""
+    return _recover(self, why, log, bg, wait=wait, slot="rebuild")
+
+
+def recover_tab(self, why, log, bg=None, wait=None):
+    """换页签前专用额度：不在推荐页先点回推荐。"""
+    return _recover(self, why, log, bg, wait=wait, slot="tab")
+
+
+def install(log=print):
+    if not _on():
+        _say(log, "[回推荐] BOSS_NAVBACK=0：本补丁不装")
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        _say(log, "[回推荐] 装不上（不影响跑批）：%s", exc)
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    loc_cls = getattr(bg, "BossLocator", None)
+    if cls is None:
+        _say(log, "[回推荐] 找不到 GreetRunner（版本对不上？）")
+        return False
+    if getattr(cls, "_navback", 0) >= 1:
+        return False
+
+    done = []
+    try:
+        if _wrap_reload(cls, log, bg):
+            done.append("F5 前先回推荐")
+    except Exception as exc:
+        _say(log, "[回推荐] 包 _reload_list_page 失败：%s", exc)
+    try:
+        if _wrap_goto(cls, log, bg):
+            done.append("假成功复查")
+    except Exception as exc:
+        _say(log, "[回推荐] 包 _goto_recommend 失败：%s", exc)
+    try:
+        if _wrap_rebuild(cls, log, bg):
+            done.append("重建列表前先回推荐")
+    except Exception as exc:
+        _say(log, "[回推荐] 包 _rebuild_list 失败：%s", exc)
+    try:
+        if _wrap_tab(cls, log, bg):
+            done.append("换页签前先回推荐")
+    except Exception as exc:
+        _say(log, "[回推荐] 包 _refresh_reco_tab 失败：%s", exc)
+    try:
+        if loc_cls is not None and _wrap_login_state(loc_cls, log):
+            done.append("消息页认已登录")
+    except Exception as exc:
+        _say(log, "[回推荐] 包 login_state 失败：%s", exc)
+
+    cls._navback = 1
+    if done:
+        _say(log, "[回推荐] 已挂：%s（每岗最多 %d 次、隔 %.0f 秒；锁屏、dry-run、"
+                  "登录/验证页一律不动；BOSS_NAVBACK=0 可关）"
+             % ("；".join(done), BUDGET_PER_POST, COOLDOWN))
+    return bool(done)

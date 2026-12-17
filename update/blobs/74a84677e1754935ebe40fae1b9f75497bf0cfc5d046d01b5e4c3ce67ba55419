@@ -1,0 +1,639 @@
+# -*- coding: utf-8 -*-
+"""kwmustk.py —— 必要词「N 选 K」+ 加分项门槛口径修正。
+
+背景（2026-12-16）
+------------------
+操作者原话：「关键词可以设置只命中其中任何一个还是两个还是三个，这个和加分项
+的逻辑一定要设置好」。
+
+现状核对（冻结 keyword.pyc / boss_greet.pyc 实测）：
+  1. `keywords_must` 多条之间是 AND；单条内 `A|B|C` 是 OR。没有「任意中 1/2/3」
+     的逐岗字段。
+  2. `_rules_for_post` 把岗位方案的 `keywords_must` 截到 `MUST_CAP=2`，后面的
+     条目在 `_reqs` 里被降成加分项 —— 多写的必要词会借给加分项计分。
+  3. 冻结 `keyword.judge` 的 `need` 只统计加分项有效命中（必要条件不借分），
+     但全局 `keyword_min_score` 在 `kwgate` 里又被当成命中条数硬闸；flatscore
+     后一词一分，两者重合：岗位写 `keyword_min_hits=2`，全局
+     `keyword_min_score=3` 会把 2 条命中直接打回（实测 2<3）。
+
+本补丁做什么
+------------
+A. 每岗新增可选字段 `keywords_must_min_hits`（放在 `greet.post_profiles.<岗位>`）：
+     · 缺省（键不存在）/ 空：保持原有行为，一个字节不改变；
+     · K = 0：不要求必要词（必要条件这组不拦截；仍看加分词/排除词/加分门槛）；
+     · K = N：全部必要词条目都必须命中（显式最严；绕开冻结 MUST_CAP=2 截断）；
+     · K = 1：所有必要词条目合成一条 `A|B|C`（任一组命中即可）；
+     · 1 < K < N 且 K ≤ 5：按 CNF 展开成全部 size=N-K+1 组合的 `|` 子句，交给
+       冻结 judge 的 AND-of-OR 判定（数学上等价于「至少命中 K 条必要词条目」）；
+     · 组合数超过 `COMBO_LIMIT=200` / 非整数 / 越界 / K > 5：不展开，明确告警
+       并回退「全部必要词都命中」（只收紧不放宽；preflight 会直接 fatal）。
+       界面口径 2026-12-17 起「至少命中」统一限制 1~5。
+   只在判定时用变换后的 must，不写回配置、不复制/修改方案数据。
+
+B. 与加分项的边界：
+   · 必要词命中仍不计入加分项（CNF 只放在 must，不写进 bonus）；
+   · `_reqs` 里被冻结逻辑从 must 降进 bonus 的原必要词条目会被清理掉；
+   · kwdedupe 仍以「原必要词条目」做上界去重，避免必要词被加分项借分；
+   · flatscore 的一词一分保持不动；
+   · 当岗位 `need`（`keyword_min_hits`）为正数时，它就是加分项命中条数的唯一
+     门槛；`keyword_min_score` 不再额外叠加（否则岗位设 1/2/3 全被全局 3 盖死）。
+     该行为只在 `need` 为正时生效；`need<=0` 时全局旧口径原样保留，避免未知岗位
+     被放宽。安装日志和 preflight 审计表都会写明生效门槛。
+     N 选 K 岗位里 need<=0 的隐性「至少 1 条」也按界面口径修正为放行；旧配置
+     不带该字段时不做修正，保持冻结行为。
+   · 回退开关 `BOSS_KWMUSTK=0` 后本补丁完全不装，kwgate / flatscore 回到原样。
+
+C. why / 日志：带 N 选 K 的岗位，判定结果 why 后追加
+   `必要词命中 x/N（要求≥K）｜加分项有效 y/M（要求≥need）`，保留原 why 里的
+   原始命中 / 剔除 / 缺必要 / 排除词信息。
+
+挂点（全部基于冻结对象包一层，不改 .pyc）：
+  · `GreetRunner._rules_for_post`：profile 方案按新字段生成 CNF clauses（不带
+    字段时仍走原函数，零行为变化）；
+  · `aijudge.split_must`（外层）：只对本次 `_reqs` 生成的 CNF clauses 抬 cap 到
+    len(clauses)，AI 计划仍按冻结 MUST_CAP=2 降级；
+  · `GreetRunner._reqs`（外层）：清理降级污染、修正返回必须词、同步 kwgate 的
+    用户 must 复核表；
+  · `keyword.judge`（最外层）：need>0 时不再叠加 min_score；CNF 岗位写清两项
+    计数；必要时清理加分池里被原必要词包含/相同的项。
+
+回滚：删 bootstrap.PATCHES 里的 "kwmustk"，或设置 BOSS_KWMUSTK=0。
+"""
+import itertools
+import math
+import threading
+
+from . import patchutil as pu
+
+MARK = "[必要词N选K]"
+COMBO_LIMIT = 200
+
+STATE = {
+    "installed": False,
+    "judged": 0,
+    "k_active": 0,
+    "need_wins": 0,
+    "need0_fixed": 0,
+    "cleaned_bonus": 0,
+    "strict_fallback": 0,
+}
+
+_LOCAL = threading.local()
+_META = {}
+_META_LOCK = threading.Lock()
+_META_CAP = 512
+_WARNED = set()
+
+
+def _on():
+    return pu.env_on("BOSS_KWMUSTK", True)
+
+
+def _seq(v):
+    if v is None:
+        return []
+    if isinstance(v, str):
+        s = v.strip()
+        return [s] if s else []
+    try:
+        return [str(x).strip() for x in v if str(x).strip()]
+    except Exception:
+        return []
+
+
+def _say_warn(msg):
+    """告警去重，避免每张卡刷一行日志。"""
+    try:
+        if msg in _WARNED:
+            return
+        _WARNED.add(msg)
+        from . import boss_greet as bg
+        log = getattr(bg, "log", None)
+        fn = getattr(log, "warning", None) if log is not None else None
+        if callable(fn):
+            fn(msg)
+            return
+    except Exception:
+        pass
+    try:
+        print(msg)
+    except Exception:
+        pass
+
+
+def _parse_k(raw, n):
+    """返回 (k, status)；status ∈ missing/ok/invalid。"""
+    if raw is None:
+        return None, "missing"
+    if isinstance(raw, str) and not raw.strip():
+        return None, "missing"
+    if isinstance(raw, bool):
+        return None, "invalid"
+    if isinstance(raw, float):
+        if not raw.is_integer():
+            return None, "invalid"
+        raw = int(raw)
+    elif isinstance(raw, str):
+        s = raw.strip()
+        try:
+            raw = int(s)
+        except Exception:
+            return None, "invalid"
+    elif not isinstance(raw, int):
+        return None, "invalid"
+    if raw < 0 or raw > n or raw > 5:
+        return None, "invalid"
+    return raw, "ok"
+
+
+def _combination_count(n, r):
+    try:
+        return math.comb(n, r)
+    except Exception:
+        pass
+    try:
+        return len(list(itertools.combinations(range(n), r)))
+    except Exception:
+        return 10 ** 9
+
+
+def plan_for_entry(entry, emit=True):
+    """根据岗位方案条目计算必要词判定计划；不需要变换时返回 None。"""
+    if not isinstance(entry, dict) or not entry:
+        return None
+    if "keywords_must_min_hits" not in entry:
+        return None
+    must = _seq(entry.get("keywords_must"))
+    if not must:
+        return None
+    raw = entry.get("keywords_must_min_hits")
+    k, status = _parse_k(raw, len(must))
+    if status == "missing":
+        return None
+    if status == "invalid":
+        if emit:
+            _say_warn("%s 岗位必要词 N 选 K 配置非法（%r，共 %d 条必要词）："
+                      "按「全部必要词必中」兜底" % (MARK, raw, len(must)))
+        return {
+            "entries": tuple(must),
+            "k": len(must),
+            "requested": raw,
+            "clauses": list(must),
+            "status": "invalid",
+        }
+    n = len(must)
+    if k == 0:
+        # 0 = 不要求必要词：must 清空，只保留加分词/排除词/加分门槛。
+        return {
+            "entries": tuple(must),
+            "k": 0,
+            "requested": 0,
+            "clauses": [],
+            "status": "ok",
+        }
+    if k == n:
+        clauses = list(must)
+    elif k == 1:
+        clauses = ["|".join(must)]
+    else:
+        r = n - k + 1
+        if _combination_count(n, r) > COMBO_LIMIT:
+            if emit:
+                _say_warn("%s 岗位必要词 %d 选 %d 需要 %d 条子句，超过上限 %d："
+                          "按「全部必要词必中」兜底"
+                          % (MARK, n, k, _combination_count(n, r), COMBO_LIMIT))
+            return {
+                "entries": tuple(must),
+                "k": n,
+                "requested": k,
+                "clauses": list(must),
+                "status": "too_many",
+            }
+        clauses = ["|".join(must[i] for i in comb)
+                   for comb in itertools.combinations(range(n), r)]
+    return {
+        "entries": tuple(must),
+        "k": int(k),
+        "requested": int(k),
+        "clauses": clauses,
+        "status": "ok",
+    }
+
+
+def _register(clauses, entries, k, status):
+    try:
+        key = tuple(str(x).strip() for x in clauses if str(x).strip())
+        if not key:
+            return
+        with _META_LOCK:
+            _META[key] = (tuple(str(x) for x in entries), int(k), status)
+            if len(_META) > _META_CAP:
+                _META.clear()
+                _META[key] = (tuple(str(x) for x in entries), int(k), status)
+    except Exception:
+        pass
+
+
+def _meta_for(must):
+    if not must:
+        return None
+    try:
+        key = tuple(str(x).strip() for x in must if str(x).strip())
+    except Exception:
+        return None
+    with _META_LOCK:
+        return _META.get(key)
+
+
+def _entry_plans(entry):
+    """兼容旧入口名：给探针/测试用。"""
+    return plan_for_entry(entry, emit=False)
+
+
+def _wrap_rules(log):
+    try:
+        from . import boss_greet as bg
+    except Exception:
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    orig = getattr(cls, "_rules_for_post", None) if cls is not None else None
+    if not callable(orig) or getattr(orig, "_kwmustk", False):
+        return False
+
+    def rules_for_post(self, post):
+        try:
+            entry_fn = getattr(self, "_post_profile_entry", None)
+            entry = entry_fn(post) if callable(entry_fn) else None
+            if isinstance(entry, dict) and entry:
+                must = _seq(entry.get("keywords_must"))
+                bonus = _seq(entry.get("keywords"))
+                excl = _seq(entry.get("exclude_keywords"))
+                if must or bonus or excl:
+                    plan = plan_for_entry(entry)
+                    if plan is not None:
+                        clauses = plan["clauses"]
+                        _register(clauses, plan["entries"], plan["k"],
+                                  plan["status"])
+                        try:
+                            min_hits = int(entry.get("keyword_min_hits") or 0)
+                        except Exception:
+                            min_hits = 0
+                        min_hits = max(0, min_hits)
+                        name = str(getattr(post, "post_name", "") or "")
+                        return {
+                            "job": name,
+                            "source": "profile",
+                            "must": clauses,
+                            "bonus": bonus,
+                            "excludes": excl,
+                            "keywords": [],
+                            "min_score": 0,
+                            "min_hits": min_hits,
+                        }
+        except Exception:
+            pass
+        return orig(self, post)
+
+    rules_for_post.__name__ = "_rules_for_post"
+    rules_for_post.__doc__ = getattr(orig, "__doc__", None)
+    rules_for_post._kwmustk = True
+    rules_for_post._inner = orig
+    cls._rules_for_post = rules_for_post
+    return True
+
+
+def _wrap_split(log):
+    try:
+        from . import aijudge
+    except Exception:
+        return False
+    orig = getattr(aijudge, "split_must", None)
+    if not callable(orig) or getattr(orig, "_kwmustk", False):
+        return False
+
+    def split_must(must, bonus, cap=None, bonus_cap=None):
+        try:
+            expected = getattr(_LOCAL, "clauses", None)
+            if expected is not None:
+                words = _seq(must)
+                if tuple(words) == expected:
+                    n = len(words)
+                    try:
+                        cur = int(cap) if cap is not None else 0
+                    except Exception:
+                        cur = 0
+                    if cur < n:
+                        cap = n
+        except Exception:
+            pass
+        try:
+            if bonus_cap is None:
+                return orig(must, bonus, cap)
+            return orig(must, bonus, cap, bonus_cap)
+        except TypeError:
+            return orig(must, bonus, cap)
+
+    split_must.__name__ = "split_must"
+    split_must.__doc__ = getattr(orig, "__doc__", None)
+    split_must._kwmustk = True
+    split_must._inner = orig
+    aijudge.split_must = split_must
+    return True
+
+
+def _wrap_reqs(log):
+    try:
+        from . import boss_greet as bg
+    except Exception:
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    orig = getattr(cls, "_reqs", None) if cls is not None else None
+    if not callable(orig) or getattr(orig, "_kwmustk", False):
+        return False
+
+    def reqs(self, *a, **k):
+        post = a[0] if a else k.get("post", None)
+        entry = None
+        plan = None
+        expected = None
+        try:
+            entry_fn = getattr(self, "_post_profile_entry", None)
+            entry = entry_fn(post) if (post is not None and callable(entry_fn)) else None
+            if isinstance(entry, dict) and entry:
+                plan = plan_for_entry(entry)
+                if plan is not None:
+                    expected = tuple(plan["clauses"])
+                    _register(plan["clauses"], plan["entries"], plan["k"],
+                              plan["status"])
+                    STATE["k_active"] += 1
+        except Exception:
+            plan = None
+            expected = None
+        prev = getattr(_LOCAL, "clauses", None)
+        if expected is not None:
+            _LOCAL.clauses = expected
+        try:
+            res = orig(self, *a, **k)
+        finally:
+            _LOCAL.clauses = prev
+
+        if plan is not None and isinstance(res, (tuple, list)) and len(res) >= 6:
+            clauses = list(plan["clauses"])
+            bonus = list(res[1] or [])
+            # 冻结 _reqs 会把被 CNF 顶替的原必要词条目降进 bonus；这里清掉，
+            # 防止必要词命中借给加分项计分（原加分词表里本来就有的保留）。
+            orig_bonus = _seq(entry.get("keywords")) if isinstance(entry, dict) else []
+            orig_bonus_norm = set(str(x).strip() for x in orig_bonus)
+            drop = set(str(x).strip() for x in plan["entries"]
+                       if str(x).strip() not in orig_bonus_norm)
+            if drop:
+                bonus = [w for w in bonus
+                         if str(w).strip() not in drop]
+            req_need = 0
+            try:
+                req_need = int(entry.get("keyword_min_hits") or 0)
+            except Exception:
+                req_need = 0
+            if req_need < 0:
+                req_need = 0
+            # 冻结 fast_kw_gate 在 need<=0 时会偷偷换成 FAST_KW_DEFAULT_HITS(2)；
+            # N 选 K 显式岗位按方案原意返回：0/缺省 = 不设加分项门槛，
+            # 正数 = 该岗位的加分项门槛（judge 层不再叠加全局 min_score）。
+            res = (clauses, bonus, res[2], req_need, res[4], res[5])
+            # kwgate 在 AI 放行复核时用的是它采集到的 user must；CNF 岗位要
+            # 复核的是子句（等价于 N 选 K），不能拿原始 N 条当全部必中。
+            try:
+                from . import kwgate as kg
+                if getattr(kg, "_REQS_OK", {}).get("v"):
+                    key = kg._post_key(post)
+                    kg._USER_MUST[key] = (tuple(clauses),
+                                          tuple(_seq(res[2])))
+                    if len(kg._USER_MUST) > kg._USER_CAP:
+                        kg._USER_MUST.clear()
+            except Exception:
+                pass
+        # K=0 的岗位没有 must 子句，judge 层无法用 _META 识别；把本次判定
+        # 上下文按 (加分词池, 排除词, need, 原必要词) 记到线程局部，供 judge
+        # 在 need=0 时修正冻结逻辑的隐性“至少 1 条加分词”门槛并补计数。
+        try:
+            if (plan is not None and isinstance(res, (tuple, list))
+                    and len(res) >= 6 and int(plan.get("k") or 0) == 0):
+                _LOCAL.k0 = (tuple(_seq(res[1])), tuple(_seq(res[2])),
+                             res[3], tuple(plan.get("entries") or ()))
+            else:
+                _LOCAL.k0 = None
+        except Exception:
+            pass
+        return res
+
+    reqs.__name__ = "_reqs"
+    reqs.__doc__ = getattr(orig, "__doc__", None)
+    reqs._kwmustk = True
+    reqs._inner = orig
+    cls._reqs = reqs
+    return True
+
+
+def _pos_num(v):
+    if isinstance(v, bool):
+        return False
+    if isinstance(v, (int, float)):
+        try:
+            return v == v and v > 0 and v not in (float("inf"), float("-inf"))
+        except Exception:
+            return False
+    if isinstance(v, str) and v.strip():
+        try:
+            n = float(v.strip())
+            return n == n and n > 0 and n not in (float("inf"), float("-inf"))
+        except Exception:
+            return False
+    return False
+
+
+def _clean_bonus(bonus, entries):
+    """必要词只当上界：把被原必要词包含/相同的加分项摘掉，避免借分。"""
+    try:
+        from . import keyword as kwmod
+        from . import kwdedupe as kd
+        on, on_must = kd._flags()
+        if not on:
+            return bonus, False
+        keep, _dropped = kd._dedupe(bonus, kwmod, entries if on_must else ())
+        if on_must:
+            mset = set()
+            for e in entries:
+                try:
+                    mset.add(kwmod.norm(str(e)))
+                except Exception:
+                    pass
+            keep = [w for w in keep
+                    if (kwmod.norm(str(w)) if str(w).strip() else "") not in mset]
+        if len(keep) != len(list(bonus or ())):
+            STATE["cleaned_bonus"] += 1
+            return keep, True
+    except Exception:
+        pass
+    return bonus, False
+
+
+def _fallback_hits(text, entries):
+    """raw judge 探测异常时的最小兜底计数（只看字面/词内 OR）。"""
+    t = str(text or "").lower()
+    n = 0
+    for e in entries:
+        alts = [a.strip().lower() for a in str(e).split("|") if a.strip()]
+        if any(a and a in t for a in alts):
+            n += 1
+    return n
+
+
+def _peel(fn):
+    seen = set()
+    cur = fn
+    while callable(getattr(cur, "_inner", None)) and id(cur) not in seen:
+        seen.add(id(cur))
+        cur = cur._inner
+    return cur
+
+
+def _append_counts(v, text, entries, k, need, bonus_n, alias_auto, fuzzy,
+                   raw_probe):
+    try:
+        old = str(getattr(v, "why", "") or "")
+        if "必要词命中 " in old and "N选K" in old:
+            return
+        hits = 0
+        try:
+            for e in entries:
+                rv = raw_probe(text, [e], (), (), need=0,
+                               alias_auto=alias_auto, fuzzy=fuzzy,
+                               min_score=0)
+                miss = getattr(rv, "missing", None)
+                if bool(getattr(rv, "ok", False)) and not list(miss or ()):
+                    hits += 1
+        except Exception:
+            hits = _fallback_hits(text, entries)
+        parts = ["必要词命中 %d/%d（要求≥%d）" % (hits, len(entries), int(k))]
+        if bonus_n or int(need or 0) > 0:
+            bh = len(_seq(getattr(v, "hits", None)))
+            parts.append("加分项有效 %d/%d（要求≥%s）"
+                         % (bh, bonus_n, need))
+        add = "N选K：" + "｜".join(parts)
+        v.why = (old + "｜" if old else "") + add
+    except Exception:
+        pass
+
+
+def _wrap_judge(kw, log):
+    orig = getattr(kw, "judge", None)
+    if not callable(orig) or getattr(orig, "_kwmustk", False):
+        return False
+    try:
+        raw_probe = _peel(orig)
+    except Exception:
+        raw_probe = orig
+
+    def judge(text, must=(), bonus=(), exclude_keywords=(), need=0,
+              alias_auto=True, fuzzy=False, min_score=0):
+        meta = _meta_for(must)
+        bonus_arg = bonus
+        bonus_n = len(_seq(bonus))
+        k0 = None
+        if meta is None and not _seq(must):
+            try:
+                ctx = getattr(_LOCAL, "k0", None)
+                if (ctx and ctx[0] == tuple(_seq(bonus))
+                        and ctx[1] == tuple(_seq(exclude_keywords))
+                        and int(ctx[2] or 0) == int(need or 0)):
+                    k0 = ctx
+            except Exception:
+                k0 = None
+        if meta is not None and bonus:
+            bonus_arg, changed = _clean_bonus(bonus, meta[0])
+            bonus_n = len(_seq(bonus_arg))
+            if changed:
+                # 清理后数量变了，日志计数按清理后的池子算
+                pass
+        ms_arg = min_score
+        if _pos_num(need) and _pos_num(min_score):
+            # 岗位 need 为正时它才是加分项门槛；旧的全局 keyword_min_score
+            # 不再叠加（flatscore 后两者同为条数，叠加会盖死岗位 1/2/3）。
+            ms_arg = 0
+            STATE["need_wins"] += 1
+        v = orig(text, must, bonus_arg, exclude_keywords, need=need,
+                 alias_auto=alias_auto, fuzzy=fuzzy, min_score=ms_arg)
+        STATE["judged"] += 1
+        # 界面/使用说明写「至少中 0 条 = 必要条件过了就打」，但冻结 judge 在
+        # 加分池非空时会偷偷按 1 条卡（要求 1 分）。只在显式启用 N 选 K 的岗位
+        # 修正它，旧配置（不带字段）保持冻结口径，避免历史行为被悄悄放宽。
+        if (meta is not None
+                and not _pos_num(need) and not _pos_num(min_score)
+                and str(text or "").strip()
+                and not _seq(getattr(v, "missing", None))
+                and not _seq(getattr(v, "bad", None))
+                and not bool(getattr(v, "ok", False))):
+            try:
+                v.ok = True
+                old = str(getattr(v, "why", "") or "")
+                if "N选K" not in old:
+                    v.why = (old + "｜" if old else "") + \
+                        "N选K：未设加分项门槛，必要条件已过，按放行"
+                STATE["need0_fixed"] += 1
+            except Exception:
+                pass
+        if meta is not None:
+            entries, k, _status = meta
+            _append_counts(v, text, entries, k, need, bonus_n,
+                           alias_auto, fuzzy, raw_probe)
+        elif k0 is not None:
+            entries = k0[3]
+            if (not _pos_num(need) and not _pos_num(min_score)
+                    and str(text or "").strip()
+                    and not _seq(getattr(v, "missing", None))
+                    and not _seq(getattr(v, "bad", None))
+                    and not bool(getattr(v, "ok", False))):
+                try:
+                    v.ok = True
+                    old = str(getattr(v, "why", "") or "")
+                    if "N选K" not in old:
+                        v.why = (old + "｜" if old else "") + \
+                            "N选K：必要词不设门槛（0 选），按放行"
+                    STATE["need0_fixed"] += 1
+                except Exception:
+                    pass
+            _append_counts(v, text, entries, 0, need, bonus_n,
+                           alias_auto, fuzzy, raw_probe)
+        return v
+
+    judge.__name__ = "judge"
+    judge.__doc__ = getattr(orig, "__doc__", None)
+    judge._kwmustk = True
+    judge._inner = orig
+    kw.judge = judge
+    return True
+
+
+def install(log=print):
+    if not _on():
+        pu.say(log, "%s BOSS_KWMUSTK=0，不装" % MARK)
+        return False
+    try:
+        from . import keyword as kw
+    except Exception as exc:
+        pu.say(log, "%s 找不到 keyword：%s" % (MARK, exc))
+        return False
+    done = []
+    if _wrap_rules(log):
+        done.append("岗位方案原样兼容")
+    if _wrap_split(log):
+        done.append("仅 CNF 子句抬 cap")
+    if _wrap_reqs(log):
+        done.append("必要词/加分项分账")
+    if _wrap_judge(kw, log):
+        done.append("need 口径 + 判定计数")
+    STATE["installed"] = bool(done)
+    pu.say(log, "%s 已装：%s（BOSS_KWMUSTK=0 可回滚；need>0 时 "
+               "keyword_min_hits 生效、不再叠加 keyword_min_score）",
+            MARK, "、".join(done) if done else "已有同层包装")
+    return bool(done)

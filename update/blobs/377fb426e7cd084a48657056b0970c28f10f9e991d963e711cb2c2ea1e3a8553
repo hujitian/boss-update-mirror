@@ -1,0 +1,3226 @@
+# -*- coding: utf-8 -*-
+"""stopctl.py —— 停止条件、持续模式和全部用户阈值的统一设置层（2026-12-17）。
+
+解决两件事：
+1. 首页「其它（平时不用动）」行增加「停止与阈值设置」入口，可在程序里选择：
+   - 哪些情况触发停止（可选停止条件 + 不可关闭的强制安全闸）；
+   - 持续打招呼模式（标准 / 谨慎 / 稳妥长跑 / 冲量 / 永不停 / 自定义）；
+   - 全部用户阈值（原生 config 阈值 + 补丁层阈值 + 重复率阈值 + 节奏整形 + 调优护栏）。
+2. 所有设置保存后立即生效，并持久化：
+   - 原生 GreetConfig 阈值写入 config.json 的 greet 段（先备份 .bak_stopctl_*，
+     保留其它键；同时更新 app.greet 与正在跑的 runner.cfg / _base_cfg）；
+   - 重复率阈值写回 dupkey 的 repeat-policy.json（自动 .bak），并就地更新
+     正在跑的 runner._dk_policy；
+   - 补丁层阈值保存到 stop_policy.json（自动 .bak），启动和每次开批前同步：
+     * 环境变量型：直接 os.environ[...] 更新（模块均按调用读取；对安装时
+       捕获阈值的老补丁另做了动态化小修：bigbatch/pooldry/quotafill/
+       runsteady/resumejob/zeropool）；
+     * tuning / boss_greet 全局：直接改模块属性；
+     * pace：更新 STATE(speed/mid/jitter)，并接管 pace._tuned 的加宽下限；
+     * post_timeout：最外层包 GreetRunner._post_timeout，按设置覆盖或关闭
+       冻结版单岗超时（保留 gainstop 的零增益收工）；
+     * never（永不停）：关闭全部可选停止条件、续命/补打/放宽/批次上限拉到
+       最大；同时在本批内存计划里把每岗目标临时拉到上限 500（不改岗位方案），
+       只保留平台上限、验证码/登录、安全护栏和正常目标收工。
+   - 条件开关：
+     * daily_limit 关闭 -> 运行中 effective cfg.daily_limit=0（平台上限仍硬拦）；
+     * max_consecutive_miss 关闭 -> effective cfg.max_consecutive_miss=999999；
+     * post_timeout 关闭 -> 本次调用临时 _post_cap=0；
+     * gainstop 关闭 -> BOSS_GAINSTOP_PEOPLE=0 且 BOSS_GAINSTOP_MIN=0；
+     * zero_pool_stop 关闭 -> BOSS_ZEROPOOL_STOP=0；
+     * dupkey_stop 关闭 -> repeat-policy.json 的 stop=false；
+     * pool_exhausted 勾选 -> 列表到底不再自动放宽/补扫续命（把 relax /
+       pooldry / search_more / fill_rounds / endurance_rescues /
+       gainstop_rescues / gainstop_f5 的 effective 值置 0；阈值本身保存不变）。
+
+红线不变：验证码/登录态/平台日上限/付费墙/筛选校验/机械护栏等强制停止不可关；
+词表与 keywords_must 硬闸门、每岗词表隔离不碰；改动前原件均有 .bak 备份。
+"""
+from __future__ import annotations
+
+import collections
+import copy
+import datetime
+import io
+import json
+import math
+import os
+import re
+import shutil
+import sys
+import threading
+import time
+import weakref
+
+VERSION = 1
+POLICY_FILE = "stop_policy.json"
+MARK = "[停止与阈值]"
+
+
+# ---------------------------------------------------------------------------
+# 小工具
+# ---------------------------------------------------------------------------
+def _app_dir():
+    d = os.environ.get("BOSS_APPDIR")
+    if d and os.path.isdir(d):
+        return d
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _cfg_path():
+    return os.path.join(_app_dir(), "config.json")
+
+
+def _policy_path():
+    return os.path.join(_app_dir(), POLICY_FILE)
+
+
+def _repeat_path():
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "BOSS招聘助手", "repeat-policy.json")
+
+
+def _say(log, msg, *args):
+    try:
+        text = (msg % args) if args else msg
+    except Exception:
+        text = str(msg)
+    try:
+        from . import boss_greet as bg
+        lg = getattr(bg, "log", None)
+        fn = getattr(lg, "info", None)
+        if callable(fn):
+            fn(text)
+            return
+    except Exception:
+        pass
+    if callable(log):
+        try:
+            log(text)
+        except Exception:
+            pass
+
+
+def _warn(log, msg, *args):
+    try:
+        text = (msg % args) if args else msg
+    except Exception:
+        text = str(msg)
+    try:
+        from . import boss_greet as bg
+        lg = getattr(bg, "log", None)
+        fn = getattr(lg, "warning", None) or getattr(lg, "info", None)
+        if callable(fn):
+            fn(text)
+            return
+    except Exception:
+        pass
+    if callable(log):
+        try:
+            log(text)
+        except Exception:
+            pass
+
+
+def _read_json(path, default=None, log=None):
+    try:
+        with io.open(path, encoding="utf-8-sig") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+    except Exception as exc:
+        if log:
+            _warn(log, "%s 读取失败（用默认/上次值）：%s", os.path.basename(path), exc)
+        return default
+
+
+def _backup(path, suffix=None):
+    if not os.path.isfile(path):
+        return ""
+    if suffix is None:
+        dst = path + ".bak"
+    else:
+        dst = path + suffix
+    try:
+        if os.path.exists(dst) and suffix is not None:
+            dst = "%s_%d" % (dst, int(time.time()))
+        shutil.copy2(path, dst)
+        return dst
+    except Exception:
+        return ""
+
+
+def _write_json_atomic(path, obj, log=None):
+    folder = os.path.dirname(os.path.abspath(path))
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except Exception:
+        pass
+    tmp = "%s.tmp-%d" % (path, os.getpid())
+    try:
+        with io.open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=2)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
+
+
+def _num_text(v):
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        if v == int(v) and abs(v) < 1e15:
+            return str(int(v)) if abs(v) >= 1 else ("%g" % v)
+        return ("%.12g" % v)
+    return str(v)
+
+
+def _f_range(value, lo, hi, default):
+    try:
+        v = float(value)
+    except Exception:
+        return default
+    if v != v or v in (float("inf"), float("-inf")):
+        return default
+    return max(float(lo), min(float(hi), v))
+
+
+# ---------------------------------------------------------------------------
+# 阈值 schema
+# ---------------------------------------------------------------------------
+def F(fid, label, group, src, kind="int", lo=0, hi=1000, default=0, unit="",
+      desc="", key=None, env=None, attr=None, bg_attr=None):
+    return dict(id=fid, label=label, group=group, src=src, kind=kind, min=lo,
+                max=hi, default=default, unit=unit, desc=desc, key=key or fid,
+                env=env, attr=attr, bg_attr=bg_attr)
+
+
+FIELDS = [
+    # ---------------- 目标与停止 ----------------
+    F("default_greet_count", "每岗默认目标次数", "stop_core", "cfg", "int", 1, 500, 50,
+      "次", "新批次每岗默认目标次数（1~500，与预检硬闸一致）；首页次数框/单岗方案改过的数以那边为准。",
+      key="default_greet_count"),
+    F("daily_limit", "程序每日打招呼上限", "stop_core", "cfg", "int", 0, 100000, 0,
+      "次/日", "程序自己的日配额；0=不限。平台当日上限始终强制拦截，不受此值影响。",
+      key="daily_limit"),
+    F("max_consecutive_miss", "连续未成功次数停止", "stop_core", "cfg", "int", 1, 9999, 5,
+      "次", "同一岗位连续多少次没成功打出招呼就停止该岗位。", key="max_consecutive_miss"),
+    F("post_timeout_min", "单岗超时收工", "stop_core", "custom", "int", 0, 1440, 0,
+      "分钟", "单岗运行超过该时长就收工换下一岗；0=沿用程序内置上限（约 15 小时起）。",
+      key="post_timeout_min"),
+    F("resume_ttl_min", "自动续跑判定保鲜期", "stop_core", "cfg", "int", 0, 10080, 10,
+      "分钟", "启动时判断上次断点是否自动续跑的期限；0=不自动续跑（手动续跑仍看快照保鲜期）。",
+      key="resume_ttl_min"),
+    F("preview_count", "试判预览人数", "stop_core", "cfg", "int", 0, 500, 10,
+      "人", "开始前试判预览抽取人数。", key="preview_count"),
+    F("reco_tab_max", "推荐页签刷新上限", "stop_core", "cfg", "int", 0, 50, 2,
+      "次", "推荐页签刷新/切换次数上限。", key="reco_tab_max"),
+    F("reload_max", "列表重载上限", "stop_core", "cfg", "int", 0, 50, 1,
+      "次", "列表重载次数上限。", key="reload_max"),
+    F("chat_open_cap", "聊天页打开上限", "stop_core", "cfg", "int", 0, 10000, 0,
+      "次", "聊天页打开次数上限；0=不限。", key="chat_open_cap"),
+
+    # ---------------- 零增益、补扫与持续续命 ----------------
+    F("gainstop_people", "零增益人数线", "rescue", "env", "int", 0, 5000, 120,
+      "人", "同一岗位连续多少人在判定中零放行，触发零增益止损（0=关闭人数线）。",
+      env="BOSS_GAINSTOP_PEOPLE"),
+    F("gainstop_min", "零增益分钟线", "rescue", "env", "int", 0, 600, 12,
+      "分钟", "同一岗位连续多少分钟零放行触发零增益止损（0=关闭时间线；两条线都为 0 时关闭零增益）。",
+      env="BOSS_GAINSTOP_MIN"),
+    F("gainstop_rescues", "零增益续命次数", "rescue", "env", "int", 0, 100, 3,
+      "次", "零增益到线后，每岗最多临时放宽/重建续命次数。",
+      env="BOSS_GAINSTOP_RESCUES"),
+    F("gainstop_f5", "列表 F5 重载次数", "rescue", "env", "int", 0, 20, 1,
+      "次", "列表到底/重建无效时，每岗最多 F5 重载次数。", env="BOSS_GAINSTOP_F5"),
+    F("gainstop_total_min", "零增益干挖总上限", "rescue", "env", "int", 0, 1440, 30,
+      "分钟", "零增益干挖时间上限，到点即使续命未用完也收工；0=不限。",
+      env="BOSS_GAINSTOP_TOTAL_MIN"),
+    F("fill_rounds", "数量导向补打轮数", "rescue", "env", "int", 0, 6, 2,
+      "轮", "每岗没打够目标时，重建列表再补打的轮数；0=关闭数量导向补打。",
+      env="BOSS_FILL_ROUNDS"),
+    F("fill_max_min", "单岗补打时间上限", "rescue", "env", "float", 0, 1440, 45.0,
+      "分钟", "单岗补打累计时间上限；0=不限。", env="BOSS_FILL_MAX_MIN"),
+    F("endurance_rescues", "原三级刷新后续命", "rescue", "env", "int", 0, 100, 3,
+      "次", "原三级刷新失败后，每岗额外重建/换页签/F5 的续命次数；0=关闭。",
+      env="BOSS_ENDURANCE_RESCUES"),
+    F("zeropool_stop", "连续零判定岗位停批", "rescue", "env", "int", 0, 50, 2,
+      "岗", "连续多少个岗位零判定零招呼后停止整批；0=只记日志不停批。",
+      env="BOSS_ZEROPOOL_STOP"),
+    F("batch_per_post", "单岗上限（大单）", "rescue", "env", "int", 100, 5000, 1000,
+      "次", "程序单岗上限；低于 100 按 100 计。", env="BOSS_BATCH_PER_POST"),
+    F("batch_per_run", "单次批次上限", "rescue", "env", "int", 100, 20000, 2000,
+      "次", "程序单次批次上限；自动保证不小于单岗上限。", env="BOSS_BATCH_PER_RUN"),
+    F("search_more", "列表到底再搜轮数", "rescue", "env", "int", 0, 5, 1,
+      "轮", "列表滚到底还没打够时，换页签/F5 再搜的轮数；0=不刷新再搜。",
+      env="BOSS_SEARCH_MORE"),
+    F("relax_levels", "本次批次放宽档位", "rescue", "env", "int", 0, 20, 2,
+      "档", "本次批次临时放宽筛选的最大档数（只影响本批内存，不改配置）；0=关闭。",
+      env="BOSS_RELAX_LEVELS"),
+    F("pooldry_stages", "池干放宽档位", "rescue", "env", "int", 0, 30, 9,
+      "档", "列表到底时逐档放宽活跃度/薪资/其余筛选的档数上限；0=关闭。",
+      env="BOSS_POOLDRY_STAGES"),
+    F("pooldry_max_min", "池干放宽时间预算", "rescue", "env", "int", 0, 600, 20,
+      "分钟", "单岗池干放宽的时间预算；0=不限。", env="BOSS_POOLDRY_MAX_MIN"),
+    F("steady_retry", "岗级失败重试次数", "rescue", "env", "int", 0, 50, 2,
+      "次", "岗位切换/打开失败时，长跑稳态重试次数。", env="BOSS_STEADY_RETRY"),
+    F("steady_early", "现场恢复提前量", "rescue", "env", "float", 1, 600, 90.0,
+      "秒", "岗位失败后等待现场恢复的提前量（秒）。", env="BOSS_STEADY_EARLY"),
+    F("steady_max_min", "岗级重试时间上限", "rescue", "env", "float", 0, 600, 15.0,
+      "分钟", "单岗失败恢复+重试累计时间上限；0=不限。", env="BOSS_STEADY_MAX_MIN"),
+    F("steady_settle", "刷新后稳定等待", "rescue", "env", "float", 0, 120, 3.0,
+      "秒", "刷新/重建后等页面稳定的时间（秒）。", env="BOSS_STEADY_SETTLE"),
+    F("steady_ttl_min", "断点快照保鲜期", "rescue", "env", "int", 0, 10080, 720,
+      "分钟", "未完成批次的断点快照可用保鲜期；0=关闭快照放宽。",
+      env="BOSS_STEADY_TTL_MIN"),
+    F("steady_long_total", "长跑判定总次数", "rescue", "env", "int", 1, 100000, 150,
+      "次", "计划总次数达到该值即按「长跑」处理。", env="BOSS_STEADY_LONG_TOTAL"),
+    F("steady_long_posts", "长跑判定岗位数", "rescue", "env", "int", 1, 1000, 3,
+      "岗", "计划没写每岗次数时，按岗位数判定长跑的门槛。",
+      env="BOSS_STEADY_LONG_POSTS"),
+    F("steady_mem_mb", "岗尾清缓存内存线", "rescue", "env", "float", 100, 50000, 1200.0,
+      "MB", "岗尾程序内存超过该值时清一次读缓存/快照缓存。", env="BOSS_STEADY_MEM_MB"),
+    F("dup_window", "重复率统计窗口", "dup", "dupkey", "int", 5, 500, 30,
+      "张", "重复率按最近多少张有效卡片统计（每岗单独统计）。", key="window"),
+    F("dup_percent", "重复率停止阈值", "dup", "dupkey", "int", 1, 100, 80,
+      "%", "已联系占比达到该百分比时停止本批（勾选下面开关才停止，否则只记日志）。",
+      key="percent"),
+
+    # ---------------- 基础节奏与风控 ----------------
+    F("greet_interval_min", "打招呼最小间隔", "rhythm", "cfg", "float", 0, 300, 0.2,
+      "秒", "两次打招呼之间的最小间隔。", key="greet_interval_min"),
+    F("greet_interval_max", "打招呼最大间隔", "rhythm", "cfg", "float", 0, 300, 0.55,
+      "秒", "两次打招呼之间的最大间隔（须≥最小间隔）。", key="greet_interval_max"),
+    F("greet_interval_jitter", "间隔抖动比例", "rhythm", "cfg", "float", 0, 1, 0.3,
+      "比例", "打招呼间隔抖动比例。", key="greet_interval_jitter"),
+    F("delay_jitter", "操作延迟抖动", "rhythm", "cfg", "float", 0, 1, 0.15,
+      "比例", "每次操作前延迟抖动比例。", key="delay_jitter"),
+    F("pre_click_min", "点击前最短停顿", "rhythm", "cfg", "float", 0, 10, 0.1,
+      "秒", "点击前最短停顿。", key="pre_click_min"),
+    F("pre_click_max", "点击前最长停顿", "rhythm", "cfg", "float", 0, 10, 0.3,
+      "秒", "点击前最长停顿（须≥最短）。", key="pre_click_max"),
+    F("click_pause", "点击后停顿", "rhythm", "cfg", "float", 0, 10, 0.2,
+      "秒", "点击后的自然停顿。", key="click_pause"),
+    F("long_look_chance", "长浏览概率", "rhythm", "cfg", "float", 0, 1, 0.04,
+      "概率", "出现长时间浏览的概率。", key="long_look_chance"),
+    F("long_look_factor", "长浏览倍率", "rhythm", "cfg", "float", 1, 10, 1.8,
+      "倍", "长时间浏览的延迟倍率。", key="long_look_factor"),
+    F("break_every", "休息间隔次数", "rhythm", "cfg", "int", 0, 1000, 35,
+      "次", "每打多少次休息一次；0=不按次数休息。", key="break_every"),
+    F("break_seconds_min", "最短休息时长", "rhythm", "cfg", "float", 0, 3600, 15.0,
+      "秒", "休息最小时长。", key="break_seconds_min"),
+    F("break_seconds_max", "最长休息时长", "rhythm", "cfg", "float", 0, 3600, 15.0,
+      "秒", "休息最大时长（须≥最小）。", key="break_seconds_max"),
+    F("retry_count", "单步重试次数", "rhythm", "cfg", "int", 0, 20, 3,
+      "次", "单步失败重试次数。", key="retry_count"),
+    F("retry_interval", "单步重试间隔", "rhythm", "cfg", "float", 0, 120, 1.0,
+      "秒", "单步重试间隔。", key="retry_interval"),
+    F("risk_check_every", "风控检查间隔", "rhythm", "cfg", "int", 1, 1000, 20,
+      "次", "每打多少次做一次风控检查。", key="risk_check_every"),
+    F("risk_pause_seconds", "风控暂停等待", "rhythm", "cfg", "float", 0, 7200, 600.0,
+      "秒", "检测到风控/需人工时的暂停等待时长。", key="risk_pause_seconds"),
+    F("risk_backoff_seconds", "风控退避等待", "rhythm", "cfg", "float", 0, 7200, 120.0,
+      "秒", "风控退避/重试等待时长。", key="risk_backoff_seconds"),
+    F("risk_poll_seconds", "风控轮询间隔", "rhythm", "cfg", "float", 0.1, 300, 2.0,
+      "秒", "风控状态轮询间隔。", key="risk_poll_seconds"),
+    F("risk_visual", "风控视觉检查", "rhythm", "cfg", "bool", 0, 1, True,
+      "", "开启后风控检查包含视觉识别。", key="risk_visual"),
+    F("alert_on_risk", "风控时提示告警", "rhythm", "cfg", "bool", 0, 1, True,
+      "", "检测到风控时是否弹出提示/告警。", key="alert_on_risk"),
+
+    # ---------------- 节奏整形 ----------------
+    F("pace_widen", "启用节奏分布加宽", "pace", "pace", "bool", 0, 1, True,
+      "", "启用后按下面的下限把间隔/抖动/点前停顿加宽；关闭则严格按原始节奏值执行。",
+      key="widen"),
+    F("pace_speed", "固定等待缩放（0.8–120s）", "pace", "pace", "float", 0.5, 1.0, 0.80,
+      "倍", "0.8–120 秒固定等待的缩放系数。", key="speed"),
+    F("pace_mid", "固定等待缩放（0.3–0.8s）", "pace", "pace", "float", 0.6, 1.0, 0.90,
+      "倍", "0.3–0.8 秒固定等待的缩放系数。", key="mid"),
+    F("pace_jitter", "固定等待随机抖动", "pace", "pace", "float", 0.0, 0.6, 0.30,
+      "比例", "固定等待随机抖动比例。", key="jitter"),
+    F("pace_delay_jitter_min", "延迟抖动下限", "pace", "custom", "float", 0, 1, 0.32,
+      "比例", "节奏加宽开启时，delay_jitter 的生效下限。", key="pace_delay_jitter_min"),
+    F("pace_interval_jitter_min", "间隔抖动下限", "pace", "custom", "float", 0, 1, 0.42,
+      "比例", "节奏加宽开启时，greet_interval_jitter 的生效下限。",
+      key="pace_interval_jitter_min"),
+    F("pace_pre_click_max_min", "点前停顿下限", "pace", "custom", "float", 0, 10, 0.50,
+      "秒", "节奏加宽开启时，pre_click_max 的生效下限。", key="pace_pre_click_max_min"),
+    F("pace_long_look_chance_min", "长浏览概率下限", "pace", "custom", "float", 0, 1, 0.07,
+      "概率", "节奏加宽开启时，long_look_chance 的生效下限。",
+      key="pace_long_look_chance_min"),
+    F("pace_long_look_factor_min", "长浏览倍率下限", "pace", "custom", "float", 1, 10, 1.70,
+      "倍", "节奏加宽开启时，long_look_factor 的生效下限。",
+      key="pace_long_look_factor_min"),
+    F("pace_break_spread", "休息时长摊开比例", "pace", "custom", "float", 0.05, 0.95, 0.55,
+      "比例", "休息时长围绕中值摊开的比例：越小摊得越开（0.55=当前默认）。",
+      key="pace_break_spread"),
+    F("pace_break_min_gap", "休息摊开最小间隔", "pace", "custom", "float", 0, 600, 4.0,
+      "秒", "休息摊开后的最小间隔（秒）。", key="pace_break_min_gap"),
+
+    # ---------------- 判定与读取 ----------------
+    F("keyword_min_hits", "关键词最低命中数", "judge", "cfg", "int", 0, 5, 1,
+      "个", "关键词至少命中几条：1~5；0 = 不设加分门槛。改动会影响放行人数。",
+      key="keyword_min_hits"),
+    F("keyword_min_score", "关键词最低得分", "judge", "cfg", "int", 0, 1000, 3,
+      "分", "关键词最低得分（判定门槛，改动会影响放行人数）。", key="keyword_min_score"),
+    F("salary_min", "薪资筛选下限", "judge", "cfg", "float", 0, 1000000, 0.0,
+      "K", "默认薪资筛选下限（K）；0=不限。岗位画像单独设置时以画像为准。", key="salary_min"),
+    F("salary_max", "薪资筛选上限", "judge", "cfg", "float", 0, 1000000, 0.0,
+      "K", "默认薪资筛选上限（K）；0=不限。岗位画像单独设置时以画像为准。", key="salary_max"),
+    F("ai_prefilter", "AI 预筛选抽样人数", "judge", "cfg", "int", 0, 100, 50,
+      "人", "AI 预筛选每岗抽样人数。", key="ai_prefilter"),
+    F("ai_page", "AI 每页人数", "judge", "cfg", "int", 1, 200, 10,
+      "人/页", "AI 每页处理人数。", key="ai_page"),
+    F("ai_min_score", "AI 最低分", "judge", "cfg", "int", 0, 100, 60,
+      "分", "AI 判定最低分。", key="ai_min_score"),
+    F("ai_batch", "AI 批量人数", "judge", "cfg", "int", 1, 100, 10,
+      "人", "AI 批量判定人数。", key="ai_batch"),
+    F("ai_timeout", "AI 请求超时", "judge", "cfg", "float", 1, 600, 40.0,
+      "秒", "单次 AI 请求超时。", key="ai_timeout"),
+    F("ai_similar", "AI 相似对照数", "judge", "cfg", "int", 0, 100, 1,
+      "人", "相似候选人对照样本数。", key="ai_similar"),
+    F("ai_max_calls", "AI 调用上限", "judge", "cfg", "int", 0, 1000000, 0,
+      "次", "AI 调用次数上限；0=不限。", key="ai_max_calls"),
+    F("learn_fewshot", "少样本参考条数", "judge", "cfg", "int", 0, 100, 6,
+      "条", "学习/少样本参考条数。", key="learn_fewshot"),
+    F("scan_max", "每轮扫描人数", "judge", "cfg", "int", 1, 1000, 10,
+      "人", "每轮扫描最多读取候选人数。", key="scan_max"),
+    F("scan_rounds", "每岗扫描轮数", "judge", "cfg", "int", 1, 1000, 40,
+      "轮", "每岗扫描轮数上限。", key="scan_rounds"),
+    F("detail_wait", "详情加载等待", "judge", "cfg", "float", 0, 120, 3.0,
+      "秒", "等待详情加载时长。", key="detail_wait"),
+    F("detail_scroll_rounds", "详情滚动轮数", "judge", "cfg", "int", 0, 500, 12,
+      "轮", "详情面板滚动读取轮数。", key="detail_scroll_rounds"),
+    F("cross_max_per_batch", "跨岗补救每批上限", "judge", "cfg", "int", 0, 1000, 5,
+      "人", "跨岗补救每批最多补招呼人数。", key="cross_max_per_batch"),
+    F("cross_max_per_post", "跨岗补救每岗上限", "judge", "cfg", "int", 0, 200, 3,
+      "人", "跨岗补救每岗最多补招呼人数。", key="cross_max_per_post"),
+    F("cross_margin", "跨岗补救分数余量", "judge", "cfg", "int", 0, 100, 1,
+      "分", "跨岗补救分数余量。", key="cross_margin"),
+    F("scan_first", "开始前先试判扫描", "judge", "cfg", "bool", 0, 1, False,
+      "", "开启后每岗开始前先做试判扫描。", key="scan_first"),
+    F("detail_scroll", "详情自动滚动读取", "judge", "cfg", "bool", 0, 1, True,
+      "", "开启后在详情面板自动滚动读取更多内容。", key="detail_scroll"),
+    F("panel_read", "读取右侧详情面板", "judge", "cfg", "bool", 0, 1, False,
+      "", "开启后读取右侧详情面板正文（会改变读取路径与耗时）。", key="panel_read"),
+    F("detail_check", "详情复核", "judge", "cfg", "bool", 0, 1, True,
+      "", "开启后对详情做复核判定。", key="detail_check"),
+    F("detail_walk", "详情逐项读取", "judge", "cfg", "bool", 0, 1, True,
+      "", "开启后详细读取候选人各项信息。", key="detail_walk"),
+    F("dedupe_cross_batch", "跨批去重", "judge", "cfg", "bool", 0, 1, True,
+      "", "开启后同一账号历史已打过的人不再重复打招呼。", key="dedupe_cross_batch"),
+    F("cross_rescue", "跨岗补救", "judge", "cfg", "bool", 0, 1, False,
+      "", "开启后本岗不够时按余量从其它岗位补救。", key="cross_rescue"),
+
+    # ---------------- 客户端与守护 ----------------
+    F("client_max_age_min", "客户端换新年龄", "client", "cfg", "float", 0, 1440, 90.0,
+      "分钟", "客户端运行超过该年龄后触发换新；0=不按年龄换新。",
+      key="client_max_age_min"),
+    F("recycle_rss_mb", "程序内存回收线", "client", "cfg", "int", 0, 20000, 0,
+      "MB", "程序内存超过该值时回收/重启；0=关闭。", key="recycle_rss_mb"),
+    F("restart_when_nodes", "节点数重启线", "client", "cfg", "int", 0, 100000, 3500,
+      "节点", "UIA 树节点数超过该值时触发客户端重启。", key="restart_when_nodes"),
+    F("restart_read_p50", "读取耗时重启线", "client", "cfg", "float", 0, 300, 2.5,
+      "秒", "读取耗时 P50 超过该值时触发重启。", key="restart_read_p50"),
+    F("restart_rss_mb", "客户端内存重启线", "client", "cfg", "int", 0, 50000, 2500,
+      "MB", "客户端内存超过该值时触发重启。", key="restart_rss_mb"),
+    F("client_guard_wait", "客户端守护等待", "client", "cfg", "float", 0, 3600, 20.0,
+      "秒", "客户端守护等待时长。", key="client_guard_wait"),
+    F("lock_wait", "锁屏等待上限", "client", "cfg", "float", 0, 86400, 7200.0,
+      "秒", "锁屏/解锁等待上限。", key="lock_wait"),
+    F("login_wait", "登录恢复等待", "client", "cfg", "float", 0, 3600, 90.0,
+      "秒", "等待登录态恢复时长。", key="login_wait"),
+    F("launch_timeout", "客户端启动超时", "client", "cfg", "float", 0, 600, 30.0,
+      "秒", "客户端启动等待超时。", key="launch_timeout"),
+    F("element_timeout", "元素查找超时", "client", "cfg", "float", 0, 300, 10.0,
+      "秒", "UIA 元素查找超时。", key="element_timeout"),
+    F("rebuild_after_scrolls", "重建触发滚动屏数", "client", "cfg", "int", 0, 1000, 20,
+      "屏", "连续滚动多少屏后触发列表重建。", key="rebuild_after_scrolls"),
+    F("rebuild_max_per_post", "每岗重建上限", "client", "cfg", "int", 0, 1000, 20,
+      "次", "每岗最多重建列表次数。", key="rebuild_max_per_post"),
+    F("client_guard", "客户端守护", "client", "cfg", "bool", 0, 1, True,
+      "", "开启后客户端未就绪时等待/拉回而不是直接失败。", key="client_guard"),
+    F("client_guard_restart", "守护时允许重启", "client", "cfg", "bool", 0, 1, False,
+      "", "开启后客户端守护等待无效时允许自动重启客户端。", key="client_guard_restart"),
+    F("restart_client", "自动重启客户端", "client", "cfg", "bool", 0, 1, False,
+      "", "开启后满足重启阈值时自动重启客户端。", key="restart_client"),
+
+    # ---------------- 调优与守护 ----------------
+    F("rebuild_min_nodes", "重建最小节点数", "guard", "tuning", "int", 0, 100000, 0,
+      "节点", "低于该节点数不触发自动重建；0=不限制。",
+      attr="REBUILD_MIN_NODES", bg_attr="REBUILD_MIN_NODES"),
+    F("rebuild_danger_nodes", "危险重建节点数", "guard", "tuning", "int", 100, 200000, 3000,
+      "节点", "节点数超过该值时触发危险重建。",
+      attr="REBUILD_DANGER_NODES", bg_attr="REBUILD_DANGER_NODES"),
+    F("rebuild_min_gap", "重建最小间隔", "guard", "tuning", "float", 0, 7200, 60.0,
+      "秒", "两次重建最小间隔（秒）。",
+      attr="REBUILD_MIN_GAP", bg_attr="REBUILD_MIN_GAP"),
+    F("health_every", "健康采样间隔", "guard", "tuning", "int", 1, 1000, 10,
+      "人", "每判多少人采样一次健康节点数。",
+      attr="HEALTH_EVERY", bg_attr="HEALTH_EVERY"),
+    F("restart_max_per_post", "每岗重启上限", "guard", "tuning", "int", 0, 100, 2,
+      "次", "每岗最多客户端重启次数。",
+      attr="RESTART_MAX_PER_POST", bg_attr="RESTART_MAX_PER_POST"),
+    F("restart_gap_sec", "重启最小间隔", "guard", "tuning", "float", 0, 7200, 420.0,
+      "秒", "两次客户端重启最小间隔（秒）。",
+      attr="RESTART_GAP_SEC", bg_attr="RESTART_GAP_SEC"),
+    F("rebuild_fail_cap", "连续重建失败放弃", "guard", "tuning", "int", 0, 100, 3,
+      "次", "同一岗重建连续失败多少次后停止重建（0=不封顶）。",
+      attr="REBUILD_FAIL_CAP"),
+    F("rss_hard_mb", "程序内存硬线", "guard", "tuning", "int", 500, 50000, 3000,
+      "MB", "程序内存硬线，超过直接重启客户端。", attr="RSS_HARD_MB"),
+    F("rss_hard_cooldown", "内存硬线冷却", "guard", "tuning", "float", 0, 7200, 180.0,
+      "秒", "内存硬线触发后的冷却时间（秒）。", attr="RSS_HARD_COOLDOWN"),
+    F("stall_min", "卡死判定分钟", "guard", "env", "int", 0, 600, 3,
+      "分钟", "日志连续多少分钟无进展时记录卡死证据；0=关闭。", env="BOSS_STALL_MIN"),
+    F("failproof_stall_sec", "看门狗卡死阈值", "guard", "env", "float", 120, 14400, 900.0,
+      "秒", "卡死看门狗判定秒数（最低 120）。", env="BOSS_FAILPROOF_STALL_SEC"),
+    F("failproof_snap_sec", "看门狗快照间隔", "guard", "env", "float", 20, 3600, 60.0,
+      "秒", "看门狗快照间隔秒数（最低 20）。", env="BOSS_FAILPROOF_SNAP_SEC"),
+    F("failproof_hard_exit_sec", "看门狗硬退出阈值", "guard", "env", "float", 0, 3600, 0.0,
+      "秒", "卡死超过该秒数直接硬退出进程；0=关闭硬退出（只记快照/日志）。",
+      env="BOSS_FAILPROOF_HARD_EXIT_SEC"),
+    F("navwait_secs", "导航等待上限", "guard", "env", "float", 10, 1800, 240.0,
+      "秒", "导航/刷新等待上限秒数。", env="BOSS_NAVWAIT_SECS"),
+    F("clientback_secs", "客户端回落等待", "guard", "env", "float", 30, 900, 240.0,
+      "秒", "客户端未回来时的等待秒数。", env="BOSS_CLIENTBACK_SECS"),
+    F("relaunch_max_sec", "重开等待上限", "guard", "env", "float", 30, 300, 60.0,
+      "秒", "重开客户端等待上限秒数。", env="BOSS_RELAUNCH_MAX_SEC"),
+    F("panelf_unread_abort", "连续读空简历停批", "guard", "env", "int", 1, 100, 3,
+      "人", "连续多少位候选人简历正文读不到就停批。", env="BOSS_PANELF_UNREAD_ABORT"),
+    F("panelfast_risk_every", "慢速风控检查间隔", "guard", "env", "float", 0, 10000, 20.0,
+      "人", "每处理多少人做一次慢速风控检查；0=关闭。",
+      env="BOSS_PANELFAST_RISK_EVERY"),
+]
+
+FIELD_BY_ID = {f["id"]: f for f in FIELDS}
+
+TAB_GROUPS = [
+    ("目标与持续", [
+        ("stop_core", "目标与停止阈值（原生 config）", "保存后同步写入 config.json 的 greet 段；其它界面改过的同类数值以最新 config 为准。"),
+        ("rescue", "零增益、补扫与持续续命", "这些阈值控制「没打够/池子干了时，程序继续找人的力度」；0 一般表示关闭对应机制。"),
+        ("dup", "重复率阈值（每岗独立统计）", "与首页「重复率设置」共用同一个 repeat-policy.json，保存后两边同步。"),
+    ]),
+    ("节奏与风控", [
+        ("rhythm", "基础节奏与风控（原生 config）", "改动会真实影响点击、间隔、休息和风控检查频率；请谨慎调整。"),
+        ("pace", "节奏整形（固定等待与分布下限）", "节奏整形开启时，最终值取「原值」与「下限」的较大者；想严格按原值跑，取消「启用节奏分布加宽」。"),
+    ]),
+    ("判定与读取", [
+        ("judge", "判定、读取与 AI 阈值（原生 config）", "关键词门槛、AI/扫描/详情/跨岗阈值属于判定口径，改动前请确认知道影响。"),
+    ]),
+    ("客户端与守护", [
+        ("client", "客户端换新与重启（原生 config）", "控制客户端年龄、节点数、读取耗时和内存何时触发换新/重启。"),
+        ("guard", "调优、看门狗与护栏", "调优全局与补丁层守护阈值，保存后立即应用到后续检查。"),
+    ]),
+]
+
+# ---------------------------------------------------------------------------
+# 停止条件
+# ---------------------------------------------------------------------------
+OPTIONAL_CONDITIONS = [
+    ("daily_limit", "达到程序每日打招呼上限时停止", True,
+     "程序自己的日配额（上面「程序每日打招呼上限」>0 才触发）。平台提示今日上限时仍强制停止。"),
+    ("max_consecutive_miss", "同一岗位连续未成功次数到线时停止该岗位", True,
+     "连续多少次没成功打出招呼就收这一岗；具体次数见「目标与持续」。"),
+    ("post_timeout", "单岗位运行超时后停止该岗位", True,
+     "按「单岗超时收工」分钟数收工；填 0 表示沿用程序内置上限（约 15 小时起），取消勾选则完全关闭冻结版单岗超时。"),
+    ("gainstop", "零增益（连续零放行/干挖超时）收工", True,
+     "同一岗位没人放行达到人数线或分钟线时触发止损；关闭后人数线/分钟线都按 0 处理。"),
+    ("zero_pool_stop", "连续零判定岗位达到阈值时停止整批", True,
+     "连续多少个岗位零判定零招呼后停批；具体岗数见「目标与持续」。"),
+    ("dupkey_stop", "重复率超过阈值时停止整批", False,
+     "每岗独立统计最近窗口内「已联系」占比，达到阈值时停止本批；不勾选则只记日志。"),
+    ("pool_exhausted", "候选池见底（列表到底）就停止本岗，不做自动续命", False,
+     "勾选后：列表到底不再自动放宽筛选、再搜、补打或额外重建/F5 续命，直接收这一岗（原有阈值保留但不使用）。"),
+]
+
+LOCKED_CONDITIONS = [
+    ("platform_limit", "平台今日主动沟通上限 / 付费墙 / 权益额度用尽", "平台强制拦截，不可关闭。"),
+    ("risk_wall", "登录失效、验证码、安全验证、风控页", "需要人工处理，不可关闭。"),
+    ("user_stop", "操作者点击停止/暂停或关闭程序", "人工控制始终有效。"),
+    ("client_lost", "BOSS 客户端窗口丢失、进程崩溃无法拉回、UIA 树死亡无法恢复", "稳定性硬闸，不可关闭。"),
+    ("filter_fail", "筛选校验失败 / 预检不通过 / 筛选半生效", "不拿没筛过的列表打人，不可关闭。"),
+    ("safety_guard", "防呆护栏触发（窗口被遮挡、无法聚焦、按钮异常、机械故障保护等）", "保护现场与账号，不可关闭。"),
+    ("target_done", "达到目标次数（正常收工）", "正常完成逻辑，不可关闭；「永不停」模式只关可选停止条件，并把本批每岗目标临时拉到上限 500。"),
+]
+LOCKED_IDS = {x[0] for x in LOCKED_CONDITIONS}
+
+DEFAULT_CONDITIONS = {cid: bool(default) for cid, _l, default, _d in OPTIONAL_CONDITIONS}
+DEFAULT_CONDITIONS.update({cid: True for cid in LOCKED_IDS})
+
+# ---------------------------------------------------------------------------
+# 持续模式
+# ---------------------------------------------------------------------------
+_RHYTHM_STD = {
+    "greet_interval_min": 0.2, "greet_interval_max": 0.55, "greet_interval_jitter": 0.3,
+    "delay_jitter": 0.15, "pre_click_min": 0.1, "pre_click_max": 0.3,
+    "long_look_chance": 0.04, "long_look_factor": 1.8,
+    "break_every": 35, "break_seconds_min": 15.0, "break_seconds_max": 15.0,
+    "pace_widen": True, "pace_speed": 0.80, "pace_mid": 0.90, "pace_jitter": 0.30,
+    "pace_delay_jitter_min": 0.32, "pace_interval_jitter_min": 0.42,
+    "pace_pre_click_max_min": 0.50, "pace_long_look_chance_min": 0.07,
+    "pace_long_look_factor_min": 1.70, "pace_break_spread": 0.55,
+    "pace_break_min_gap": 4.0,
+}
+
+MODES = [
+    {
+        "id": "standard", "label": "标准",
+        "desc": "保持当前默认策略：正常的目标/零增益/补扫/池干放宽，不改变节奏与安全闸。适合日常使用。",
+        "conditions": {
+            "daily_limit": True, "max_consecutive_miss": True, "post_timeout": True,
+            "gainstop": True, "zero_pool_stop": True, "dupkey_stop": False,
+            "pool_exhausted": False,
+        },
+        "thresholds": dict({
+            "default_greet_count": 50, "daily_limit": 0,
+            "max_consecutive_miss": 5, "post_timeout_min": 0,
+            "gainstop_people": 120, "gainstop_min": 12, "gainstop_rescues": 3,
+            "gainstop_f5": 1, "gainstop_total_min": 30,
+            "fill_rounds": 2, "fill_max_min": 45.0, "endurance_rescues": 3,
+            "zeropool_stop": 2, "batch_per_post": 1000, "batch_per_run": 2000,
+            "search_more": 1, "relax_levels": 2, "pooldry_stages": 9,
+            "pooldry_max_min": 20, "steady_retry": 2, "steady_early": 90.0,
+            "steady_max_min": 15.0, "steady_settle": 3.0, "steady_ttl_min": 720,
+            "steady_long_total": 150, "steady_long_posts": 3, "steady_mem_mb": 1200.0,
+            "dup_window": 30, "dup_percent": 80,
+        }, **_RHYTHM_STD),
+    },
+    {
+        "id": "cautious", "label": "谨慎",
+        "desc": "低速保号：间隔更长、休息更勤，零增益/重复率更早停止，放宽和补打更少。适合新号、风控期或需要保守跑的场景。",
+        "conditions": {
+            "daily_limit": True, "max_consecutive_miss": True, "post_timeout": True,
+            "gainstop": True, "zero_pool_stop": True, "dupkey_stop": True,
+            "pool_exhausted": False,
+        },
+        "thresholds": dict({
+            "default_greet_count": 50, "daily_limit": 0,
+            "max_consecutive_miss": 3, "post_timeout_min": 60,
+            "gainstop_people": 60, "gainstop_min": 8, "gainstop_rescues": 1,
+            "gainstop_f5": 0, "gainstop_total_min": 15,
+            "fill_rounds": 1, "fill_max_min": 30.0, "endurance_rescues": 1,
+            "zeropool_stop": 1, "batch_per_post": 300, "batch_per_run": 600,
+            "search_more": 0, "relax_levels": 1, "pooldry_stages": 4,
+            "pooldry_max_min": 10, "steady_retry": 1, "steady_early": 90.0,
+            "steady_max_min": 10.0, "steady_settle": 4.0, "steady_ttl_min": 60,
+            "steady_long_total": 150, "steady_long_posts": 3, "steady_mem_mb": 1000.0,
+            "dup_window": 30, "dup_percent": 70,
+            "greet_interval_min": 0.5, "greet_interval_max": 1.2,
+            "greet_interval_jitter": 0.35, "delay_jitter": 0.2,
+            "pre_click_min": 0.15, "pre_click_max": 0.4,
+            "long_look_chance": 0.06, "long_look_factor": 1.8,
+            "break_every": 25, "break_seconds_min": 20.0, "break_seconds_max": 30.0,
+            "pace_widen": True, "pace_speed": 0.90, "pace_mid": 0.95,
+            "pace_jitter": 0.25, "pace_delay_jitter_min": 0.32,
+            "pace_interval_jitter_min": 0.42, "pace_pre_click_max_min": 0.50,
+            "pace_long_look_chance_min": 0.07, "pace_long_look_factor_min": 1.70,
+            "pace_break_spread": 0.55, "pace_break_min_gap": 4.0,
+        }),
+    },
+    {
+        "id": "steady", "label": "稳妥长跑",
+        "desc": "推荐挂机：更高零增益线、更多补打/续命/再搜，单岗更耐跑且断点保鲜更长；重复率只记日志不停批。适合长时间连续打招呼。",
+        "conditions": {
+            "daily_limit": True, "max_consecutive_miss": True, "post_timeout": True,
+            "gainstop": True, "zero_pool_stop": True, "dupkey_stop": False,
+            "pool_exhausted": False,
+        },
+        "thresholds": dict({
+            "default_greet_count": 50, "daily_limit": 0,
+            "max_consecutive_miss": 8, "post_timeout_min": 0,
+            "gainstop_people": 200, "gainstop_min": 20, "gainstop_rescues": 4,
+            "gainstop_f5": 2, "gainstop_total_min": 45,
+            "fill_rounds": 3, "fill_max_min": 60.0, "endurance_rescues": 5,
+            "zeropool_stop": 2, "batch_per_post": 1500, "batch_per_run": 3000,
+            "search_more": 2, "relax_levels": 5, "pooldry_stages": 9,
+            "pooldry_max_min": 30, "steady_retry": 3, "steady_early": 120.0,
+            "steady_max_min": 20.0, "steady_settle": 3.0, "steady_ttl_min": 1440,
+            "steady_long_total": 150, "steady_long_posts": 3, "steady_mem_mb": 1200.0,
+            "dup_window": 30, "dup_percent": 80,
+        }, **_RHYTHM_STD),
+    },
+    {
+        "id": "surge", "label": "冲量",
+        "desc": "高上限快节奏：更大的批次上限、更多续命/补扫/放宽，间隔更短；仍保留平台/验证/安全硬闸。适合短时集中冲量。",
+        "conditions": {
+            "daily_limit": True, "max_consecutive_miss": True, "post_timeout": True,
+            "gainstop": True, "zero_pool_stop": True, "dupkey_stop": False,
+            "pool_exhausted": False,
+        },
+        "thresholds": dict({
+            "default_greet_count": 50, "daily_limit": 0,
+            "max_consecutive_miss": 12, "post_timeout_min": 0,
+            "gainstop_people": 300, "gainstop_min": 30, "gainstop_rescues": 5,
+            "gainstop_f5": 2, "gainstop_total_min": 60,
+            "fill_rounds": 3, "fill_max_min": 90.0, "endurance_rescues": 6,
+            "zeropool_stop": 3, "batch_per_post": 2000, "batch_per_run": 5000,
+            "search_more": 2, "relax_levels": 5, "pooldry_stages": 9,
+            "pooldry_max_min": 45, "steady_retry": 3, "steady_early": 90.0,
+            "steady_max_min": 20.0, "steady_settle": 2.0, "steady_ttl_min": 720,
+            "steady_long_total": 150, "steady_long_posts": 3, "steady_mem_mb": 1200.0,
+            "dup_window": 30, "dup_percent": 80,
+            "greet_interval_min": 0.15, "greet_interval_max": 0.4,
+            "greet_interval_jitter": 0.25, "delay_jitter": 0.12,
+            "pre_click_min": 0.08, "pre_click_max": 0.25,
+            "long_look_chance": 0.04, "long_look_factor": 1.8,
+            "break_every": 50, "break_seconds_min": 10.0, "break_seconds_max": 15.0,
+            "pace_widen": True, "pace_speed": 0.65, "pace_mid": 0.80,
+            "pace_jitter": 0.25, "pace_delay_jitter_min": 0.20,
+            "pace_interval_jitter_min": 0.25, "pace_pre_click_max_min": 0.25,
+            "pace_long_look_chance_min": 0.04, "pace_long_look_factor_min": 1.80,
+            "pace_break_spread": 0.55, "pace_break_min_gap": 4.0,
+        }),
+    },
+    {
+        "id": "never", "label": "永不停",
+        "desc": (
+            "长跑控制变量：关闭全部可选停止条件（程序日上限、连续未成功、单岗超时、零增益、"
+            "连续零判定、重复率；候选池见底也不收工），补打/续命/再搜/放宽/批次上限/断点保鲜"
+            "拉到当前上限，不改节奏/词表/判定口径。平台上限、验证码/登录、安全护栏仍生效；"
+            "每岗达到目标次数也会正常收工，但本模式会把默认目标和本批内存计划里的每岗目标"
+            "临时拉到上限 500（不改保存的岗位方案），单次批次上限 20000。"
+        ),
+        "conditions": {
+            "daily_limit": False, "max_consecutive_miss": False,
+            "post_timeout": False, "gainstop": False,
+            "zero_pool_stop": False, "dupkey_stop": False,
+            "pool_exhausted": False,
+        },
+        "thresholds": dict({
+            "default_greet_count": 500, "daily_limit": 0,
+            "max_consecutive_miss": 9999, "post_timeout_min": 0,
+            "gainstop_people": 0, "gainstop_min": 0, "gainstop_rescues": 100,
+            "gainstop_f5": 20, "gainstop_total_min": 0,
+            "fill_rounds": 6, "fill_max_min": 0.0, "endurance_rescues": 100,
+            "zeropool_stop": 0, "batch_per_post": 5000, "batch_per_run": 20000,
+            "search_more": 5, "relax_levels": 20, "pooldry_stages": 30,
+            "pooldry_max_min": 0, "steady_retry": 50,
+            "steady_max_min": 0.0, "steady_ttl_min": 10080,
+            "dup_window": 30, "dup_percent": 100,
+        }),
+    },
+    {
+        "id": "custom", "label": "自定义",
+        "desc": "完全按你下面手动设置的条件和阈值执行；修改任何条件或数值都会自动切到自定义。",
+        "conditions": {}, "thresholds": {},
+    },
+]
+MODE_BY_ID = {m["id"]: m for m in MODES}
+
+
+# ---------------------------------------------------------------------------
+# 策略读取/校验/保存
+# ---------------------------------------------------------------------------
+def default_thresholds(include_config=True, include_repeat=True):
+    vals = {}
+    for spec in FIELDS:
+        vals[spec["id"]] = spec["default"]
+    if include_config:
+        grep = read_cfg_greet()
+        for fid, v in cfg_values_from_greet(grep).items():
+            vals[fid] = v
+    if include_repeat:
+        rp = read_repeat_policy()
+        vals["dup_window"] = rp["window"]
+        vals["dup_percent"] = rp["percent"]
+    return vals
+
+
+def _coerce(spec, raw):
+    kind = spec["kind"]
+    if kind == "bool":
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, (int, float)):
+            if raw in (0, 1):
+                return bool(raw)
+        s = str(raw).strip().lower()
+        if s in ("1", "true", "on", "yes", "是", "开"):
+            return True
+        if s in ("0", "false", "off", "no", "否", "关", ""):
+            return False
+        raise ValueError("只能是开/关")
+    s = str(raw).strip()
+    if s == "":
+        raise ValueError("不能为空")
+    if kind == "int":
+        try:
+            v = int(s)
+        except Exception:
+            try:
+                fv = float(s)
+                if not fv.is_integer():
+                    raise ValueError()
+                v = int(fv)
+            except Exception:
+                raise ValueError("需要整数")
+    else:
+        try:
+            v = float(s)
+        except Exception:
+            raise ValueError("需要数字")
+        if v != v or v in (float("inf"), float("-inf")):
+            raise ValueError("数值无效")
+    lo, hi = spec["min"], spec["max"]
+    if v < lo or v > hi:
+        raise ValueError("超出范围 %s–%s" % (lo, hi))
+    return v
+
+
+def validate_policy_data(conditions, thresholds):
+    conds = {}
+    for cid, _label, default, _desc in OPTIONAL_CONDITIONS:
+        v = conditions.get(cid, default) if isinstance(conditions, dict) else default
+        conds[cid] = bool(v)
+    for cid in LOCKED_IDS:
+        conds[cid] = True
+    vals = {}
+    errors = []
+    for spec in FIELDS:
+        fid = spec["id"]
+        raw = thresholds.get(fid, spec["default"]) if isinstance(thresholds, dict) else spec["default"]
+        try:
+            vals[fid] = _coerce(spec, raw)
+        except ValueError as exc:
+            errors.append("%s：%s" % (spec["label"], exc))
+            vals[fid] = spec["default"]
+    # 跨字段关系
+    if vals["greet_interval_max"] < vals["greet_interval_min"]:
+        errors.append("打招呼最大间隔不能小于最小间隔")
+    if vals["pre_click_max"] < vals["pre_click_min"]:
+        errors.append("点击前最长停顿不能小于最短停顿")
+    if vals["break_seconds_max"] < vals["break_seconds_min"]:
+        errors.append("最长休息时长不能小于最短休息时长")
+    if vals["batch_per_run"] < vals["batch_per_post"]:
+        errors.append("单次批次上限不能小于单岗上限")
+    if vals["salary_max"] > 0 and vals["salary_min"] > 0 \
+            and vals["salary_max"] < vals["salary_min"]:
+        errors.append("薪资筛选上限不能小于薪资筛选下限")
+    if errors:
+        head = "；".join(errors[:8])
+        if len(errors) > 8:
+            head += "；……共 %d 项" % len(errors)
+        raise ValueError(head)
+    return {"conditions": conds, "thresholds": vals}
+
+
+def read_cfg_greet(path=None):
+    path = path or _cfg_path()
+    doc = _read_json(path, default={})
+    if not isinstance(doc, dict):
+        return {}
+    g = doc.get("greet")
+    return g if isinstance(g, dict) else {}
+
+
+def cfg_values_from_greet(greet):
+    out = {}
+    if not isinstance(greet, dict):
+        return out
+    for spec in FIELDS:
+        if spec["src"] != "cfg":
+            continue
+        fid = spec["id"]
+        if spec["key"] in greet:
+            raw = greet.get(spec["key"])
+            if raw is None:
+                continue
+            try:
+                out[fid] = _coerce(spec, raw)
+            except Exception:
+                pass
+    return out
+
+
+def read_repeat_policy():
+    default = {"window": 30, "percent": 80, "stop": False}
+    p = _repeat_path()
+    doc = _read_json(p, default=None)
+    if not isinstance(doc, dict):
+        return default
+    try:
+        w = int(doc.get("window", 30))
+        pc = int(doc.get("percent", 80))
+        if not (5 <= w <= 500) or not (1 <= pc <= 100):
+            return default
+        return {"window": w, "percent": pc, "stop": bool(doc.get("stop", False))}
+    except Exception:
+        return default
+
+
+def default_policy(include_config=True, include_repeat=True):
+    rp = read_repeat_policy() if include_repeat else {"window": 30, "percent": 80, "stop": False}
+    conds = dict(DEFAULT_CONDITIONS)
+    conds["dupkey_stop"] = bool(rp.get("stop", False)) if include_repeat else False
+    return {
+        "version": VERSION,
+        "mode": "standard",
+        "conditions": conds,
+        "thresholds": default_thresholds(include_config=include_config,
+                                         include_repeat=include_repeat),
+        "updated_at": "",
+        "_exists": False,
+    }
+
+
+_CACHE_LOCK = threading.RLock()
+_CACHE = {"key": None, "policy": None}
+
+
+def _read_raw_policy(path):
+    try:
+        with io.open(path, encoding="utf-8-sig") as f:
+            doc = json.load(f)
+        return doc if isinstance(doc, dict) else None
+    except Exception:
+        return None
+
+
+def _load_policy_uncached(include_config=True, include_repeat=True):
+    path = _policy_path()
+    base = default_policy(include_config=include_config, include_repeat=include_repeat)
+    if not os.path.isfile(path):
+        base["_exists"] = False
+        return base
+    doc = _read_raw_policy(path)
+    if not isinstance(doc, dict):
+        base["_exists"] = True
+        base["_bad"] = True
+        return base
+    conds = dict(base["conditions"])
+    raw_c = doc.get("conditions")
+    if isinstance(raw_c, dict):
+        for cid, _l, _d, _desc in OPTIONAL_CONDITIONS:
+            if cid in raw_c:
+                conds[cid] = bool(raw_c[cid])
+    vals = dict(base["thresholds"])
+    raw_t = doc.get("thresholds")
+    if isinstance(raw_t, dict):
+        for spec in FIELDS:
+            fid = spec["id"]
+            # 原生 cfg 阈值以 config.json 当前值为准（如果存在）；其它以策略文件为准。
+            if spec["src"] == "cfg" and include_config:
+                continue
+            if fid in raw_t:
+                try:
+                    vals[fid] = _coerce(spec, raw_t[fid])
+                except Exception:
+                    pass
+    if include_repeat:
+        rp = read_repeat_policy()
+        vals["dup_window"] = rp["window"]
+        vals["dup_percent"] = rp["percent"]
+        conds["dupkey_stop"] = bool(rp.get("stop", False))
+    if include_config:
+        # 用 config 覆盖全部 cfg 字段（缺失的保持策略/默认值）
+        cfg_vals = cfg_values_from_greet(read_cfg_greet())
+        for spec in FIELDS:
+            if spec["src"] == "cfg" and spec["id"] in cfg_vals:
+                vals[spec["id"]] = cfg_vals[spec["id"]]
+    # 跨字段修复（文件被手改坏时不让运行期崩）
+    try:
+        if vals["greet_interval_max"] < vals["greet_interval_min"]:
+            vals["greet_interval_max"] = vals["greet_interval_min"]
+        if vals["pre_click_max"] < vals["pre_click_min"]:
+            vals["pre_click_max"] = vals["pre_click_min"]
+        if vals["break_seconds_max"] < vals["break_seconds_min"]:
+            vals["break_seconds_max"] = vals["break_seconds_min"]
+        if vals["batch_per_run"] < vals["batch_per_post"]:
+            vals["batch_per_run"] = vals["batch_per_post"]
+    except Exception:
+        pass
+    mode = str(doc.get("mode") or "standard")
+    if mode not in MODE_BY_ID:
+        mode = "custom"
+    return {
+        "version": VERSION,
+        "mode": mode,
+        "conditions": conds,
+        "thresholds": vals,
+        "updated_at": str(doc.get("updated_at") or ""),
+        "_exists": True,
+    }
+
+
+def _sig():
+    out = []
+    for p in (_policy_path(), _cfg_path(), _repeat_path()):
+        try:
+            st = os.stat(p)
+            out.append((p, int(st.st_mtime_ns), int(st.st_size)))
+        except Exception:
+            out.append((p, None, None))
+    return tuple(out)
+
+
+def load_policy(fresh=False, include_config=True, include_repeat=True):
+    with _CACHE_LOCK:
+        if not fresh and include_config and include_repeat:
+            key = _sig()
+            if _CACHE["key"] == key and _CACHE["policy"] is not None:
+                return _CACHE["policy"]
+        pol = _load_policy_uncached(include_config=include_config,
+                                    include_repeat=include_repeat)
+        if include_config and include_repeat:
+            _CACHE["key"] = _sig()
+            _CACHE["policy"] = pol
+        return pol
+
+
+def get_policy():
+    # 热路径（如 _post_timeout）直接吃缓存，不做磁盘 stat；保存/开批时
+    # sync_runtime 走 load_policy() 按 mtime 复核。
+    with _CACHE_LOCK:
+        pol = _CACHE["policy"]
+    if pol is not None:
+        return pol
+    return load_policy(fresh=True)
+
+
+def _invalidate_cache():
+    with _CACHE_LOCK:
+        _CACHE["key"] = None
+        _CACHE["policy"] = None
+
+
+def _write_policy_file(pol, log=None):
+    path = _policy_path()
+    out = {
+        "version": VERSION,
+        "mode": pol.get("mode") or "custom",
+        "conditions": {k: bool(v) for k, v in (pol.get("conditions") or {}).items()},
+        "thresholds": {k: v for k, v in (pol.get("thresholds") or {}).items()},
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    bak = _backup(path)
+    _write_json_atomic(path, out, log=log)
+    _invalidate_cache()
+    return bak
+
+
+def write_native_config(cfg_vals, log=None):
+    """只更新 config.json 的 greet 原生阈值，保留全部其它键，先备份。"""
+    path = _cfg_path()
+    doc = _read_json(path, default=None)
+    if not isinstance(doc, dict):
+        # 读不了就绝不覆盖：宁可报错让用户知道
+        if os.path.isfile(path):
+            raise RuntimeError("config.json 无法解析，已中止保存以保护原配置")
+        doc = {}
+    greet = doc.get("greet")
+    if not isinstance(greet, dict):
+        greet = {}
+        doc["greet"] = greet
+    for spec in FIELDS:
+        if spec["src"] != "cfg":
+            continue
+        fid = spec["id"]
+        if fid in cfg_vals:
+            greet[spec["key"]] = cfg_vals[fid]
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    bak = _backup(path, ".bak_stopctl_" + ts)
+    _write_json_atomic(path, doc, log=log)
+    return bak
+
+
+def write_repeat_policy(window, percent, stop, log=None):
+    p = _repeat_path()
+    folder = os.path.dirname(p)
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except Exception:
+        pass
+    _backup(p)
+    _write_json_atomic(p, {"window": int(window), "percent": int(percent),
+                           "stop": bool(stop)}, log=log)
+
+
+# ---------------------------------------------------------------------------
+# 运行期生效
+# ---------------------------------------------------------------------------
+def effective_env_values(pol):
+    th = pol["thresholds"]
+    cond = pol["conditions"]
+    env = {}
+    for spec in FIELDS:
+        if spec["src"] != "env":
+            continue
+        env[spec["env"]] = _num_text(th[spec["id"]])
+    gain_on = bool(cond.get("gainstop", True))
+    if not gain_on:
+        env["BOSS_GAINSTOP_PEOPLE"] = "0"
+        env["BOSS_GAINSTOP_MIN"] = "0"
+    if not bool(cond.get("zero_pool_stop", True)):
+        env["BOSS_ZEROPOOL_STOP"] = "0"
+    pool_stop = bool(cond.get("pool_exhausted", False))
+    if pool_stop:
+        for k in ("BOSS_RELAX", "BOSS_POOLDRY", "BOSS_SEARCH_MORE",
+                  "BOSS_FILL_ROUNDS", "BOSS_ENDURANCE_RESCUES",
+                  "BOSS_GAINSTOP_RESCUES", "BOSS_GAINSTOP_F5"):
+            env[k] = "0"
+    else:
+        if int(th.get("relax_levels", 2) or 0) <= 0:
+            env["BOSS_RELAX"] = "0"
+        else:
+            env["BOSS_RELAX"] = "1"
+        if int(th.get("pooldry_stages", 9) or 0) <= 0:
+            env["BOSS_POOLDRY"] = "0"
+        else:
+            env["BOSS_POOLDRY"] = "1"
+    return env
+
+
+def _update_tuning_and_pace(pol, log=None):
+    th = pol["thresholds"]
+    # ---- tuning / boss_greet 全局 ----
+    try:
+        from . import tuning as _tuning
+    except Exception:
+        _tuning = sys.modules.get("rpa_replica.tuning")
+    if _tuning is not None:
+        for attr, fid in (("REBUILD_FAIL_CAP", "rebuild_fail_cap"),
+                          ("RSS_HARD_MB", "rss_hard_mb"),
+                          ("RSS_HARD_COOLDOWN", "rss_hard_cooldown")):
+            try:
+                setattr(_tuning, attr, th[fid])
+            except Exception:
+                pass
+        try:
+            _tuning.CLIENT_MAX_AGE_MIN = float(th.get("client_max_age_min", 90.0))
+            _tuning._CLIENT_MAX_AGE_STALE = float(th.get("client_max_age_min", 90.0))
+        except Exception:
+            pass
+    try:
+        from . import boss_greet as _bg
+    except Exception:
+        _bg = sys.modules.get("rpa_replica.boss_greet")
+    if _bg is not None:
+        for attr, fid in (("REBUILD_MIN_NODES", "rebuild_min_nodes"),
+                          ("REBUILD_DANGER_NODES", "rebuild_danger_nodes"),
+                          ("REBUILD_MIN_GAP", "rebuild_min_gap"),
+                          ("HEALTH_EVERY", "health_every"),
+                          ("RESTART_MAX_PER_POST", "restart_max_per_post"),
+                          ("RESTART_GAP_SEC", "restart_gap_sec")):
+            try:
+                setattr(_bg, attr, th[fid])
+            except Exception:
+                pass
+    # ---- pace STATE ----
+    try:
+        from . import pace as _pace
+    except Exception:
+        _pace = sys.modules.get("rpa_replica.pace")
+    if _pace is not None:
+        st = getattr(_pace, "STATE", None)
+        if isinstance(st, dict):
+            try:
+                st["speed"] = _f_range(th.get("pace_speed"), 0.5, 1.0, 0.80)
+                st["mid"] = _f_range(th.get("pace_mid"), 0.6, 1.0, 0.90)
+                st["jitter"] = _f_range(th.get("pace_jitter"), 0.0, 0.6, 0.30)
+            except Exception:
+                pass
+    # ---- bigbatch caps ----
+    try:
+        from . import bigbatch as _bb
+    except Exception:
+        _bb = sys.modules.get("rpa_replica.bigbatch")
+    if _bb is not None:
+        try:
+            _bb.apply_caps(log=(log if callable(log) else (lambda *a, **k: None)))
+        except Exception:
+            pass
+
+
+def apply_runtime(pol=None, log=None):
+    """把策略应用到当前进程的 env / 模块全局 / runner；不写文件。"""
+    pol = pol or get_policy()
+    env = effective_env_values(pol)
+    for k, v in env.items():
+        try:
+            os.environ[k] = str(v)
+        except Exception:
+            pass
+    _update_tuning_and_pace(pol, log=log)
+    return env
+
+
+def snapshot_cfg(cfg):
+    out = {}
+    if cfg is None:
+        return out
+    for spec in FIELDS:
+        if spec["src"] != "cfg":
+            continue
+        try:
+            out[spec["id"]] = getattr(cfg, spec["key"])
+        except Exception:
+            pass
+    return out
+
+
+def _apply_condition_fields(cfg, configured, conditions):
+    if cfg is None:
+        return
+    try:
+        if not bool(conditions.get("daily_limit", True)):
+            cfg.daily_limit = 0
+        else:
+            if "daily_limit" in configured:
+                cfg.daily_limit = configured["daily_limit"]
+        if not bool(conditions.get("max_consecutive_miss", True)):
+            cfg.max_consecutive_miss = 999999
+        else:
+            if "max_consecutive_miss" in configured:
+                cfg.max_consecutive_miss = configured["max_consecutive_miss"]
+    except Exception:
+        pass
+
+
+def effective_cfg(cfg, pol=None):
+    if cfg is None:
+        return cfg
+    pol = pol or get_policy()
+    try:
+        eff = copy.copy(cfg)
+    except Exception:
+        eff = cfg
+    configured = snapshot_cfg(cfg)
+    _apply_condition_fields(eff, configured, pol.get("conditions") or {})
+    return eff
+
+
+# runner 弱引用登记
+_RUNNERS = []
+_RUNNER_LOCK = threading.RLock()
+
+
+def _register_runner(runner):
+    if runner is None:
+        return
+    with _RUNNER_LOCK:
+        try:
+            _RUNNERS[:] = [wr for wr in _RUNNERS if wr() is not None]
+        except Exception:
+            pass
+        for wr in _RUNNERS:
+            try:
+                if wr() is runner:
+                    return
+            except Exception:
+                continue
+        try:
+            _RUNNERS.append(weakref.ref(runner))
+        except Exception:
+            pass
+
+
+def _alive_runners(app=None):
+    out = []
+    seen = set()
+    with _RUNNER_LOCK:
+        keep = []
+        for wr in _RUNNERS:
+            try:
+                r = wr()
+            except Exception:
+                r = None
+            if r is not None:
+                keep.append(wr)
+                if id(r) not in seen:
+                    seen.add(id(r))
+                    out.append(r)
+        _RUNNERS[:] = keep
+    ar = getattr(app, "runner", None) if app is not None else None
+    if ar is not None and id(ar) not in seen:
+        seen.add(id(ar))
+        out.append(ar)
+    return out
+
+
+def _repeat_vals(pol):
+    th = pol["thresholds"]
+    return {
+        "window": int(th.get("dup_window", 30)),
+        "percent": int(th.get("dup_percent", 80)),
+        "stop": bool((pol.get("conditions") or {}).get("dupkey_stop", False)),
+    }
+
+
+def _update_runner(runner, pol, cfg_values=None, configured=None):
+    if runner is None:
+        return
+    targets = []
+    for attr in ("cfg", "_base_cfg"):
+        t = getattr(runner, attr, None)
+        if t is not None and all(t is not x for x in targets):
+            targets.append(t)
+    if cfg_values:
+        for t in targets:
+            for k, v in cfg_values.items():
+                try:
+                    setattr(t, k, v)
+                except Exception:
+                    pass
+        if configured is None:
+            configured = dict(cfg_values)
+        try:
+            runner._stopctl_configured = dict(configured)
+            runner._stopctl_cfg_values = dict(cfg_values)
+        except Exception:
+            pass
+    else:
+        configured = getattr(runner, "_stopctl_configured", None)
+        if not isinstance(configured, dict) or not configured:
+            base = targets[0] if targets else getattr(runner, "cfg", None)
+            configured = snapshot_cfg(base)
+            try:
+                runner._stopctl_configured = configured
+            except Exception:
+                pass
+    conds = pol.get("conditions") or {}
+    override_needed = ((not bool(conds.get("daily_limit", True)))
+                       or (not bool(conds.get("max_consecutive_miss", True))))
+    if override_needed:
+        # 条件关闭时不要改到与 app.greet 共享的 cfg 对象（否则界面/保存可能把
+        # 临时的 0 / 999999 当成用户值写回）。按原对象一一浅拷贝后挂回 runner。
+        clones = {}
+        for attr in ("cfg", "_base_cfg"):
+            t = getattr(runner, attr, None)
+            if t is None:
+                continue
+            cid = id(t)
+            c = clones.get(cid)
+            if c is None:
+                try:
+                    c = copy.copy(t)
+                except Exception:
+                    c = t
+                _apply_condition_fields(c, configured, conds)
+                clones[cid] = c
+            try:
+                setattr(runner, attr, c)
+            except Exception:
+                pass
+    else:
+        for t in targets:
+            _apply_condition_fields(t, configured, conds)
+    # 节奏对象是在 _timing() 首次调用时按 cfg 算出来的只读视图；配置变了或 cfg
+    # 换了对象就作废，下一次取节拍时按新值重建（否则旧 runner 还用旧的加宽结果）。
+    try:
+        runner._timing_obj = None
+    except Exception:
+        pass
+    # 活跃批次里的重复率策略：就地更新，已有窗口共享同一 dict
+    rp = _repeat_vals(pol)
+    dk = getattr(runner, "_dk_policy", None)
+    if isinstance(dk, dict):
+        dk.update(rp)
+    else:
+        try:
+            runner._dk_policy = dict(rp)
+        except Exception:
+            pass
+
+
+def _update_active_runners(app, pol, cfg_values=None):
+    cfg_map = None
+    for r in _alive_runners(app):
+        try:
+            cfg_map = cfg_map or dict(cfg_values or {})
+            _update_runner(r, pol, cfg_values=cfg_map if cfg_values else None)
+        except Exception:
+            continue
+
+
+def save_settings(app, data, log=None):
+    """校验、写盘、立即生效。返回 dict；失败抛异常（UI 显示原因）。"""
+    if not isinstance(data, dict):
+        raise ValueError("设置数据无效")
+    conds = data.get("conditions") or {}
+    thresholds = data.get("thresholds") or {}
+    norm = validate_policy_data(conds, thresholds)
+    conds, thresholds = norm["conditions"], norm["thresholds"]
+    cfg_values = {}
+    for spec in FIELDS:
+        if spec["src"] == "cfg":
+            cfg_values[spec["id"]] = thresholds[spec["id"]]
+    # 1) 原生 config（先备份，保留其它键）
+    cfg_bak = write_native_config(cfg_values, log=log)
+    # 2) 重复率策略（共用 dupkey 文件，带 .bak）
+    rp = _repeat_vals({"thresholds": thresholds, "conditions": conds})
+    try:
+        write_repeat_policy(rp["window"], rp["percent"], rp["stop"], log=log)
+    except Exception as exc:
+        raise RuntimeError("重复率策略保存失败：%s" % exc)
+    # 3) 统一策略文件
+    pol = {
+        "version": VERSION,
+        "mode": data.get("mode") if data.get("mode") in MODE_BY_ID else "custom",
+        "conditions": conds,
+        "thresholds": thresholds,
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "_exists": True,
+    }
+    pol_bak = _write_policy_file(pol, log=log)
+    # 4) 更新内存 app.greet / 运行期模块
+    greet = getattr(app, "greet", None) if app is not None else None
+    if greet is not None:
+        for fid, v in cfg_values.items():
+            try:
+                setattr(greet, FIELD_BY_ID[fid]["key"], v)
+            except Exception:
+                pass
+    apply_runtime(pol, log=log)
+    # 5) 正在跑的 runner 立即跟随（cfg / 重复率策略）
+    _update_active_runners(app, pol, cfg_values=cfg_values)
+    mode_label = (MODE_BY_ID.get(pol["mode"]) or {}).get("label", pol["mode"])
+    _say(log, "%s 设置已保存并生效：模式=%s（%s）；原生阈值 %d 项写入 config.json；策略文件 %s",
+         MARK, mode_label, pol["mode"], len(cfg_values),
+         os.path.basename(_policy_path()))
+    if pol["mode"] == "never":
+        _warn(log, "%s 永不停模式：可选停止条件全关；平台上限/验证码登录/安全护栏/"
+              "达到每岗目标次数仍会正常收工（本批目标临时拉到上限 %d，不改岗位方案）。",
+              MARK, NEVER_TARGET)
+    return {"ok": True, "policy": pol, "cfg_backup": cfg_bak, "policy_backup": pol_bak}
+
+
+# ---------------------------------------------------------------------------
+# pace._tuned 接管（让节奏整形下限也可配置）
+# ---------------------------------------------------------------------------
+def _cfg_f(cfg, key, default):
+    try:
+        v = getattr(cfg, key, default)
+        return default if v is None else float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _pace_log(log, msg, *args):
+    try:
+        from . import pace as _pace
+        fn = getattr(_pace, "_say", None)
+        if callable(fn):
+            fn(log, msg, *args)
+            return
+    except Exception:
+        pass
+    if callable(log):
+        try:
+            log((msg % args) if args else msg)
+        except Exception:
+            pass
+
+
+def _tuned_ctl(cfg, log):
+    pol = get_policy()
+    th = pol["thresholds"]
+    if not bool(th.get("pace_widen", True)):
+        return {}
+    if cfg is None:
+        return {}
+    try:
+        rhythm = str(getattr(cfg, "rhythm", "human") or "human").lower()
+    except Exception:
+        rhythm = "human"
+    if rhythm == "fixed":
+        _pace_log(log, "[节奏] rhythm=fixed：间隔/抖动保持原样，只做固定等待整形")
+        return {}
+    out = {}
+    try:
+        dj = max(_cfg_f(cfg, "delay_jitter", 0.15), float(th["pace_delay_jitter_min"]))
+        if dj > _cfg_f(cfg, "delay_jitter", 0.15):
+            out["delay_jitter"] = round(dj, 3)
+        ij = max(_cfg_f(cfg, "greet_interval_jitter", 0.30),
+                 float(th["pace_interval_jitter_min"]))
+        if ij > _cfg_f(cfg, "greet_interval_jitter", 0.30):
+            out["greet_interval_jitter"] = round(ij, 3)
+        pmax = max(_cfg_f(cfg, "pre_click_max", 0.30),
+                   float(th["pace_pre_click_max_min"]))
+        if pmax > _cfg_f(cfg, "pre_click_max", 0.30):
+            out["pre_click_max"] = round(pmax, 3)
+            out["pre_click_min"] = round(
+                min(_cfg_f(cfg, "pre_click_min", 0.10), pmax), 3)
+        lc = max(_cfg_f(cfg, "long_look_chance", 0.04),
+                 float(th["pace_long_look_chance_min"]))
+        if lc > _cfg_f(cfg, "long_look_chance", 0.04):
+            out["long_look_chance"] = round(lc, 3)
+        lf = max(_cfg_f(cfg, "long_look_factor", 1.8),
+                 float(th["pace_long_look_factor_min"]))
+        out["long_look_factor"] = round(lf, 3)
+        lo = _cfg_f(cfg, "break_seconds_min", 15.0)
+        hi = _cfg_f(cfg, "break_seconds_max", 15.0)
+        if hi > 0:
+            gap = float(th.get("pace_break_min_gap", 4.0))
+            spread = float(th.get("pace_break_spread", 0.55))
+            if hi - lo < gap:
+                mid = (lo + hi) / 2.0
+                raw_lo = mid * spread
+                lo = max(3.0, raw_lo)
+                hi = max(raw_lo + gap, mid * (2.0 - spread))
+            out["break_seconds_min"] = round(lo, 3)
+            out["break_seconds_max"] = round(hi, 3)
+    except Exception:
+        pass
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 运行期挂钩
+# ---------------------------------------------------------------------------
+NEVER_TARGET = 500     # 与 preflight / 次数硬闸允许的单岗目标上限一致
+
+
+def _never_raise_row(row):
+    """永不停模式：把本批计划里 >0 的单岗目标临时拉到上限（只改内存计划行）。"""
+    if row is None:
+        return 0
+    try:
+        old = int(getattr(row, "count", 0) or 0)
+    except Exception:
+        return 0
+    if old <= 0 or old >= NEVER_TARGET:
+        return 0
+    try:
+        row.count = NEVER_TARGET
+        note = str(getattr(row, "note", "") or "")
+        tag = "永不停→上限%d（原%d）" % (NEVER_TARGET, old)
+        try:
+            row.note = (tag + ("；" + note if note else ""))
+        except Exception:
+            pass
+        return old
+    except Exception:
+        return 0
+
+
+def _never_max_targets(plan, log=None):
+    """永不停模式：本批所有岗位目标拉到单岗上限，不改保存的岗位方案。"""
+    if plan is None:
+        return plan
+    rows = getattr(plan, "rows", None)
+    if not rows:
+        return plan
+    changed = []
+    for row in rows:
+        old = _never_raise_row(row)
+        if old:
+            try:
+                changed.append((str(getattr(row, "post", "") or ""), old))
+            except Exception:
+                changed.append(("?", old))
+    if not changed:
+        return plan
+    try:
+        if getattr(plan, "_stopctl_never_logged", False):
+            return plan
+        plan._stopctl_never_logged = True
+    except Exception:
+        pass
+    shown = "、".join("%s %d→%d" % (n, o, NEVER_TARGET)
+                     for n, o in changed[:8])
+    if len(changed) > 8:
+        shown += " 等 %d 岗" % len(changed)
+    _say(log, "%s 永不停：本批 %d 个岗位目标在内存里拉到上限 %d（不改岗位方案）：%s",
+         MARK, len(changed), NEVER_TARGET, shown)
+    return plan
+
+
+def _wrap_pace(log=None):
+    try:
+        from . import pace as _pace
+    except Exception:
+        _pace = sys.modules.get("rpa_replica.pace")
+    if _pace is None:
+        return False
+    try:
+        if getattr(_pace, "_stopctl_tuned", False):
+            return True
+        _pace._tuned = _tuned_ctl
+        _pace._stopctl_tuned = True
+        return True
+    except Exception:
+        return False
+
+
+def _wrap_policy_engine(log=print):
+    try:
+        from . import boss_greet as bg
+    except Exception:
+        bg = sys.modules.get("rpa_replica.boss_greet")
+    cls = getattr(bg, "GreetRunner", None) if bg is not None else None
+    if cls is None:
+        return False
+    # ① __init__：条件覆盖 + 登记 runner
+    orig_init = getattr(cls, "__init__", None)
+    if callable(orig_init) and not getattr(orig_init, "_stopctl_init", False):
+        def __init_stopctl(self, *a, **k):
+            try:
+                sync_runtime(log=None)
+            except Exception:
+                pass
+            cfg = a[0] if a else k.get("cfg")
+            configured = snapshot_cfg(cfg) if cfg is not None else {}
+            if cfg is not None:
+                try:
+                    pol = get_policy()
+                    conds = pol.get("conditions") or {}
+                    # 只有条件确实要覆盖时才克隆；默认条件开着时保持 runner.cfg
+                    # 与 app.greet 原来的共享关系，避免影响既有逻辑。
+                    if (not bool(conds.get("daily_limit", True))
+                            or not bool(conds.get("max_consecutive_miss", True))):
+                        eff = copy.copy(cfg)
+                        _apply_condition_fields(eff, configured, conds)
+                        if a:
+                            a = (eff,) + tuple(a[1:])
+                        else:
+                            k = dict(k)
+                            k["cfg"] = eff
+                except Exception:
+                    pass
+            orig_init(self, *a, **k)
+            try:
+                _register_runner(self)
+                self._stopctl_configured = configured
+            except Exception:
+                pass
+
+        __init_stopctl.__name__ = "__init__"
+        __init_stopctl.__doc__ = getattr(orig_init, "__doc__", None)
+        __init_stopctl._stopctl_init = True
+        cls.__init__ = __init_stopctl
+    # ② _run_all：开批前同步 + 条件字段
+    orig_run_all = getattr(cls, "_run_all", None)
+    if callable(orig_run_all) and not getattr(orig_run_all, "_stopctl_runall", False):
+        def _run_all_stopctl(self, *a, **k):
+            try:
+                pol = sync_runtime(log=None)
+                if not isinstance(getattr(self, "_stopctl_configured", None), dict) \
+                        or not getattr(self, "_stopctl_configured", None):
+                    base = getattr(self, "_base_cfg", None) or getattr(self, "cfg", None)
+                    self._stopctl_configured = snapshot_cfg(base)
+                _update_runner(self, pol)
+                _register_runner(self)
+                if pol.get("mode") == "never":
+                    stamp = str(pol.get("updated_at") or "")
+                    if getattr(self, "_stopctl_never_stamp", None) != stamp:
+                        self._stopctl_never_stamp = stamp
+                        _say(log, "%s 永不停模式生效：可选停止条件全关；平台上限/"
+                             "验证码登录/安全护栏/达到每岗目标次数仍生效。", MARK)
+            except Exception:
+                pass
+            return orig_run_all(self, *a, **k)
+
+        _run_all_stopctl.__name__ = "_run_all"
+        _run_all_stopctl.__doc__ = getattr(orig_run_all, "__doc__", None)
+        _run_all_stopctl._stopctl_runall = True
+        cls._run_all = _run_all_stopctl
+    # ③ _post_timeout：最外层覆盖/关闭冻结超时，保留 gainstop 收工
+    orig_to = getattr(cls, "_post_timeout", None)
+    if callable(orig_to) and not getattr(orig_to, "_stopctl_to", False):
+        def _post_timeout_stopctl(self, post, *a, **k):
+            pol = get_policy()
+            cond = bool((pol.get("conditions") or {}).get("post_timeout", True))
+            try:
+                val = float((pol.get("thresholds") or {}).get("post_timeout_min", 0) or 0)
+            except Exception:
+                val = 0.0
+            if not cond:
+                saved = getattr(self, "_post_cap", 0.0)
+                try:
+                    self._post_cap = 0.0
+                    return orig_to(self, post, *a, **k)
+                finally:
+                    try:
+                        self._post_cap = saved
+                    except Exception:
+                        pass
+            if val > 0:
+                try:
+                    self._post_cap = val * 60.0
+                except Exception:
+                    pass
+                return orig_to(self, post, *a, **k)
+            return orig_to(self, post, *a, **k)
+
+        _post_timeout_stopctl.__name__ = getattr(orig_to, "__name__", "_post_timeout")
+        _post_timeout_stopctl.__doc__ = getattr(orig_to, "__doc__", None)
+        _post_timeout_stopctl._stopctl_to = True
+        cls._post_timeout = _post_timeout_stopctl
+    # ④ _plan_for / _plan_row：永不停模式把本批目标拉到上限（只改内存计划）
+    orig_plan_for = getattr(cls, "_plan_for", None)
+    if callable(orig_plan_for) and not getattr(orig_plan_for, "_stopctl_never_plan", False):
+        def _plan_for_stopctl(self, *a, **k):
+            plan = orig_plan_for(self, *a, **k)
+            try:
+                if get_policy().get("mode") == "never":
+                    _never_max_targets(plan, log=log)
+            except Exception:
+                pass
+            return plan
+
+        _plan_for_stopctl.__name__ = getattr(orig_plan_for, "__name__", "_plan_for")
+        _plan_for_stopctl.__doc__ = getattr(orig_plan_for, "__doc__", None)
+        _plan_for_stopctl._stopctl_never_plan = True
+        cls._plan_for = _plan_for_stopctl
+    orig_plan_row = getattr(cls, "_plan_row", None)
+    if callable(orig_plan_row) and not getattr(orig_plan_row, "_stopctl_never_row", False):
+        def _plan_row_stopctl(self, *a, **k):
+            row = orig_plan_row(self, *a, **k)
+            try:
+                if get_policy().get("mode") == "never":
+                    old = _never_raise_row(row)
+                    if old:
+                        name = str(getattr(row, "post", "") or "?")
+                        _say(log, "%s 永不停：岗位「%s」目标 %d→上限 %d（只改本批内存计划）",
+                             MARK, name, old, NEVER_TARGET)
+            except Exception:
+                pass
+            return row
+
+        _plan_row_stopctl.__name__ = getattr(orig_plan_row, "__name__", "_plan_row")
+        _plan_row_stopctl.__doc__ = getattr(orig_plan_row, "__doc__", None)
+        _plan_row_stopctl._stopctl_never_row = True
+        cls._plan_row = _plan_row_stopctl
+    return True
+
+
+def sync_runtime(log=None):
+    """重读策略（按 mtime 缓存）并应用 env/模块全局；返回策略。"""
+    pol = load_policy(fresh=False)
+    apply_runtime(pol, log=log)
+    return pol
+
+
+# ---------------------------------------------------------------------------
+# 设置界面
+# ---------------------------------------------------------------------------
+def _ui_palette():
+    try:
+        from . import uikit
+        return dict(bg=uikit.BG, card=uikit.CARD, line=uikit.LINE,
+                    ink=uikit.INK, muted=uikit.MUTED, faint=uikit.FAINT,
+                    accent=uikit.ACCENT, soft=uikit.SOFT, font=uikit.FONT)
+    except Exception:
+        return dict(bg="#edf0f3", card="#ffffff", line="#dfe5eb",
+                    ink="#101820", muted="#5a6673", faint="#8a95a2",
+                    accent="#2457f5", soft="#f7f9fb", font="Microsoft YaHei UI")
+
+
+def _walk_widgets(w):
+    yield w
+    try:
+        kids = w.winfo_children()
+    except Exception:
+        kids = []
+    for kid in kids:
+        yield from _walk_widgets(kid)
+
+
+def _looks_like_app(obj):
+    try:
+        return (obj is not None and hasattr(obj, "greet")
+                and hasattr(obj, "_run_batch"))
+    except Exception:
+        return False
+
+
+def _remember_app(root, app):
+    """把 BossGreetApp 实例记在 Tk root 上（BossGreetApp 不是 Tk 子类）。"""
+    if root is None or app is None:
+        return False
+    if not _looks_like_app(app):
+        return False
+    try:
+        root._stopctl_app = app
+        return True
+    except Exception:
+        return False
+
+
+def _app_from_stack():
+    """ui_theme.apply 在 BossGreetApp._build(self) 里同步调用；从调用帧抓 self。"""
+    try:
+        f = sys._getframe(1)
+    except Exception:
+        return None
+    for _ in range(12):
+        if f is None:
+            break
+        for key in ("self", "app"):
+            cand = f.f_locals.get(key)
+            if _looks_like_app(cand):
+                return cand
+        f = f.f_back
+    return None
+
+
+def _find_app(w):
+    # 1) 之前从 _build 调用帧/同步钩子记在 root 上的真实 app
+    try:
+        cached = getattr(w, "_stopctl_app", None)
+        if _looks_like_app(cached):
+            return cached
+    except Exception:
+        pass
+    # 2) 直接就是 app（测试替身/某些调用会这样传）
+    if _looks_like_app(w):
+        return w
+    # 3) 沿 master 链兜底（若将来 root 改成 Tk 子类也能找到）
+    cur = w
+    seen = 0
+    while cur is not None and seen < 20:
+        seen += 1
+        if _looks_like_app(cur):
+            return cur
+        try:
+            cur = cur.master
+        except Exception:
+            break
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 数据视角（只读）：每个人 / 每个岗位的多维指标 + 人选平均读取视角
+# ---------------------------------------------------------------------------
+DATA_PERIODS = (("today", "今日"), ("7d", "近7天"), ("30d", "近30天"),
+                ("all", "全部"))
+DATA_PERIOD_LABEL = dict(DATA_PERIODS)
+_READ_CHARS_RE = re.compile(r"读了\s*(\d+)\s*字")
+_DATA_CACHE = collections.OrderedDict()
+_DATA_CACHE_LIMIT = 8
+
+
+def _new_metric_bucket():
+    return {
+        "reads": 0, "ok": 0, "skip": 0,
+        "elapsed_n": 0, "elapsed_sum": 0.0, "elapsed": [],
+        "elapsed_zero": 0,
+        "elapsed_ok_n": 0, "elapsed_ok_sum": 0.0,
+        "elapsed_skip_n": 0, "elapsed_skip_sum": 0.0,
+        "interval_n": 0, "interval_sum": 0.0, "last_by_batch": {},
+        "chars_n": 0, "chars_sum": 0,
+        "hits_n": 0, "hits_sum": 0.0,
+        "people": set(), "batches": set(), "posts": set(), "accounts": set(),
+        "days": set(), "reasons": collections.Counter(), "last_ts": "",
+    }
+
+
+def _row_day(row):
+    d = str(row.get("day") or "").strip()
+    if d:
+        return d[:10]
+    ts = str(row.get("ts") or "").strip()
+    return ts[:10] if len(ts) >= 10 else ""
+
+
+def _row_reason_label(row):
+    stage = str(row.get("stage") or "").strip()
+    reason = str(row.get("reason") or "")
+    if "命中排除词" in reason or "排除" in reason:
+        return "命中排除词"
+    if "缺必要条件" in reason or ("必要条件" in reason and "必要条件全中" not in reason):
+        return "必要词不符"
+    if "加分" in reason:
+        return "加分不足"
+    if "加权" in reason:
+        return "加权分不足"
+    for key, label in (
+            ("已沟通", "已沟通"), ("沟通过", "已沟通"),
+            ("重复", "重复/已打过"), ("城市", "城市不符"),
+            ("性别", "性别不符"), ("年龄", "年龄不符"),
+            ("学历", "学历不符"), ("经验", "经验不符"),
+            ("薪资", "薪资不符"), ("活跃", "活跃度不符")):
+        if key in reason:
+            return label
+    if stage == "scan":
+        return "卡片阶段跳过"
+    if stage == "right_full":
+        return "右侧已满/无位"
+    if stage == "verify":
+        return "校验阶段跳过"
+    if stage == "unread":
+        return "读不出"
+    return "其它跳过"
+
+
+def _parse_ts_dt(ts):
+    s = str(ts or "").strip()
+    if len(s) < 19:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(s[:19])
+    except Exception:
+        try:
+            return datetime.datetime.strptime(s[:19], "%Y-%m-%d %H:%M:%S")
+        except Exception:
+            return None
+
+
+def _bucket_add(b, row, acct, post, ts_dt=None):
+    b["reads"] += 1
+    res = str(row.get("result") or "")
+    is_ok = (res == "ok")
+    if is_ok:
+        b["ok"] += 1
+    else:
+        b["skip"] += 1
+        b["reasons"][_row_reason_label(row)] += 1
+    try:
+        el = float(row.get("elapsed"))
+        if math.isfinite(el) and el >= 0:
+            if el > 0:
+                b["elapsed_n"] += 1
+                b["elapsed_sum"] += el
+                b["elapsed"].append(el)
+                if is_ok:
+                    b["elapsed_ok_n"] += 1
+                    b["elapsed_ok_sum"] += el
+                else:
+                    b["elapsed_skip_n"] += 1
+                    b["elapsed_skip_sum"] += el
+            else:
+                b["elapsed_zero"] += 1
+    except Exception:
+        pass
+    reason = str(row.get("reason") or "")
+    m = _READ_CHARS_RE.search(reason)
+    if m:
+        try:
+            chars = int(m.group(1))
+            if 0 <= chars <= 10 ** 7:
+                b["chars_n"] += 1
+                b["chars_sum"] += chars
+        except Exception:
+            pass
+    h = row.get("hits")
+    hv = None
+    if isinstance(h, (list, tuple, dict)):
+        hv = float(len(h))
+    elif isinstance(h, (int, float)) and not isinstance(h, bool):
+        try:
+            if math.isfinite(float(h)):
+                hv = float(h)
+        except Exception:
+            hv = None
+    elif isinstance(h, str) and h.strip():
+        s = h.strip()
+        mh = re.match(r"^\s*(\d+)\s*个", s)
+        if mh:
+            hv = float(mh.group(1))
+        else:
+            body = s.split("：", 1)[-1]
+            parts = [x for x in re.split(r"[、,，;；]+", body) if x.strip()]
+            hv = float(len(parts)) if parts else 0.0
+    if hv is not None and hv >= 0:
+        b["hits_n"] += 1
+        b["hits_sum"] += hv
+    who = row.get("uid") or row.get("name")
+    if str(who or "").strip():
+        b["people"].add(str(who).strip())
+    batch = str(row.get("batch") or "").strip()
+    if batch:
+        b["batches"].add(batch)
+        if ts_dt is not None:
+            prev = b["last_by_batch"].get(batch)
+            if prev is not None:
+                dt = (ts_dt - prev).total_seconds()
+                if 0 < dt <= 120:
+                    b["interval_n"] += 1
+                    b["interval_sum"] += dt
+            if prev is None or ts_dt > prev:
+                b["last_by_batch"][batch] = ts_dt
+    if post:
+        b["posts"].add(post)
+    if acct:
+        b["accounts"].add(acct)
+    day = _row_day(row)
+    if day:
+        b["days"].add(day)
+    ts = str(row.get("ts") or "").strip()
+    if ts and ts > b["last_ts"]:
+        b["last_ts"] = ts
+
+
+def _pct_value(sorted_vals, p):
+    if not sorted_vals:
+        return None
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    k = (len(sorted_vals) - 1) * float(p)
+    lo = int(math.floor(k))
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = k - lo
+    return float(sorted_vals[lo]) * (1.0 - frac) + float(sorted_vals[hi]) * frac
+
+
+def _finish_metric_bucket(b):
+    reads = b["reads"]
+    ok = b["ok"]
+    skip = b["skip"]
+    el_sorted = sorted(b["elapsed"])
+    avg_elapsed = (b["elapsed_sum"] / b["elapsed_n"]
+                   if b["elapsed_n"] else None)
+    top = b["reasons"].most_common(1)[0] if b["reasons"] else None
+    return {
+        "reads": reads, "ok": ok, "skip": skip,
+        "rate": (ok * 100.0 / reads) if reads else 0.0,
+        "avg_elapsed": avg_elapsed,
+        "p50_elapsed": _pct_value(el_sorted, 0.5),
+        "p90_elapsed": _pct_value(el_sorted, 0.9),
+        "avg_ok_elapsed": (b["elapsed_ok_sum"] / b["elapsed_ok_n"]
+                           if b["elapsed_ok_n"] else None),
+        "avg_skip_elapsed": (b["elapsed_skip_sum"] / b["elapsed_skip_n"]
+                             if b["elapsed_skip_n"] else None),
+        "avg_chars": (b["chars_sum"] / b["chars_n"] if b["chars_n"] else None),
+        "chars_n": b["chars_n"],
+        "avg_hits": (b["hits_sum"] / b["hits_n"] if b["hits_n"] else None),
+        "hits_n": b["hits_n"],
+        "people": len(b["people"]),
+        "posts": len(b["posts"]),
+        "accounts": len(b["accounts"]),
+        "batches": len(b["batches"]),
+        "days": len(b["days"]),
+        "last_ts": b["last_ts"],
+        "top_reason": top[0] if top else "",
+        "top_reason_n": top[1] if top else 0,
+        "elapsed_n": b["elapsed_n"],
+        "elapsed_zero": b["elapsed_zero"],
+        "avg_interval": (b["interval_sum"] / b["interval_n"]
+                         if b["interval_n"] else None),
+        "interval_n": b["interval_n"],
+    }
+
+
+def aggregate_data_view(rows, batch_accounts=None, period="7d", today=None):
+    """把 greet_log 行聚合为整体 / 每个登录人 / 每个岗位 / 人×岗 的维度。"""
+    if today is None:
+        today = datetime.date.today()
+    if not isinstance(today, str):
+        today_s = today.isoformat()
+    else:
+        today_s = today[:10]
+    if period == "today":
+        cutoff = today_s
+    elif period == "7d":
+        cutoff = (datetime.date.fromisoformat(today_s)
+                  - datetime.timedelta(days=6)).isoformat()
+    elif period == "30d":
+        cutoff = (datetime.date.fromisoformat(today_s)
+                  - datetime.timedelta(days=29)).isoformat()
+    else:
+        cutoff = None
+    accounts_map = batch_accounts if isinstance(batch_accounts, dict) else {}
+    overall = _new_metric_bucket()
+    today_b = _new_metric_bucket()
+    acc_b = {}
+    post_b = {}
+    pair_b = {}
+    total_rows = 0
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        day = _row_day(row)
+        if not day:
+            continue
+        if cutoff and day < cutoff:
+            continue
+        total_rows += 1
+        batch = str(row.get("batch") or "").strip()
+        acct = str(row.get("account") or "").strip()
+        if not acct:
+            acct = str(accounts_map.get(batch) or "").strip()
+        if not acct:
+            acct = "未归属账号"
+        post = str(row.get("post") or "").strip() or "（没记岗位）"
+        ts_dt = _parse_ts_dt(row.get("ts"))
+        _bucket_add(overall, row, acct, post, ts_dt)
+        if day == today_s:
+            _bucket_add(today_b, row, acct, post, ts_dt)
+        _bucket_add(acc_b.setdefault(acct, _new_metric_bucket()),
+                    row, acct, post, ts_dt)
+        _bucket_add(post_b.setdefault(post, _new_metric_bucket()),
+                    row, acct, post, ts_dt)
+        _bucket_add(pair_b.setdefault((acct, post), _new_metric_bucket()),
+                    row, acct, post, ts_dt)
+    accounts = []
+    for acct, b in acc_b.items():
+        d = _finish_metric_bucket(b)
+        d["account"] = acct
+        accounts.append(d)
+    accounts.sort(key=lambda x: (-x["reads"], x["account"]))
+    posts = []
+    for post, b in post_b.items():
+        d = _finish_metric_bucket(b)
+        d["post"] = post
+        posts.append(d)
+    posts.sort(key=lambda x: (-x["reads"], x["post"]))
+    pairs = []
+    for (acct, post), b in pair_b.items():
+        d = _finish_metric_bucket(b)
+        d["account"] = acct
+        d["post"] = post
+        pairs.append(d)
+    pairs.sort(key=lambda x: (-x["reads"], x["account"], x["post"]))
+    return {
+        "period": period if period in DATA_PERIOD_LABEL else "7d",
+        "cutoff": cutoff,
+        "today": today_s,
+        "total_rows": total_rows,
+        "overall": _finish_metric_bucket(overall),
+        "today_metrics": _finish_metric_bucket(today_b),
+        "accounts": accounts,
+        "posts": posts,
+        "pairs": pairs,
+    }
+
+
+def _read_batch_accounts(path):
+    out = {}
+    try:
+        fh = io.open(path, encoding="utf-8", errors="replace")
+    except Exception:
+        return out
+    with fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(r, dict):
+                continue
+            batch = str(r.get("batch") or "").strip()
+            if not batch:
+                continue
+            acct = str(r.get("account") or "").strip()
+            if not acct:
+                ident = str(r.get("identity") or "").strip()
+                if ident and ident not in ("uid", "anon", "unknown", "-"):
+                    acct = ident
+            out[batch] = acct or "未归属账号"
+    return out
+
+
+def _iter_greet_rows(path, cutoff):
+    try:
+        fh = io.open(path, encoding="utf-8", errors="replace")
+    except Exception:
+        return
+    with fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(r, dict):
+                continue
+            day = _row_day(r)
+            if not day:
+                continue
+            if cutoff and day < cutoff:
+                continue
+            yield r
+
+
+def load_data_view(period="7d", today=None, force=False, appdir=None,
+                   log=None):
+    """从 logs/greet_log.jsonl + logs/批次记录.jsonl 只读汇总。"""
+    period = period if period in DATA_PERIOD_LABEL else "7d"
+    appdir = appdir or _app_dir()
+    logs = os.path.join(appdir, "logs")
+    gp = os.path.join(logs, "greet_log.jsonl")
+    bp = os.path.join(logs, "批次记录.jsonl")
+    if today is None:
+        today_s = datetime.date.today().isoformat()
+    elif isinstance(today, str):
+        today_s = today[:10]
+    else:
+        today_s = today.isoformat()
+    sig = []
+    for p in (gp, bp):
+        try:
+            st = os.stat(p)
+            sig.append((int(st.st_mtime_ns), int(st.st_size)))
+        except Exception:
+            sig.append((None, None))
+    key = (os.path.abspath(appdir), period, today_s, tuple(sig))
+    if not force and key in _DATA_CACHE:
+        try:
+            _DATA_CACHE.move_to_end(key)
+        except Exception:
+            pass
+        return _DATA_CACHE[key]
+    batch_accounts = _read_batch_accounts(bp)
+    cutoff = aggregate_data_view((), batch_accounts, period=period,
+                                 today=today_s)["cutoff"]
+    rows = _iter_greet_rows(gp, cutoff) if os.path.isfile(gp) else ()
+    try:
+        res = aggregate_data_view(rows, batch_accounts, period=period,
+                                  today=today_s)
+    except Exception as exc:
+        if callable(log):
+            try:
+                log("%s 数据视角汇总失败：%s" % (MARK, exc))
+            except Exception:
+                pass
+        res = aggregate_data_view((), batch_accounts, period=period,
+                                  today=today_s)
+    res["generated_at"] = time.strftime("%H:%M:%S")
+    res["log_exists"] = os.path.isfile(gp)
+    res["appdir"] = appdir
+    _DATA_CACHE[key] = res
+    try:
+        while len(_DATA_CACHE) > _DATA_CACHE_LIMIT:
+            _DATA_CACHE.popitem(last=False)
+    except Exception:
+        pass
+    return res
+
+
+def _fmt_sec(v):
+    if v is None:
+        return "-"
+    try:
+        v = float(v)
+    except Exception:
+        return "-"
+    if v >= 60:
+        return "%.1f 分" % (v / 60.0)
+    return ("%.2f 秒" if v < 10 else "%.1f 秒") % v
+
+
+def _fmt_pct(v):
+    try:
+        return "%.1f%%" % float(v)
+    except Exception:
+        return "-"
+
+
+def _fmt_num(v, digits=1):
+    if v is None:
+        return "-"
+    try:
+        return ("%%.%df" % int(digits)) % float(v)
+    except Exception:
+        return "-"
+
+
+def _fmt_short_ts(ts):
+    ts = str(ts or "").strip()
+    if len(ts) >= 16:
+        return ts[5:16]
+    return ts or "-"
+
+
+class StopSettingsDialog:
+    def __init__(self, parent, app=None, modal=True, log=None):
+        import tkinter as tk
+        from tkinter import ttk, messagebox
+        self.tk = tk
+        self.ttk = ttk
+        self.messagebox = messagebox
+        self.parent = parent
+        self.app = app if app is not None else _find_app(parent)
+        self.log = log
+        self.pal = _ui_palette()
+        self.vars = {}
+        self.cond_vars = {}
+        self._loading = False
+        self._data_loaded = False
+        self._data_loading = False
+        self._data_result = None
+        self.win = tk.Toplevel(parent)
+        self.win.title("打招呼停止与阈值设置")
+        self.win.configure(bg=self.pal["bg"])
+        self.win.transient(parent.winfo_toplevel() if hasattr(parent, "winfo_toplevel") else parent)
+        try:
+            sw = int(self.win.winfo_screenwidth())
+            sh = int(self.win.winfo_screenheight())
+        except Exception:
+            sw, sh = 1366, 768
+        w = max(760, min(940, sw - 80))
+        h = max(600, min(800, sh - 100))
+        x = max(0, (sw - w) // 2)
+        y = max(0, (sh - h) // 2 - 20)
+        self.win.geometry("%dx%d+%d+%d" % (w, h, x, y))
+        self.win.minsize(720, 560)
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+        self._build()
+        self.reload()
+        if modal:
+            try:
+                self.win.grab_set()
+            except Exception:
+                pass
+        self.win.bind("<Escape>", lambda e: self.close())
+
+    # ------------------------------ 构建界面 ------------------------------
+    def _build(self):
+        tk, ttk, pal = self.tk, self.ttk, self.pal
+        # 顶部标题
+        head = tk.Frame(self.win, bg=pal["card"], highlightthickness=1,
+                        highlightbackground=pal["line"])
+        head.pack(fill="x", side="top")
+        tk.Label(head, text="打招呼停止与阈值设置", bg=pal["card"], fg=pal["ink"],
+                 font=(pal["font"], 15, "bold"), anchor="w").pack(
+                     fill="x", padx=18, pady=(14, 2))
+        tk.Label(head, text="选择遇到哪些情况要停止、用哪种持续模式，并调整全部阈值；保存后立即生效。",
+                 bg=pal["card"], fg=pal["muted"], font=(pal["font"], 9),
+                 anchor="w").pack(fill="x", padx=18, pady=(0, 10))
+
+        # 模式条
+        modebar = tk.Frame(head, bg=pal["card"])
+        modebar.pack(fill="x", padx=18, pady=(0, 12))
+        tk.Label(modebar, text="持续打招呼模式：", bg=pal["card"], fg=pal["ink"],
+                 font=(pal["font"], 10, "bold")).pack(side="left")
+        self.mode_var = tk.StringVar(self.win, "standard")
+        self._mode_buttons = {}
+        for m in MODES:
+            rb = ttk.Radiobutton(modebar, text=m["label"], value=m["id"],
+                                 variable=self.mode_var,
+                                 command=lambda mid=m["id"]: self._mode_clicked(mid))
+            rb.pack(side="left", padx=(8, 0))
+            self._mode_buttons[m["id"]] = rb
+        self.mode_desc_lbl = tk.Label(head, text="", bg=pal["card"], fg=pal["muted"],
+                                      font=(pal["font"], 9), justify="left",
+                                      anchor="w", wraplength=860)
+        self.mode_desc_lbl.pack(fill="x", padx=18, pady=(0, 12))
+
+        # Notebook
+        body = tk.Frame(self.win, bg=pal["bg"])
+        body.pack(fill="both", expand=True, padx=12, pady=(10, 6))
+        self.nb = ttk.Notebook(body)
+        self.nb.pack(fill="both", expand=True)
+
+        # Tab 1: 停止条件
+        tab1 = self._make_scroll_tab("停止条件")
+        tk.Label(tab1, text="勾选＝遇到该情况就停止；取消＝不因该情况停止。具体阈值在其它页签里设置。",
+                 bg=pal["card"], fg=pal["muted"], font=(pal["font"], 9),
+                 justify="left", anchor="w", wraplength=830).pack(
+                     fill="x", padx=18, pady=(12, 4))
+        self._section(tab1, "可选停止条件",
+                      "取消勾选只是关掉程序自己的这条停止规则；平台上限、验证/登录等强制安全闸仍然生效。")
+        for cid, label, _default, desc in OPTIONAL_CONDITIONS:
+            var = tk.BooleanVar(self.win, False)
+            self.cond_vars[cid] = var
+            row = tk.Frame(tab1, bg=pal["card"])
+            row.pack(fill="x", padx=18, pady=(6, 0))
+            ttk.Checkbutton(row, text=label, variable=var,
+                            command=self._mark_custom).pack(anchor="w")
+            tk.Label(tab1, text=desc, bg=pal["card"], fg=pal["muted"],
+                     font=(pal["font"], 9), justify="left", anchor="w",
+                     wraplength=790).pack(fill="x", padx=(36, 18), pady=(1, 0))
+        self._section(tab1, "强制安全停止（始终生效，不可关闭）",
+                      "以下停止由安全/护栏逻辑强制执行，本设置不提供绕过开关；用于保护账号与现场。")
+        for cid, label, desc in LOCKED_CONDITIONS:
+            var = tk.BooleanVar(self.win, True)
+            self.cond_vars[cid] = var
+            row = tk.Frame(tab1, bg=pal["card"])
+            row.pack(fill="x", padx=18, pady=(6, 0))
+            cb = ttk.Checkbutton(row, text="【强制】" + label, variable=var)
+            try:
+                cb.state(["disabled"])
+            except Exception:
+                pass
+            cb.pack(anchor="w")
+            tk.Label(tab1, text=desc, bg=pal["card"], fg=pal["muted"],
+                     font=(pal["font"], 9), justify="left", anchor="w",
+                     wraplength=790).pack(fill="x", padx=(36, 18), pady=(1, 0))
+        tk.Frame(tab1, bg=pal["card"], height=10).pack(fill="x")
+        _b1 = getattr(tab1, "_stopctl_bind_wheel", None)
+        if callable(_b1):
+            _b1(tab1)
+
+        # Tab 2..N: 阈值
+        for title, groups in TAB_GROUPS:
+            inner = self._make_scroll_tab(title)
+            for group, heading, note in groups:
+                self._section(inner, heading, note)
+                for spec in FIELDS:
+                    if spec["group"] == group:
+                        self._field_row(inner, spec)
+            tk.Frame(inner, bg=pal["card"], height=12).pack(fill="x")
+            _bi = getattr(inner, "_stopctl_bind_wheel", None)
+            if callable(_bi):
+                _bi(inner)
+
+        # Tab: 数据视角（只读统计面板）
+        self._data_tab = self._make_scroll_tab("数据视角")
+        try:
+            self._data_tab_index = self.nb.index(self.nb.tabs()[-1])
+        except Exception:
+            self._data_tab_index = -1
+        self._build_data_tab(self._data_tab)
+        _bd = getattr(self._data_tab, "_stopctl_bind_wheel", None)
+        if callable(_bd):
+            _bd(self._data_tab)
+        try:
+            self.nb.bind("<<NotebookTabChanged>>",
+                         self._on_dialog_tab_changed, add="+")
+        except Exception:
+            pass
+
+        # 底部操作条
+        foot = tk.Frame(self.win, bg=pal["card"], highlightthickness=1,
+                        highlightbackground=pal["line"])
+        foot.pack(fill="x", side="bottom")
+        self.status_lbl = tk.Label(
+            foot, text="保存会先备份再原子写入；原生阈值同步到 config.json，补丁阈值写入 stop_policy.json。",
+            bg=pal["card"], fg=pal["muted"], font=(pal["font"], 9),
+            anchor="w", justify="left", wraplength=560)
+        self.status_lbl.pack(side="left", fill="x", expand=True, padx=14, pady=10)
+        ttk.Button(foot, text="取消", command=self.close).pack(side="right", padx=(8, 0), pady=8)
+        ttk.Button(foot, text="保存并应用", command=self.save).pack(side="right", padx=(8, 0), pady=8)
+        ttk.Button(foot, text="重新载入", command=self.reload).pack(side="right", padx=(8, 0), pady=8)
+
+    def _make_scroll_tab(self, title):
+        tk, ttk, pal = self.tk, self.ttk, self.pal
+        outer = tk.Frame(self.nb, bg=pal["card"])
+        self.nb.add(outer, text="  %s  " % title)
+        canvas = tk.Canvas(outer, bg=pal["card"], highlightthickness=0, borderwidth=0)
+        vsb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        inner = tk.Frame(canvas, bg=pal["card"])
+        win = canvas.create_window((0, 0), window=inner, anchor="nw")
+
+        def _on_inner(_e=None):
+            try:
+                canvas.configure(scrollregion=canvas.bbox("all"))
+            except Exception:
+                pass
+
+        def _on_canvas(e):
+            try:
+                canvas.itemconfigure(win, width=e.width)
+            except Exception:
+                pass
+
+        inner.bind("<Configure>", _on_inner)
+        canvas.bind("<Configure>", _on_canvas)
+
+        def _wheel(e):
+            try:
+                canvas.yview_scroll(-1 if getattr(e, "delta", 0) > 0 else 1, "units")
+            except Exception:
+                pass
+
+        def _bind(w):
+            try:
+                w.bind("<MouseWheel>", _wheel, add="+")
+            except Exception:
+                pass
+            for kid in _walk_widgets(w):
+                if kid is not w:
+                    try:
+                        kid.bind("<MouseWheel>", _wheel, add="+")
+                    except Exception:
+                        pass
+
+        inner._stopctl_bind_wheel = _bind  # 供行构建后补绑
+        return inner
+
+    def _section(self, parent, title, note=""):
+        tk, pal = self.tk, self.pal
+        box = tk.Frame(parent, bg=pal["card"])
+        box.pack(fill="x", padx=18, pady=(14, 2))
+        tk.Label(box, text=title, bg=pal["card"], fg=pal["ink"],
+                 font=(pal["font"], 11, "bold"), anchor="w").pack(fill="x")
+        if note:
+            tk.Label(box, text=note, bg=pal["card"], fg=pal["muted"],
+                     font=(pal["font"], 9), justify="left", anchor="w",
+                     wraplength=820).pack(fill="x", pady=(2, 0))
+
+    def _field_row(self, parent, spec):
+        tk, ttk, pal = self.tk, self.ttk, self.pal
+        fid = spec["id"]
+        box = tk.Frame(parent, bg=pal["card"])
+        box.pack(fill="x", padx=18, pady=(8, 0))
+        line = tk.Frame(box, bg=pal["card"])
+        line.pack(fill="x")
+        tk.Label(line, text=spec["label"], bg=pal["card"], fg=pal["ink"],
+                 font=(pal["font"], 10), anchor="w", width=30).pack(side="left")
+        if spec["kind"] == "bool":
+            var = tk.BooleanVar(self.win, bool(spec["default"]))
+            self.vars[fid] = var
+            ttk.Checkbutton(line, text="启用", variable=var,
+                            command=self._mark_custom).pack(side="left")
+        else:
+            var = tk.StringVar(self.win, "")
+            self.vars[fid] = var
+            ent = ttk.Entry(line, textvariable=var, width=12)
+            ent.pack(side="left")
+            try:
+                var.trace_add("write", lambda *_a: self._mark_custom())
+            except Exception:
+                pass
+        unit = spec.get("unit") or ""
+        hint = "开 / 关" if spec["kind"] == "bool" else "%s–%s %s" % (
+            spec["min"], spec["max"], unit)
+        tk.Label(line, text=hint, bg=pal["card"], fg=pal["faint"],
+                 font=(pal["font"], 9)).pack(side="left", padx=(10, 0))
+        tk.Label(box, text=spec["desc"], bg=pal["card"], fg=pal["muted"],
+                 font=(pal["font"], 9), justify="left", anchor="w",
+                 wraplength=780).pack(fill="x", pady=(1, 0))
+        # 补绑滚轮
+        bind = getattr(parent, "_stopctl_bind_wheel", None)
+        if callable(bind):
+            try:
+                for w in _walk_widgets(box):
+                    w.bind("<MouseWheel>",
+                           lambda e, c=parent: self._scroll_wheel(e, parent), add="+")
+            except Exception:
+                pass
+
+    def _scroll_wheel(self, event, parent):
+        # 查找父级 canvas
+        w = parent
+        while w is not None:
+            try:
+                if isinstance(w, self.tk.Canvas):
+                    w.yview_scroll(-1 if getattr(event, "delta", 0) > 0 else 1, "units")
+                    break
+                w = w.master
+            except Exception:
+                break
+
+    # ------------------------------ 数据视角 ------------------------------
+    def _build_data_tab(self, parent):
+        tk, ttk, pal = self.tk, self.ttk, self.pal
+        self._section(
+            parent, "数据视角（只读）",
+            "从本地 logs/greet_log.jsonl 和 logs/批次记录.jsonl 汇总，只读展示，"
+            "不改任何阈值、词表、配置或运行状态。")
+        bar = tk.Frame(parent, bg=pal["card"])
+        bar.pack(fill="x", padx=18, pady=(8, 0))
+        tk.Label(bar, text="时间范围：", bg=pal["card"], fg=pal["ink"],
+                 font=(pal["font"], 10, "bold")).pack(side="left")
+        self._data_period = tk.StringVar(self.win, "all")
+        for pid, label in DATA_PERIODS:
+            ttk.Radiobutton(
+                bar, text=label, value=pid, variable=self._data_period,
+                command=self._on_data_period).pack(side="left", padx=(8, 0))
+        self._data_refresh_btn = ttk.Button(
+            bar, text="刷新数据",
+            command=lambda: self._refresh_data_view(force=True))
+        self._data_refresh_btn.pack(side="right", padx=(8, 0))
+        self._data_updated_lbl = tk.Label(
+            bar, text="打开本页自动汇总", bg=pal["card"], fg=pal["muted"],
+            font=(pal["font"], 9))
+        self._data_updated_lbl.pack(side="right")
+
+        self._section(
+            parent, "人选平均读取视角",
+            "看候选人平均读取字数、命中词数、读取耗时、处理节奏、通过率和重复读取情况；"
+            "字数从「读了 N 字」解析，命中词数从 hits 解析，处理节奏取同一批次相邻记录的间隔（≤120 秒）。")
+        self._data_tiles = tk.Frame(parent, bg=pal["card"])
+        self._data_tiles.pack(fill="x", padx=14, pady=(4, 0))
+        for col in range(4):
+            self._data_tiles.grid_columnconfigure(col, weight=1, uniform="dv")
+        self._data_scope_lbl = tk.Label(
+            parent, text="", bg=pal["card"], fg=pal["muted"],
+            font=(pal["font"], 9), justify="left", anchor="w",
+            wraplength=820)
+        self._data_scope_lbl.pack(fill="x", padx=18, pady=(2, 0))
+
+        self._data_acct_tree = self._make_data_tree_section(
+            parent, "按登录人（每个人）",
+            "每个登录账号的读取 / 确认 / 跳过 / 通过率 / 均耗时 / P50 / P90 / "
+            "均字数 / 均命中 / 均节奏 / 去重人数 / 岗位数 / 批次数 / 活跃天 / 最近活跃。",
+            (("account", "登录人", 130, "w"),
+             ("reads", "读取", 60, "center"),
+             ("ok", "确认", 60, "center"),
+             ("skip", "跳过", 60, "center"),
+             ("rate", "通过率", 68, "center"),
+             ("avg", "均耗时", 78, "center"),
+             ("p50", "P50", 68, "center"),
+             ("p90", "P90", 68, "center"),
+             ("chars", "均字数", 68, "center"),
+             ("hits", "均命中", 62, "center"),
+             ("interval", "均节奏", 68, "center"),
+             ("people", "去重人", 58, "center"),
+             ("posts", "岗位数", 56, "center"),
+             ("batches", "批次数", 56, "center"),
+             ("days", "活跃天", 56, "center"),
+             ("last", "最近活跃", 100, "center")),
+            height=6)
+        self._data_post_tree = self._make_data_tree_section(
+            parent, "按岗位",
+            "每个岗位的读取 / 确认 / 跳过 / 通过率 / 耗时 / P50 / P90 / 字数 / "
+            "均命中 / 均节奏 / 去重人数 / 登录人数 / 批次数 / 活跃天 / 最近活跃 / 主要跳过原因。",
+            (("post", "岗位", 230, "w"),
+             ("reads", "读取", 58, "center"),
+             ("ok", "确认", 58, "center"),
+             ("skip", "跳过", 58, "center"),
+             ("rate", "通过率", 66, "center"),
+             ("avg", "均耗时", 76, "center"),
+             ("p50", "P50", 66, "center"),
+             ("p90", "P90", 66, "center"),
+             ("chars", "均字数", 66, "center"),
+             ("hits", "均命中", 62, "center"),
+             ("interval", "均节奏", 66, "center"),
+             ("people", "去重人", 58, "center"),
+             ("accounts", "登录人", 58, "center"),
+             ("batches", "批次数", 56, "center"),
+             ("days", "活跃天", 56, "center"),
+             ("last", "最近活跃", 98, "center"),
+             ("reason", "主要跳过原因", 120, "w")),
+            height=7)
+        self._data_pair_tree = self._make_data_tree_section(
+            parent, "按登录人 × 岗位",
+            "交叉维度：同一登录人在每个岗位上的读取 / 确认 / 跳过 / 通过率 / "
+            "均耗时 / 均字数 / 均命中 / 均节奏 / 去重人数 / 批次数 / 活跃天 / 最近活跃（按读取量显示前 80 行）。",
+            (("account", "登录人", 130, "w"),
+             ("post", "岗位", 230, "w"),
+             ("reads", "读取", 58, "center"),
+             ("ok", "确认", 58, "center"),
+             ("skip", "跳过", 58, "center"),
+             ("rate", "通过率", 66, "center"),
+             ("avg", "均耗时", 76, "center"),
+             ("chars", "均字数", 66, "center"),
+             ("hits", "均命中", 62, "center"),
+             ("interval", "均节奏", 66, "center"),
+             ("people", "去重人", 58, "center"),
+             ("batches", "批次数", 56, "center"),
+             ("days", "活跃天", 56, "center"),
+             ("last", "最近活跃", 98, "center")),
+            height=8)
+        tk.Label(
+            parent,
+            text="口径说明：读取人次 = 账本中判定过的候选人记录；确认 = result=ok；"
+                 "跳过 = 其余记录；均字数/均命中/均耗时只统计能解析出的样本；"
+                 "均耗时只计入大于 0 的 elapsed；均节奏 = 同一批次相邻记录的正间隔（≤120 秒）；"
+                 "登录人按账本 account 或批次记录关联，老批次未记登录账号的归入「未归属账号」。",
+            bg=pal["card"], fg=pal["faint"], font=(pal["font"], 8),
+            justify="left", anchor="w", wraplength=820).pack(
+                fill="x", padx=18, pady=(6, 12))
+        tk.Frame(parent, bg=pal["card"], height=10).pack(fill="x")
+
+    def _make_data_tree_section(self, parent, title, note, cols, height=6):
+        tk, ttk, pal = self.tk, self.ttk, self.pal
+        self._section(parent, title, note)
+        box = tk.Frame(parent, bg=pal["card"])
+        box.pack(fill="x", padx=18, pady=(4, 0))
+        tree = ttk.Treeview(box, columns=[c[0] for c in cols], show="headings",
+                            height=height, selectmode="browse")
+        vsb = ttk.Scrollbar(box, orient="vertical", command=tree.yview)
+        hsb = ttk.Scrollbar(box, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        box.grid_rowconfigure(0, weight=1)
+        box.grid_columnconfigure(0, weight=1)
+        for cid, label, width, anchor in cols:
+            tree.heading(cid, text=label, anchor=anchor)
+            tree.column(cid, width=width, minwidth=44, anchor=anchor,
+                        stretch=False)
+        try:
+            tree.tag_configure("even", background=pal["soft"])
+        except Exception:
+            pass
+        self._bind_data_wheel(tree)
+        return tree
+
+    def _bind_data_wheel(self, widget):
+        def _wheel(e):
+            try:
+                widget.yview_scroll(-1 if getattr(e, "delta", 0) > 0 else 1,
+                                    "units")
+            except Exception:
+                pass
+            return "break"
+        try:
+            widget.bind("<MouseWheel>", _wheel, add="+")
+        except Exception:
+            pass
+
+    def _on_dialog_tab_changed(self, _e=None):
+        try:
+            idx = self.nb.index(self.nb.select())
+            if idx == getattr(self, "_data_tab_index", -1):
+                if not self._data_loaded and not self._data_loading:
+                    self.win.after(20, lambda: self._refresh_data_view())
+        except Exception:
+            pass
+
+    def _on_data_period(self):
+        self._refresh_data_view(force=True)
+
+    def _set_data_status(self, text, warn=False):
+        try:
+            self._data_updated_lbl.configure(
+                text=str(text),
+                fg=("#b45309" if warn else self.pal["muted"]))
+        except Exception:
+            pass
+
+    def _add_data_card(self, row, col, title, value, sub):
+        tk, pal = self.tk, self.pal
+        card = tk.Frame(self._data_tiles, bg=pal["soft"], highlightthickness=1,
+                        highlightbackground=pal["line"])
+        card.grid(row=row, column=col, sticky="nsew", padx=4, pady=4)
+        tk.Label(card, text=title, bg=pal["soft"], fg=pal["muted"],
+                 font=(pal["font"], 9), anchor="w").pack(
+                     fill="x", padx=10, pady=(8, 0))
+        tk.Label(card, text=str(value), bg=pal["soft"], fg=pal["ink"],
+                 font=(pal["font"], 14, "bold"), anchor="w").pack(
+                     fill="x", padx=10, pady=(1, 0))
+        tk.Label(card, text=str(sub), bg=pal["soft"], fg=pal["muted"],
+                 font=(pal["font"], 8), anchor="w", justify="left",
+                 wraplength=190).pack(fill="x", padx=10, pady=(1, 8))
+
+    def _fill_data_tree(self, tree, rows):
+        try:
+            for iid in tree.get_children():
+                tree.delete(iid)
+        except Exception:
+            pass
+        for i, vals in enumerate(rows):
+            try:
+                tags = ("even",) if (i % 2 == 1) else ()
+                tree.insert("", "end", values=vals, tags=tags)
+            except Exception:
+                pass
+
+    def _render_data_view(self, res):
+        pal = self.pal
+        try:
+            for ch in list(self._data_tiles.winfo_children()):
+                ch.destroy()
+        except Exception:
+            pass
+        o = res.get("overall") or {}
+        t = res.get("today_metrics") or {}
+        el_n = int(o.get("elapsed_n") or 0)
+        iv_n = int(o.get("interval_n") or 0)
+        cards = [
+            ("平均读取字数",
+             ("%d 字" % int(round(o.get("avg_chars"))))
+             if o.get("avg_chars") is not None else "-",
+             "解析自「读了 N 字」样本 %d" % int(o.get("chars_n") or 0)),
+            ("平均命中词数", _fmt_num(o.get("avg_hits"), 1),
+             "含 hits 的样本 %d" % int(o.get("hits_n") or 0)),
+            ("平均读取耗时",
+             _fmt_sec(o.get("avg_elapsed")) if el_n else "-",
+             ("确认 %s ｜ 跳过 %s" % (_fmt_sec(o.get("avg_ok_elapsed")),
+                                     _fmt_sec(o.get("avg_skip_elapsed"))))
+             if el_n else ("账本 elapsed 未记录（%d 条为 0）"
+                           % int(o.get("elapsed_zero") or 0)
+                           if o.get("reads") else "暂无读取样本")),
+            ("平均处理节奏",
+             (_fmt_sec(o.get("avg_interval")) + "/条") if iv_n else "-",
+             ("同批相邻记录≤120 秒，样本 %d" % iv_n)
+             if o.get("reads") else "暂无读取样本"),
+            ("读取人次 / 去重人数",
+             "%d / %d" % (int(o.get("reads") or 0),
+                          int(o.get("people") or 0)),
+             "人均重复 %.2f 次 ｜ 批次数 %d"
+             % (((o.get("reads") or 0) / o["people"]) if o.get("people") else 0.0,
+                int(o.get("batches") or 0))),
+            ("确认 / 通过率",
+             "%d · %s" % (int(o.get("ok") or 0), _fmt_pct(o.get("rate"))),
+             "跳过 %d 人次" % int(o.get("skip") or 0)),
+            ("覆盖岗位 / 登录人",
+             "%d / %d" % (int(o.get("posts") or 0),
+                          int(o.get("accounts") or 0)),
+             "活跃 %d 天 ｜ 最近 %s" % (int(o.get("days") or 0),
+                                       _fmt_short_ts(o.get("last_ts")))),
+            ("今日读取", "%d" % int(t.get("reads") or 0),
+             "确认 %d ｜ 通过率 %s" % (int(t.get("ok") or 0),
+                                      _fmt_pct(t.get("rate")))),
+        ]
+        for i, (title, val, sub) in enumerate(cards):
+            r, c = divmod(i, 4)
+            self._add_data_card(r, c, title, val, sub)
+
+        if not res.get("log_exists"):
+            scope = ("还没找到 logs/greet_log.jsonl：先跑一批生成账本后这里会有数据。")
+        elif not res.get("total_rows"):
+            scope = ("时间范围「%s」内没有读取记录；可切换其他时间范围或点「刷新数据」。"
+                     % DATA_PERIOD_LABEL.get(res.get("period"), "近7天"))
+        else:
+            scope = ("时间范围：%s ｜ 读取 %d 人次 ｜ 去重 %d 人 ｜ 登录人 %d 个 ｜ "
+                     "岗位 %d 个 ｜ 批次数 %d ｜ 活跃 %d 天 ｜ 最近活跃 %s"
+                     % (DATA_PERIOD_LABEL.get(res.get("period"), "近7天"),
+                        int(o.get("reads") or 0), int(o.get("people") or 0),
+                        int(o.get("accounts") or 0), int(o.get("posts") or 0),
+                        int(o.get("batches") or 0), int(o.get("days") or 0),
+                        _fmt_short_ts(o.get("last_ts"))))
+        try:
+            self._data_scope_lbl.configure(text=scope)
+        except Exception:
+            pass
+
+        acct_rows = []
+        for a in res.get("accounts") or []:
+            acct_rows.append((
+                a["account"], a["reads"], a["ok"], a["skip"],
+                _fmt_pct(a["rate"]), _fmt_sec(a["avg_elapsed"]),
+                _fmt_sec(a["p50_elapsed"]), _fmt_sec(a["p90_elapsed"]),
+                ("%d 字" % int(round(a["avg_chars"])))
+                if a.get("avg_chars") is not None else "-",
+                _fmt_num(a.get("avg_hits"), 1),
+                (_fmt_sec(a.get("avg_interval")) + "/条")
+                if a.get("interval_n") else "-",
+                a["people"], a["posts"], a["batches"], a["days"],
+                _fmt_short_ts(a["last_ts"])))
+        self._fill_data_tree(self._data_acct_tree, acct_rows)
+
+        post_rows = []
+        for p in res.get("posts") or []:
+            reason = (("%s ×%d" % (p["top_reason"], p["top_reason_n"]))
+                      if p.get("top_reason") else "-")
+            post_rows.append((
+                p["post"], p["reads"], p["ok"], p["skip"],
+                _fmt_pct(p["rate"]), _fmt_sec(p["avg_elapsed"]),
+                _fmt_sec(p["p50_elapsed"]), _fmt_sec(p["p90_elapsed"]),
+                ("%d 字" % int(round(p["avg_chars"])))
+                if p.get("avg_chars") is not None else "-",
+                _fmt_num(p.get("avg_hits"), 1),
+                (_fmt_sec(p.get("avg_interval")) + "/条")
+                if p.get("interval_n") else "-",
+                p["people"], p["accounts"], p["batches"], p["days"],
+                _fmt_short_ts(p["last_ts"]), reason))
+        self._fill_data_tree(self._data_post_tree, post_rows)
+
+        pair_rows = []
+        for q in (res.get("pairs") or [])[:80]:
+            pair_rows.append((
+                q["account"], q["post"], q["reads"], q["ok"], q["skip"],
+                _fmt_pct(q["rate"]), _fmt_sec(q["avg_elapsed"]),
+                ("%d 字" % int(round(q["avg_chars"])))
+                if q.get("avg_chars") is not None else "-",
+                _fmt_num(q.get("avg_hits"), 1),
+                (_fmt_sec(q.get("avg_interval")) + "/条")
+                if q.get("interval_n") else "-",
+                q["people"], q["batches"], q["days"],
+                _fmt_short_ts(q["last_ts"])))
+        self._fill_data_tree(self._data_pair_tree, pair_rows)
+        try:
+            self._data_updated_lbl.configure(
+                text="更新 %s" % (res.get("generated_at") or "-"),
+                fg=pal["muted"])
+        except Exception:
+            pass
+
+    def _refresh_data_view(self, force=False):
+        if self._data_loading:
+            return
+        self._data_loading = True
+        try:
+            self._set_data_status("正在汇总本地账本…")
+            try:
+                self.win.update_idletasks()
+            except Exception:
+                pass
+            res = load_data_view(self._data_period.get(), force=bool(force),
+                                 log=self.log)
+            self._data_result = res
+            self._data_loaded = True
+            self._render_data_view(res)
+        except Exception as exc:
+            self._set_data_status("汇总失败：%s" % exc, warn=True)
+        finally:
+            self._data_loading = False
+
+    # ------------------------------ 数据操作 ------------------------------
+    def reload(self):
+        try:
+            pol = load_policy(fresh=True, include_config=True, include_repeat=True)
+        except Exception:
+            pol = default_policy()
+        self._loading = True
+        self._data_loaded = False
+        self._data_result = None
+        self._data_loading = False
+        try:
+            for spec in FIELDS:
+                fid = spec["id"]
+                var = self.vars[fid]
+                val = pol["thresholds"].get(fid, spec["default"])
+                if spec["kind"] == "bool":
+                    var.set(bool(val))
+                else:
+                    var.set(_num_text(val) if not isinstance(val, str) else val)
+            for cid, var in self.cond_vars.items():
+                if cid in LOCKED_IDS:
+                    var.set(True)
+                else:
+                    var.set(bool(pol["conditions"].get(cid, DEFAULT_CONDITIONS.get(cid, False))))
+            mode = pol.get("mode") or "standard"
+            if mode not in MODE_BY_ID:
+                mode = "custom"
+            self.mode_var.set(mode)
+            self._update_mode_desc()
+            if pol.get("_bad"):
+                self._set_status("原策略文件不可读，已载入默认值与当前 config；保存后会重写策略文件。", warn=True)
+            else:
+                self._set_status("已读取当前设置。保存会先备份再原子写入；原生阈值同步到 config.json，补丁阈值写入 stop_policy.json。")
+        finally:
+            self._loading = False
+        try:
+            if (hasattr(self, "_data_period")
+                    and getattr(self, "_data_tab_index", -1)
+                    == self.nb.index(self.nb.select())):
+                self.win.after_idle(lambda: self._refresh_data_view(force=True))
+        except Exception:
+            pass
+        self._refresh_wheel_bind()
+
+    def _refresh_wheel_bind(self):
+        # 滚动绑定已在创建时完成；这里只确保 notebook 切页后可用
+        pass
+
+    def _set_status(self, text, warn=False):
+        try:
+            self.status_lbl.configure(text=text,
+                                      fg=(self.pal["accent"] if not warn else "#b45309"))
+        except Exception:
+            pass
+
+    def _update_mode_desc(self):
+        m = MODE_BY_ID.get(self.mode_var.get()) or MODE_BY_ID["custom"]
+        try:
+            self.mode_desc_lbl.configure(text=m["desc"])
+        except Exception:
+            pass
+
+    def _mode_clicked(self, mid):
+        if mid == "custom":
+            self._update_mode_desc()
+            return
+        m = MODE_BY_ID.get(mid)
+        if not m:
+            return
+        self._loading = True
+        try:
+            for cid, v in (m.get("conditions") or {}).items():
+                if cid in self.cond_vars and cid not in LOCKED_IDS:
+                    self.cond_vars[cid].set(bool(v))
+            for fid, v in (m.get("thresholds") or {}).items():
+                spec = FIELD_BY_ID.get(fid)
+                if spec is None or fid not in self.vars:
+                    continue
+                var = self.vars[fid]
+                if spec["kind"] == "bool":
+                    var.set(bool(v))
+                else:
+                    var.set(_num_text(v))
+            self.mode_var.set(mid)
+            self._update_mode_desc()
+            self._set_status("已套用「%s」模式推荐参数，可继续微调；保存后生效。" % m["label"])
+        finally:
+            self._loading = False
+
+    def _mark_custom(self):
+        if self._loading:
+            return
+        try:
+            if self.mode_var.get() != "custom":
+                self.mode_var.set("custom")
+                self._update_mode_desc()
+                self._set_status("已手动修改参数，模式切换为「自定义」；保存后生效。")
+        except Exception:
+            pass
+
+    def collect(self):
+        errors = []
+        thresholds = {}
+        for spec in FIELDS:
+            fid = spec["id"]
+            var = self.vars[fid]
+            try:
+                raw = var.get()
+                thresholds[fid] = _coerce(spec, raw)
+            except Exception as exc:
+                errors.append("%s：%s" % (spec["label"], exc))
+        conds = {}
+        for cid, var in self.cond_vars.items():
+            if cid in LOCKED_IDS:
+                conds[cid] = True
+            else:
+                conds[cid] = bool(var.get())
+        if errors:
+            raise ValueError("\n".join(errors[:12]) +
+                             ("\n……共 %d 项错误" % len(errors) if len(errors) > 12 else ""))
+        norm = validate_policy_data(conds, thresholds)
+        mode = self.mode_var.get()
+        if mode not in MODE_BY_ID:
+            mode = "custom"
+        return {"mode": mode, "conditions": norm["conditions"],
+                "thresholds": norm["thresholds"]}
+
+    def save(self):
+        try:
+            data = self.collect()
+            save_settings(self.app, data, log=self.log)
+        except Exception as exc:
+            try:
+                self.messagebox.showerror("未保存", str(exc), parent=self.win)
+            except Exception:
+                pass
+            return False
+        try:
+            self.messagebox.showinfo("已保存", "停止条件与阈值设置已保存，并立即生效。",
+                                     parent=self.win)
+        except Exception:
+            pass
+        self.close()
+        return True
+
+    def close(self):
+        try:
+            self.win.grab_release()
+        except Exception:
+            pass
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+
+def show_stop_settings(parent, app=None, modal=True, log=None):
+    return StopSettingsDialog(parent, app=app, modal=modal, log=log)
+
+
+def _open_stop_settings(root):
+    try:
+        old = getattr(root, "_stopctl_dialog", None)
+        if old is not None:
+            try:
+                if old.win.winfo_exists():
+                    old.win.deiconify()
+                    old.win.lift()
+                    old.win.focus_set()
+                    return old
+            except Exception:
+                pass
+        app = _find_app(root)
+        dlg = show_stop_settings(root, app=app, modal=True)
+        try:
+            root._stopctl_dialog = dlg
+        except Exception:
+            pass
+        return dlg
+    except Exception as exc:
+        try:
+            from tkinter import messagebox
+            messagebox.showwarning("停止与阈值设置", "打不开设置窗口：%s" % exc, parent=root)
+        except Exception:
+            pass
+        return None
+
+
+# ---------------------------------------------------------------------------
+# 首页入口注入
+# ---------------------------------------------------------------------------
+BTN_TEXT = "停止与阈值设置"
+
+
+def _ensure_stop_entry(root):
+    if root is None:
+        return False
+    old = getattr(root, "_stopctl_btn", None)
+    try:
+        if old is not None and old.winfo_exists():
+            return True
+    except Exception:
+        pass
+    row = None
+    try:
+        if hasattr(root, "winfo_children") and root.winfo_exists():
+            # 优先用 uikit 的 row 定位逻辑
+            try:
+                from . import uikit as _uikit
+                row = _uikit._find_row(root, ("下载简历", "看简历库"))
+            except Exception:
+                row = None
+            if row is None:
+                # 兜底：找包含「重复率设置」按钮的父 Frame
+                try:
+                    prev = getattr(root, "_uiv2_repeat_btn", None)
+                    if prev is not None and prev.winfo_exists():
+                        row = prev.master
+                except Exception:
+                    row = None
+            if row is None:
+                for w in _walk_widgets(root):
+                    try:
+                        txt = str(w.cget("text") or "")
+                    except Exception:
+                        continue
+                    if txt == BTN_TEXT:
+                        return True
+    except Exception:
+        row = None
+    if row is None:
+        return False
+    try:
+        from tkinter import ttk
+        btn = ttk.Button(row, text=BTN_TEXT, style="HomeSmall.TButton",
+                         command=lambda: _open_stop_settings(root))
+    except Exception:
+        try:
+            from tkinter import ttk
+            btn = ttk.Button(row, text=BTN_TEXT,
+                             command=lambda: _open_stop_settings(root))
+        except Exception:
+            return False
+    try:
+        prev = getattr(root, "_uiv2_repeat_btn", None)
+        if prev is not None and getattr(prev, "master", None) is row:
+            btn.pack(side="left", padx=(8, 0))
+        else:
+            btn.pack(side="left", padx=(8, 0))
+        root._stopctl_btn = btn
+        return True
+    except Exception:
+        try:
+            btn.destroy()
+        except Exception:
+            pass
+        return False
+
+
+def _schedule_entry(root):
+    try:
+        if getattr(root, "_stopctl_entry_scheduled", False):
+            return
+        root._stopctl_entry_scheduled = True
+    except Exception:
+        pass
+    delays = (150, 800, 1600, 2600, 4200, 6500)
+    for ms in delays:
+        try:
+            root.after(ms, lambda: _ensure_stop_entry(root))
+        except Exception:
+            pass
+
+
+def _wrap_app_sync(root):
+    """包 BossGreetApp._sync_nav：切页重建后补回入口并保持 app 引用。
+
+    uikit 每次切页会重建导航/首页控件，只在 ui_theme.apply 时插一次按钮会被
+    切页连带清掉；跟 uikit 的重复率入口一样，挂在 _sync_nav 后最稳。
+    """
+    try:
+        mod = sys.modules.get("__main__")
+        cls = getattr(mod, "BossGreetApp", None) if mod is not None else None
+        if cls is None:
+            return False
+        orig = getattr(cls, "_sync_nav", None)
+        if not callable(orig) or getattr(orig, "_stopctl_sync", False):
+            return False
+
+        def sync_nav_stopctl(self, *aa, **kk):
+            out = orig(self, *aa, **kk)
+            try:
+                r = getattr(self, "root", None)
+                if r is not None:
+                    r = r.winfo_toplevel()
+                if r is None:
+                    r = root
+                _remember_app(r, self)
+                _ensure_stop_entry(r)
+            except Exception:
+                pass
+            return out
+
+        sync_nav_stopctl.__name__ = getattr(orig, "__name__", "_sync_nav")
+        sync_nav_stopctl.__doc__ = getattr(orig, "__doc__", None)
+        sync_nav_stopctl._stopctl_sync = True
+        cls._sync_nav = sync_nav_stopctl
+        return True
+    except Exception:
+        return False
+
+
+def _wrap_ui_entry(log=print):
+    try:
+        from . import ui_theme
+    except Exception:
+        return False
+    if getattr(ui_theme, "_stopctl_ui_wrapped", False):
+        return True
+    orig_apply = getattr(ui_theme, "apply", None)
+    if not callable(orig_apply):
+        return False
+
+    def apply_stopctl(root, scale=1.0, *a, **k):
+        out = orig_apply(root, scale, *a, **k)
+        try:
+            app = _app_from_stack() or _find_app(root)
+            if app is not None:
+                _remember_app(root, app)
+        except Exception:
+            pass
+        try:
+            _wrap_app_sync(root)
+        except Exception:
+            pass
+        try:
+            _schedule_entry(root)
+        except Exception:
+            pass
+        return out
+
+    apply_stopctl.__name__ = getattr(orig_apply, "__name__", "apply")
+    apply_stopctl.__doc__ = getattr(orig_apply, "__doc__", None)
+    ui_theme.apply = apply_stopctl
+    ui_theme._stopctl_ui_wrapped = True
+    return True
+
+
+# ---------------------------------------------------------------------------
+# 安装
+# ---------------------------------------------------------------------------
+def install(log=print):
+    if os.environ.get("BOSS_STOPCTL", "1").strip().lower() in ("0", "false", "off", "no"):
+        log("%s BOSS_STOPCTL=0，不装设置层" % MARK)
+        return False
+    try:
+        pol = load_policy(fresh=True)
+        if pol.get("_exists"):
+            apply_runtime(pol, log=log)
+    except Exception as exc:
+        log("%s 启动读取策略失败（用默认值继续，不影响跑批）：%s" % (MARK, exc))
+    ok_engine = False
+    try:
+        ok_engine = _wrap_policy_engine(log=log)
+    except Exception as exc:
+        log("%s 运行期挂钩装不上（不影响跑批）：%s" % (MARK, exc))
+    ok_pace = False
+    try:
+        ok_pace = _wrap_pace(log=log)
+    except Exception:
+        pass
+    ok_ui = False
+    try:
+        ok_ui = _wrap_ui_entry(log=log)
+    except Exception as exc:
+        log("%s 设置入口挂不上（不影响跑批）：%s" % (MARK, exc))
+    if ok_engine or ok_pace or ok_ui:
+        log("%s 已装：停止条件/持续模式/全部阈值设置 → 首页「其它」行「%s」"
+            % (MARK, BTN_TEXT))
+    else:
+        log("%s 没装上（engine=%s pace=%s ui=%s；不影响跑批）"
+            % (MARK, ok_engine, ok_pace, ok_ui))
+    return bool(ok_engine or ok_pace or ok_ui)

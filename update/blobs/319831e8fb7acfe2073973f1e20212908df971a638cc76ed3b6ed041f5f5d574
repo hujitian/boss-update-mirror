@@ -1,0 +1,456 @@
+# -*- coding: utf-8 -*-
+r"""换账号 / 重启后**重新读一遍岗位列表**（第 118 个补丁，v2.16.05）。
+
+操作者原话：「每次重启或者换登陆人的时候就重新读取一下岗位，然后根据登陆人做好
+岗位隔离，要不然后面登陆人越来越多那岗位翻都不好翻。」
+
+分工
+====
+* `acctpost`（老补丁）负责**分舱**：岗位方案 post_profiles / 名单 post_names
+  按 uid 存 `logs\accounts\uid<uid>\postcfg.json`；
+* 本补丁负责**触发重读**：进程内第一次拿到 uid、或 uid 变了，就让 app 自己
+  去 BOSS 客户端读一遍岗位列表（就是界面上「读岗位」那个按钮干的事）。
+
+为什么用 app 自己的 `load_posts`
+==============================
+它是冻结 UI 里现成的：`load_posts(self, quiet=False)`，自带后台线程、
+`_reading_posts` 重入闸、卡死超时（READ_POSTS_STUCK_SEC，约 20~40 秒），
+读失败只打日志不弹窗（quiet=True）。本补丁不碰客户端、不新增读法。
+
+安全边界
+========
+* 每个 uid 每个进程**只读一次**（重启/换号才重读，跟操作者说的一致）；
+* 客户端没开/不可见 → 不调，留日志，下次切页再试（最多试 20 次）；
+* 正在跑批（`app.runner` 还在）→ 不调，留日志，等这批完了再说；
+* `BOSS_POSTREFRESH=0` 关掉；删 PATCHES 里的 "postrefresh" 回滚。
+"""
+
+import os
+import sys
+import time
+
+STATE = {"fired": 0, "skipped": 0, "done": 0, "last_key": "", "tries": 0,
+         "last_err": "", "app": None, "id_said": False,
+         # 2026-12-13 审计：这次真正读到的岗位名单。延迟快照读 live cfg 时，
+         # live 可能已被 _load_cfg 还原成团队底稿（uid 瞬时读不到），
+         # 拿 live 存舱会把刚读到的 16 个覆盖回旧 12 个（app-20261213.log 实锤）。
+         # 2026-12-17：read_key 记这份名单是在哪个账号舱读的，切换账号时
+         # 不会把 A 读到的名单写进 B 的舱。
+         "read_names": None, "read_key": ""}
+
+MARK = "[岗位重读]"
+
+
+def _on():
+    v = os.environ.get("BOSS_POSTREFRESH", "1")
+    return str(v).strip().lower() not in ("0", "", "false", "no", "off")
+
+
+def _cache_ok():
+    """账号舱里已经有这个账号的名单时，还自不自动重读。
+
+    2026-12-07 晚：操作者报「点读取岗位一两分钟没跑完」。盘出来是撞车 ——
+    启动时这里自动读一轮（20~40 秒），用户这期间点「读取岗位」/「开始打招呼」
+    会被 `load_posts` 的重入闸静默忽略（READ_POSTS_STUCK_SEC=150 秒），点了没反应。
+
+    `readposts` 补丁已经把这两处改成「排队，读完自动补跑」，撞车不再丢点击，
+    所以这里**默认仍然每次重启/换号都重读**（操作者原话：「每次重启或者换登陆人
+    的时候就重新读取一下岗位」）。想让启动完全不读（只用手点「读取岗位」），
+    设 BOSS_POSTREFRESH_CACHE=1。
+    """
+    v = os.environ.get("BOSS_POSTREFRESH_CACHE", "0")
+    return str(v).strip().lower() not in ("0", "", "false", "no", "off")
+
+
+def _say(msg):
+    """走 acctscope 的日志通道（跟 [岗位分舱] 同一个 logger，落到 app-*.log）。"""
+    try:
+        from rpa_replica import acctscope
+        acctscope._say(msg, "info")
+        return
+    except Exception:
+        pass
+    try:
+        import logging
+        logging.getLogger("rpa_replica.boss_greet").info(msg)
+    except Exception:
+        try:
+            print(msg)
+        except Exception:
+            pass
+
+
+def _same_window(a, b):
+    try:
+        import ctypes
+        GA_ROOT = 2
+        ra = ctypes.windll.user32.GetAncestor(int(a), GA_ROOT) or int(a)
+        rb = ctypes.windll.user32.GetAncestor(int(b), GA_ROOT) or int(b)
+        return int(ra) == int(rb)
+    except Exception:
+        return a == b
+
+
+def _client_ready():
+    """客户端在、可见、**并且能切到前台** —— 三条都满足才让读岗位。
+
+    2026-12-07 实机踩到的：窗口可见但被 Edge 盖着，`load_posts` 真去点时被
+    clickguard 拦下（「落点属于 msedge.exe，不是 BOSS —— 这次不点」），
+    于是 `_reading_posts` 一直 True、卡满 180 秒，岗位一个字没读到。
+    所以这里先主动把客户端顶到前台（app 自己点「读岗位」也是这个前提），
+    顶不上去就不发，等下次切页再试。
+    """
+    try:
+        from rpa_replica import whoami, win32 as w32
+        hwnd = whoami._client_hwnd()
+        if not hwnd:
+            return False, "没找到客户端窗口"
+        if not w32.is_window_visible(hwnd):
+            return False, "客户端不可见（最小化/关掉了）"
+        try:
+            cur = w32.foreground_window()
+        except Exception:
+            cur = 0
+        if cur and _same_window(cur, hwnd):
+            return True, ""
+        try:
+            w32.set_foreground(hwnd)
+        except Exception as exc:
+            return False, "切不到前台（%r）" % (exc,)
+        time.sleep(0.4)
+        try:
+            cur = w32.foreground_window()
+        except Exception:
+            cur = 0
+        if cur and _same_window(cur, hwnd):
+            return True, "已把客户端顶到前台"
+        return False, "客户端没在前台，也顶不上去"
+    except Exception as exc:
+        return False, "查客户端失败 %r" % (exc,)
+
+
+def _busy(app):
+    """跑批中就别动岗位列表。
+
+    判据优先用 batchguard 的磁盘心跳（progress.json / live.json），它才是
+    「这批到底在不在跑」的权威；`app.runner` 跑完不会清空，拿它判会永远判成忙。
+    """
+    try:
+        from rpa_replica import batchguard
+        fn = getattr(batchguard, "_batch_running", None)
+        if callable(fn):
+            r = fn()
+            # 注意：`_batch_running()` 返回的是 **(bool, 说明) 元组**，不是 bool。
+            # 直接 `if fn():` 会把「没在跑」也判成真（非空元组恒真）——
+            # 2026-12-07 实机就是这么让岗位重读永远不触发的。
+            if isinstance(r, tuple):
+                if r and r[0]:
+                    return True, str(r[1] if len(r) > 1 else "磁盘心跳说这批还在跑")
+                return False, ""
+            if r:
+                return True, "磁盘心跳说这批还在跑"
+            return False, ""
+    except Exception:
+        pass
+    for name in ("_greet_thread",):
+        v = getattr(app, name, None)
+        try:
+            if v is not None and v.is_alive():
+                return True, "跑批线程还活着"
+        except Exception:
+            continue
+    return False, ""
+
+
+def _snapshot_later(app, key, log=print, delay=45000):
+    """读岗位是后台线程（20~40 秒，慢的时候 90 秒还没完），**等它真读完**再存舱。
+
+    2026-12-07 实机：固定 45 秒后存舱，那会儿 `_reading_posts` 还是 True
+    —— 存下去的是**读之前**那份名单。改成轮询 `_reading_posts`：
+    变 False 就存；最多等 180 秒，超时也存一次并写明「读还没完」。
+    """
+    root = getattr(app, "root", None)
+    if root is None:
+        return
+    waited = [0]
+
+    def _snap():
+        try:
+            from rpa_replica import acctpost
+            # 2026-12-17：只消费本账号读到的名单；读岗位途中换了登录人时，
+            # 不能把 A 的名单/ live cfg 写进 B 的舱（反之亦然）。
+            rk = str(STATE.get("read_key") or "")
+            fresh = None
+            if rk == key:
+                fresh = STATE.pop("read_names", None)
+                STATE["read_key"] = ""
+            g = acctpost._greet(getattr(app, "cfg", None))
+            still = bool(getattr(app, "_reading_posts", False))
+            cur = acctpost.current_key()
+            if cur == key:
+                ok = acctpost.snapshot(key, g)
+            else:
+                ok = False
+                _say("%s 读岗位途中登录人已变为 %s，本次结果归 %s 舱，不写当前 live"
+                     % (MARK, cur or "-", key))
+            # 这次真正读到的名单是确定的，优先它。live 被还原成底稿时，
+            # snapshot 会被护栏拒写，但读到的名单不能跟着丢。
+            names_ok = False
+            if isinstance(fresh, list) and fresh:
+                try:
+                    names_ok = acctpost.save_post_names_for(key, fresh)
+                except Exception:
+                    names_ok = False
+                try:
+                    if key and key == cur:
+                        gl = acctpost._greet(getattr(app, "cfg", None))
+                        if gl is not None:
+                            acctpost._set_live(gl, "post_names", list(fresh))
+                except Exception:
+                    pass
+            n = 0
+            try:
+                # 延迟快照必须优先看账号 overlay；写 config 的临时还原不能
+                # 让旧团队名单把刚读到的新账号名单覆盖回去。
+                names = acctpost.post_names()
+                if not isinstance(names, list):
+                    names = acctpost._get(g, "post_names", None)
+                n = len(names) if isinstance(names, list) else 0
+            except Exception:
+                pass
+            if ok or names_ok:
+                STATE["done"] += 1
+                _say("%s 已存进账号舱：%s 名单 %d 个（等了 %d 秒%s%s）"
+                     % (MARK, key, n, waited[0],
+                        "，这次读到的 %d 个直接落舱" % len(fresh)
+                        if names_ok else "",
+                        "，读岗位还没完，先存着" if still else ""))
+            else:
+                _say("%s 没能存进账号舱（%s）：名单 %d 个" % (MARK, key, n))
+            try:
+                from rpa_replica import fpui as _fp
+                _fp.refresh_post_choices(app, log=log, why="岗位重读完成")
+            except Exception:
+                pass
+        except Exception as exc:
+            STATE["last_err"] = repr(exc)
+            _say("%s 存舱失败（不影响跑批）：%r" % (MARK, exc))
+
+    def _tick():
+        try:
+            if not root.winfo_exists():
+                return
+            waited[0] += 3
+            still = bool(getattr(app, "_reading_posts", False))
+            if (not still and waited[0] >= 6) or waited[0] >= 180:
+                if still:
+                    # 读岗位卡住了：**放开 last_key**，下次切页还能重试，
+                    # 否则这个账号在这一进程里就再也不读了。
+                    STATE["last_key"] = ""
+                    _say("%s 读岗位 180 秒还没完（多半是客户端没在前台/被拦），"
+                         "这次不算数，下次切页重试" % MARK)
+                _snap()
+                return
+            root.after(3000, _tick)
+        except Exception:
+            try:
+                _snap()
+            except Exception:
+                pass
+
+    try:
+        root.after(max(3000, int(delay / 15)), _tick)   # 先等一小会儿再开始轮询
+    except Exception:
+        pass
+
+
+def maybe_refresh(app, why="", log=print):
+    """该不该重读岗位。返回 True 表示这次真的发出去了。"""
+    if not _on():
+        return False
+    try:
+        from rpa_replica import acctpost
+        key = acctpost.current_key()
+    except Exception as exc:
+        STATE["last_err"] = repr(exc)
+        return False
+    if not key:
+        STATE["skipped"] += 1
+        return False
+    # 2026-12-07：读岗位是操作者说的「第 1 步认登录人」，这里必须留一行账号证据。
+    # 只在每进程第一次读岗位时打，避免刷屏；uid 读不到时把原因也带上。
+    if not STATE["id_said"]:
+        STATE["id_said"] = True
+        try:
+            from rpa_replica import whoami as _wi
+            _line = _wi.summary()
+        except Exception as exc:
+            _line = "自检失败 %r" % (exc,)
+        _say("%s 读岗位时的账号舱位＝%s（%s）" % (MARK, key, _line))
+    if key == STATE["last_key"]:
+        return False
+    if _cache_ok():
+        try:
+            from rpa_replica import acctpost as _ap
+            cached = _ap.post_names() or []
+        except Exception:
+            cached = []
+        if cached:
+            STATE["skipped"] += 1
+            STATE["last_key"] = key
+            _say("%s 账号 %s：账号舱里已有 %d 个岗位，按 BOSS_POSTREFRESH_CACHE=1 不自动重读"
+                 "（要用最新的就点「读取岗位」）"
+                 % (MARK, key, len(cached)))
+            return False
+    busy, why_busy = _busy(app)
+    if busy:
+        STATE["skipped"] += 1
+        _say("%s 账号 %s：%s，这次先不重读岗位（下次切页再试）"
+             % (MARK, key, why_busy))
+        return False
+    ready, why_not = _client_ready()
+    if not ready:
+        STATE["tries"] += 1
+        if STATE["tries"] <= 3:
+            _say("%s 账号 %s：%s，暂不重读岗位（下次切页再试）"
+                 % (MARK, key, why_not))
+        return False
+    fn = getattr(app, "load_posts", None)
+    if not callable(fn):
+        STATE["last_err"] = "app 没有 load_posts"
+        return False
+    STATE["last_key"] = key
+    STATE["fired"] += 1
+    STATE["read_names"] = None
+    STATE["read_key"] = ""
+    _say("%s 账号 %s：%s，开始重读岗位列表（约 20~40 秒，后台线程）"
+         % (MARK, key, why or "启动/换账号"))
+    try:
+        fn(quiet=True)
+    except TypeError:
+        try:
+            fn()
+        except Exception as exc:
+            STATE["last_err"] = repr(exc)
+            _say("%s 调 load_posts 失败（不影响跑批）：%r" % (MARK, exc))
+            STATE["last_key"] = ""
+            return False
+    except Exception as exc:
+        STATE["last_err"] = repr(exc)
+        _say("%s 调 load_posts 失败（不影响跑批）：%r" % (MARK, exc))
+        STATE["last_key"] = ""
+        return False
+    _snapshot_later(app, key, log=log)
+    return True
+
+
+def install(log=print):
+    if not _on():
+        log("%s BOSS_POSTREFRESH=0，不装（不会自动重读岗位）" % MARK)
+        return False
+    try:
+        from rpa_replica import ui_theme
+    except Exception as exc:
+        log("%s 没有 ui_theme，装不上：%r" % (MARK, exc))
+        return False
+    orig = getattr(ui_theme, "apply", None)
+    if not callable(orig) or getattr(orig, "_postrefresh", False):
+        return False
+
+    def apply2(root, scale=1.0, *a, **k):
+        out = orig(root, scale, *a, **k)
+        try:
+            mod = sys.modules.get("__main__")
+            cls = getattr(mod, "BossGreetApp", None) if mod is not None else None
+            if cls is None or getattr(cls, "_postrefresh", False):
+                return out
+            base = getattr(cls, "_sync_nav", None)
+            if base is not None and not getattr(base, "_postrefresh", False):
+                def sync_nav(self, *a2, **k2):
+                    res = base(self, *a2, **k2)
+                    STATE["app"] = self
+                    try:
+                        maybe_refresh(self, "启动/换账号（切页触发）")
+                    except Exception:
+                        STATE["last_err"] = "sync_nav 里出错"
+                    return res
+
+                sync_nav.__name__ = "_sync_nav"
+                sync_nav._postrefresh = True
+                cls._sync_nav = sync_nav
+                setattr(cls, "_postrefresh", True)
+                log("%s 已挂：重启/换登录人后自动重读岗位列表"
+                    "（每个账号每进程一次；BOSS_POSTREFRESH=0 可关）" % MARK)
+            # 2026-12-13 审计：记下「这次真正读到的名单」。
+            # 延迟快照原先读 live cfg —— 读岗位之后任何一次 _load_cfg 把
+            # live 还原成团队底稿，存舱就会存回旧名单（真机 16→12）。
+            rem = getattr(cls, "_remember_posts", None)
+            if rem is not None and not getattr(rem, "_postrefresh_names", False):
+                def remember_names(self, names, *a, **k):
+                    res = rem(self, names, *a, **k)
+                    try:
+                        if res and isinstance(names, (list, tuple)):
+                            clean = [str(x).strip() for x in names
+                                     if str(x).strip()]
+                            if clean:
+                                try:
+                                    from rpa_replica import acctpost as _ap2
+                                    STATE["read_key"] = str(_ap2.current_key() or "")
+                                except Exception:
+                                    STATE["read_key"] = ""
+                                STATE["read_names"] = clean
+                        try:
+                            from rpa_replica import fpui as _fp
+                            _fp.refresh_post_choices(self, log=log, why="读取岗位")
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+                    return res
+
+                remember_names.__name__ = getattr(rem, "__name__",
+                                                  "_remember_posts")
+                remember_names.__doc__ = getattr(rem, "__doc__", None)
+                remember_names._postrefresh_names = True
+                cls._remember_posts = remember_names
+            # 兜底：建界面时 _sync_nav 万一没调，800ms 后自己试一次（最多 10 次）
+            def _late(n=[0]):
+                try:
+                    n[0] += 1
+                    app = STATE.get("app")
+                    if app is not None:
+                        maybe_refresh(app, "启动（兜底定时器）")
+                        return
+                    if n[0] <= 10 and root.winfo_exists():
+                        root.after(800, _late)
+                except Exception:
+                    pass
+
+            try:
+                root.after(800, _late)
+            except Exception:
+                pass
+        except Exception as exc:
+            STATE["last_err"] = repr(exc)
+            log("%s 挂载失败（不影响别的）：%r" % (MARK, exc))
+        return out
+
+    apply2._postrefresh = True
+    apply2._orig = orig
+    ui_theme.apply = apply2
+    return True
+
+
+def uninstall():
+    try:
+        from rpa_replica import ui_theme
+        a = getattr(ui_theme, "apply", None)
+        if getattr(a, "_postrefresh", False):
+            orig = getattr(a, "_orig", None)
+            if callable(orig):
+                ui_theme.apply = orig
+    except Exception:
+        pass
+    STATE.update({"fired": 0, "skipped": 0, "done": 0, "last_key": "",
+                  "tries": 0, "last_err": ""})
+    return True

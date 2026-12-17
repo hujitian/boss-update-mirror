@@ -1,0 +1,381 @@
+# -*- coding: utf-8 -*-
+"""displayinfo.py —— 统一的显示器 / DPI / 界面缩放识别（2026-12-17）。
+
+为什么需要它
+============
+冻结 boss_greet_app.pyc 的 dpi_scale() 是：
+    win32.set_dpi_aware()
+    dpi = GetDeviceCaps(GetDC(None), LOGPIXELSX)   # 88
+    return max(1.0, dpi / 96.0)
+
+2026-12-17 本机实测（Win10 19045，2560×1600 @150%）：
+  · 新进程里 win32.set_dpi_aware()（SetProcessDpiAwarenessContext(-4)）成功；
+  · 但 GetDeviceCaps(LOGPIXELSX) 仍返回 96、GetDpiForSystem() 也返回 96；
+  · GetDpiForWindow(BOSS 窗口) / GetDpiForMonitor(..., MDT_EFFECTIVE_DPI) = 144；
+  · 只要进程里有人先调了旧的 SetProcessDPIAware()（diagbtn/preflight 以前这么干），
+    awareness 被锁成 system，GetSystemMetrics 从 2560×1600 掉回 1707×1067。
+于是同一台机器启动出来的窗口一会儿 1390×860/2560、一会儿 1668×993/1920。
+
+本模块只做三件事：
+1. 尽早把进程设成 per-monitor-v2；之后任何 win32.set_dpi_aware() 调用都走这里，
+   不会再把 awareness 降级；
+2. 用正确的 argtypes 读「窗口所在显示器」的物理矩形、工作区、有效 DPI；
+3. 自动算界面缩放：min(DPI 比例, 按工作区能放下基准窗口的最大倍率)，保留
+   BOSS_UI_SCALE 环境变量作为人工覆盖。
+
+只读系统显示信息，不写任何配置、不碰登录态/网络/进程。
+"""
+import ctypes
+import os
+import threading
+import time
+from contextlib import contextmanager
+from ctypes import wintypes
+
+_LOCK = threading.RLock()
+_U = None
+_SH = None
+_LOADED = False
+_STATE = {"aware": "", "installed": False, "at": 0.0}
+
+PMV2 = -4
+BASE_W = 1390.0
+BASE_H = 860.0
+FIT_W = 0.96
+FIT_H = 0.94
+
+_MPR = 2   # MONITOR_DEFAULTTONEAREST
+_MDTP = 1  # MONITOR_DEFAULTTOPRIMARY
+
+
+class _MONITORINFOEXW(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+                ("szDevice", wintypes.WCHAR * 32)]
+
+
+def _load():
+    global _U, _SH, _LOADED
+    if _LOADED:
+        return
+    with _LOCK:
+        if _LOADED:
+            return
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        try:
+            sh = ctypes.WinDLL("shcore", use_last_error=True)
+        except Exception:
+            sh = None
+
+        def _set(fn, name, argtypes=None, restype=None):
+            try:
+                f = getattr(fn, name)
+                if argtypes is not None:
+                    f.argtypes = argtypes
+                if restype is not None:
+                    f.restype = restype
+            except Exception:
+                pass
+
+        _set(u, "SetProcessDpiAwarenessContext", [ctypes.c_void_p], wintypes.BOOL)
+        _set(u, "GetThreadDpiAwarenessContext", None, ctypes.c_void_p)
+        _set(u, "AreDpiAwarenessContextsEqual", [ctypes.c_void_p, ctypes.c_void_p], wintypes.BOOL)
+        _set(u, "SetThreadDpiAwarenessContext", [ctypes.c_void_p], ctypes.c_void_p)
+        _set(u, "GetDpiForWindow", [wintypes.HWND], wintypes.UINT)
+        _set(u, "GetDpiForSystem", None, wintypes.UINT)
+        _set(u, "GetSystemMetrics", [ctypes.c_int], ctypes.c_int)
+        _set(u, "MonitorFromWindow", [wintypes.HWND, wintypes.DWORD], wintypes.HMONITOR)
+        _set(u, "MonitorFromPoint", [wintypes.POINT, wintypes.DWORD], wintypes.HMONITOR)
+        _set(u, "GetMonitorInfoW", [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFOEXW)], wintypes.BOOL)
+        _set(u, "EnumDisplayMonitors", None, wintypes.BOOL)
+        if sh is not None:
+            _set(sh, "SetProcessDpiAwareness", [ctypes.c_int], ctypes.c_long)
+            _set(sh, "GetDpiForMonitor",
+                 [wintypes.HMONITOR, ctypes.c_int,
+                  ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.UINT)],
+                 ctypes.c_long)
+        _U, _SH = u, sh
+        _LOADED = True
+
+
+def ensure_awareness():
+    """把进程设成 per-monitor-v2（幂等）。返回生效的 awareness 名称。"""
+    _load()
+    with _LOCK:
+        if _STATE["aware"] in ("per-monitor-v2", "per-monitor", "system"):
+            return _STATE["aware"]
+        # ① 首选 PMv2（Win10 1703+）；必须在创建 Tk/任何窗口之前调用
+        try:
+            if _U.SetProcessDpiAwarenessContext(ctypes.c_void_p(PMV2)):
+                _STATE["aware"] = "per-monitor-v2"
+                _STATE["at"] = time.time()
+                return _STATE["aware"]
+        except Exception:
+            pass
+        # ② 可能已经被别处设成 PMv2 了：核对当前线程的 context
+        try:
+            cur = _U.GetThreadDpiAwarenessContext()
+            if cur and _U.AreDpiAwarenessContextsEqual(
+                    ctypes.c_void_p(cur), ctypes.c_void_p(PMV2)):
+                _STATE["aware"] = "per-monitor-v2"
+                _STATE["at"] = time.time()
+                return _STATE["aware"]
+        except Exception:
+            pass
+        # ③ 退 shcore 的 per-monitor（Win8.1）
+        if _SH is not None:
+            try:
+                hr = _SH.SetProcessDpiAwareness(2)
+                if hr == 0:
+                    _STATE["aware"] = "per-monitor"
+                    _STATE["at"] = time.time()
+                    return _STATE["aware"]
+                if int(hr) == -2147024891:      # E_ACCESSDENIED = 已经设过
+                    # 已经设过但又不是 PMv2：读一下实际状态尽量判断
+                    cur = _U.GetThreadDpiAwarenessContext()
+                    try:
+                        if _U.AreDpiAwarenessContextsEqual(
+                                ctypes.c_void_p(cur), ctypes.c_void_p(-2)):
+                            _STATE["aware"] = "system"
+                            return _STATE["aware"]
+                    except Exception:
+                        pass
+                    _STATE["aware"] = "existing"
+                    _STATE["at"] = time.time()
+                    return _STATE["aware"]
+            except Exception:
+                pass
+        # ④ 最后才退回旧的 SetProcessDPIAware（会锁成 system）
+        try:
+            if _U.SetProcessDPIAware():
+                _STATE["aware"] = "system"
+                _STATE["at"] = time.time()
+                return _STATE["aware"]
+        except Exception:
+            pass
+        _STATE["aware"] = "unknown"
+        _STATE["at"] = time.time()
+        return _STATE["aware"]
+
+
+def set_dpi_aware():
+    """兼容冻结 win32.set_dpi_aware()：永远只尝试 PMv2，不降级旧 API。"""
+    m = ensure_awareness()
+    return m if m in ("per-monitor-v2", "per-monitor") else (m or "none")
+
+
+def awareness():
+    return _STATE.get("aware") or ensure_awareness()
+
+
+@contextmanager
+def _physical_ctx():
+    """确保当前线程按物理像素读坐标（进程已是 PMv2 时基本是空操作）。"""
+    _load()
+    old = None
+    try:
+        if awareness() != "per-monitor-v2":
+            fn = getattr(_U, "SetThreadDpiAwarenessContext", None)
+            if fn is not None:
+                old = fn(ctypes.c_void_p(PMV2))
+    except Exception:
+        old = None
+    try:
+        yield
+    finally:
+        if old:
+            try:
+                _U.SetThreadDpiAwarenessContext(ctypes.c_void_p(old))
+            except Exception:
+                pass
+
+
+def _monitor_handle(hwnd=0):
+    _load()
+    try:
+        if hwnd:
+            return _U.MonitorFromWindow(int(hwnd), _MPR)
+    except Exception:
+        pass
+    try:
+        return _U.MonitorFromPoint(wintypes.POINT(0, 0), _MDTP)
+    except Exception:
+        return None
+
+
+def _dpi_for(hmon, hwnd=0):
+    _load()
+    if hwnd:
+        try:
+            d = int(_U.GetDpiForWindow(int(hwnd)))
+            if 48 <= d <= 960:
+                return d, "window"
+        except Exception:
+            pass
+    if hmon and _SH is not None:
+        try:
+            dx = wintypes.UINT(0)
+            dy = wintypes.UINT(0)
+            hr = _SH.GetDpiForMonitor(hmon, 0, ctypes.byref(dx), ctypes.byref(dy))
+            if hr == 0 and 48 <= int(dx.value) <= 960:
+                return int(dx.value), "monitor"
+        except Exception:
+            pass
+    try:
+        d = int(_U.GetDpiForSystem())
+        if 48 <= d <= 960:
+            return d, "system"
+    except Exception:
+        pass
+    return 96, "fallback"
+
+
+def monitor_info(hwnd=0):
+    """当前窗口（或主显示器）的物理/逻辑显示信息。"""
+    _load()
+    ensure_awareness()
+    hwnd = int(hwnd or 0)
+    with _physical_ctx():
+        hmon = _monitor_handle(hwnd)
+        mon = None
+        work = None
+        dev = ""
+        if hmon:
+            try:
+                mi = _MONITORINFOEXW()
+                mi.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+                if _U.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                    mon = (int(mi.rcMonitor.left), int(mi.rcMonitor.top),
+                           int(mi.rcMonitor.right), int(mi.rcMonitor.bottom))
+                    work = (int(mi.rcWork.left), int(mi.rcWork.top),
+                            int(mi.rcWork.right), int(mi.rcWork.bottom))
+                    dev = str(mi.szDevice or "")
+            except Exception:
+                pass
+        if not mon:
+            try:
+                w = int(_U.GetSystemMetrics(0))
+                h = int(_U.GetSystemMetrics(1))
+                mon = (0, 0, w, h)
+            except Exception:
+                mon = (0, 0, 1920, 1080)
+        if not work:
+            work = mon
+        dpi, dpi_src = _dpi_for(hmon, hwnd)
+        ratio = max(0.5, float(dpi) / 96.0)
+        sw = max(1, mon[2] - mon[0])
+        sh = max(1, mon[3] - mon[1])
+        ww = max(1, work[2] - work[0])
+        wh = max(1, work[3] - work[1])
+        return {
+            "monitor": mon,
+            "work": work,
+            "screen": (sw, sh),
+            "work_size": (ww, wh),
+            "dpi": dpi,
+            "dpi_src": dpi_src,
+            "ratio": ratio,
+            "percent": int(round(ratio * 100.0)),
+            "logical_screen": (int(round(sw / ratio)), int(round(sh / ratio))),
+            "logical_work": (int(round(ww / ratio)), int(round(wh / ratio))),
+            "device": dev,
+            "hwnd": hwnd,
+            "awareness": awareness(),
+            "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+
+def screen_size(hwnd=0):
+    try:
+        return monitor_info(hwnd)["screen"]
+    except Exception:
+        return (0, 0)
+
+
+def work_area(hwnd=0):
+    try:
+        return monitor_info(hwnd)["work"]
+    except Exception:
+        return (0, 0, 1920, 1080)
+
+
+def dpi(hwnd=0):
+    try:
+        return int(monitor_info(hwnd)["dpi"])
+    except Exception:
+        return 96
+
+
+def scale_percent(hwnd=0):
+    try:
+        return int(monitor_info(hwnd)["percent"])
+    except Exception:
+        return 100
+
+
+def ui_scale(info=None):
+    """自动界面缩放（相对 96 DPI = 1.0）。
+
+    · BOSS_UI_SCALE 显式设置 → 听操作者的（0.85~2.0）；
+    · 否则 min(显示器 DPI 比例, 基准窗口 1390×860 放进工作区的最大倍率)；
+      - 2560×1600@150%：DPI 1.50，fit 1.68 → 1.50；
+      - 1920×1080@100%：DPI 1.00，fit 1.13 → 1.00；
+      - 1920×1080@150%：DPI 1.50，fit 1.13 → 1.13（再大窗口就撑出屏）；
+      - 1366×768@100%：fit 0.84 → 下限 0.85。
+    只降不升（DPI < 96 时比例按 1.0 算）。
+    """
+    env = str(os.environ.get("BOSS_UI_SCALE") or "").strip()
+    if env:
+        try:
+            return max(0.85, min(2.0, float(env)))
+        except Exception:
+            pass
+    try:
+        info = info or monitor_info(0)
+        ratio = max(1.0, float(info.get("ratio") or 1.0))
+        ww, wh = info.get("work_size") or (0, 0)
+        fits = []
+        if ww > 0:
+            fits.append(float(ww) * FIT_W / BASE_W)
+        if wh > 0:
+            fits.append(float(wh) * FIT_H / BASE_H)
+        fit = min(fits) if fits else ratio
+        k = min(ratio, fit)
+        k = max(0.85, min(2.0, k))
+        return int(k * 100.0) / 100.0
+    except Exception:
+        return 1.2
+
+
+def explain(hwnd=0):
+    try:
+        i = monitor_info(hwnd)
+        return ("屏幕 %d×%d · 工作区 %d×%d · DPI %d（%d%%）· 逻辑 %d×%d · "
+                "界面缩放 %.2f× · awareness %s"
+                % (i["screen"][0], i["screen"][1],
+                   i["work_size"][0], i["work_size"][1],
+                   i["dpi"], i["percent"],
+                   i["logical_screen"][0], i["logical_screen"][1],
+                   ui_scale(i), i["awareness"]))
+    except Exception as exc:
+        return "显示信息读不到：%r" % (exc,)
+
+
+def install(log=print):
+    """尽早调用一次：设 PMv2 + 把冻结 win32.set_dpi_aware 换成不降级版本。"""
+    ensure_awareness()
+    if _STATE.get("installed"):
+        return True
+    try:
+        from . import win32 as _w32
+        _w32.set_dpi_aware = set_dpi_aware
+    except Exception:
+        pass
+    _STATE["installed"] = True
+    try:
+        log("[显示] %s" % explain(0))
+    except Exception:
+        pass
+    return True

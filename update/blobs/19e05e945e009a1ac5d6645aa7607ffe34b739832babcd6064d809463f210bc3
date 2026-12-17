@@ -1,0 +1,379 @@
+# -*- coding: utf-8 -*-
+"""navwait.py —— 卡在非刷人页时别硬刷：点一次「推荐」，点不回来就等人，页面一回来接着打。
+
+现场（2026-12-04 操作者第二次反馈）
+----------------------------------
+「就是现在卡住了你没有很好的办法一直重新试一下，或者人工介入了之后程序也无法
+察觉到去继续恢复，你把代码改一下吧」
+
+navback（第 80 个补丁）已经把「F5 之前先点左侧推荐」补上了，但还有两个洞：
+
+  ① 三级阶梯（换页签 → F5 → 整只重启）各自有次数上限。上限一用完，
+     `_unstick_empty_list` 返回 False，调用方直接判「本岗位没有更多可打招呼的人」：
+         · `greet_loop`           →「岗位 %s 已没有更多可打招呼的人」→ 本岗位收工
+         · `_greet_approved`      → `_list_exhausted = True` → 本岗位收工
+     人其实只是被晾在消息页上。操作者手动点一下「推荐」，列表立刻回来，
+     但程序已经收工走了，察觉不到。
+  ② 整只重启会关掉客户端再开。人刚点回列表，重启反而把现场砸了。
+
+这个补丁只做两件事：
+  ① `_unstick_empty_list` 返回 False 之后，如果当前**不是**刷人页、也不是登录/验证页，
+     就地等一段时间（默认 240 秒）：每 12 秒自己再点一次「推荐」，每 30 秒报一次进度；
+     页面一回到刷人页就返回 True，调用方接着打这一岗 —— 等于「人工点一下，程序能接上」。
+  ② `_restart_if_degraded(force_why=…)` 准备整只重启之前：如果人卡在消息页，
+     先等最多 90 秒（同样会点「推荐」）；列表回来了就不重启，直接接着打。
+     2026-12-04 晚补：`greet_loop` / `_greet_approved` 的定期体检调用
+     `_restart_if_degraded(post, done)` 时**不带 force_why**，原先这里直接放行，
+     人就被晾在消息页上等到第 38 步整只重启。现在不管带不带 force_why，
+     只要屏上认得出是消息页，都先点「推荐」等人，点回来就不重启。
+
+闸门
+----
+  · dry_run 不动；`summary.aborted` / 停止按钮一来就退出等待；
+  · 登录页、验证页、扫码页：不点、不等，交给人工和原来的风险闸门；
+  · 页面读不出字（客户端真卡死）：不等，交给原来的重启；
+  · 每岗累计等待有上限（默认 420 秒），不会无限挂；
+  · 只读页面 + 点左侧「推荐」，不碰筛选、关键词、阈值、打招呼按钮；
+  · 客户端不在前台时，navback 只做 PostMessage 点，物理点击会跳过。
+  · 2026-12-17：搜索页也有候选人卡片 —— `_alive` 必须同时排除
+    `off_feed`/`search_now` 的页面，不能只看 `card_items()` 就判列表已回来；
+    重启前等待也从「只认消息页」放宽到「搜索页等明确非推荐页」。
+
+回滚：`bootstrap.PATCHES` 删 "navwait"；或 `BOSS_NAVWAIT=0`；
+      等待秒数可用 `BOSS_NAVWAIT_SECS` 调（默认 240）。
+"""
+import os
+import time
+
+WAIT_UNSTICK = 240.0       # unstick 失败后最多等多久
+WAIT_RESTART = 90.0        # 重启前最多等多久
+PER_POST_CAP = 420.0       # 同一岗位累计等待上限
+TICK = 2.5                 # 轮询间隔
+NUDGE_EVERY = 12.0         # 每隔多久再点一次「推荐」
+NAG_EVERY = 30.0           # 每隔多久报一次进度
+
+STATE = {"post": "", "waited": 0.0, "ok": 0, "timeout": 0, "n": 0}
+
+_now = time.time
+_sleep = time.sleep
+
+
+def _say(log, msg, *a):
+    try:
+        text = (msg % a) if a else msg
+    except Exception:
+        text = msg
+    for fn in (getattr(log, "info", None), log if callable(log) else None):
+        try:
+            if fn is not None:
+                fn(text)
+                return
+        except Exception:
+            continue
+
+
+def _on():
+    return str(os.environ.get("BOSS_NAVWAIT", "1") or "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def _budget_secs(default):
+    try:
+        v = float(os.environ.get("BOSS_NAVWAIT_SECS", "") or default)
+        return max(10.0, min(1800.0, v))
+    except Exception:
+        return float(default)
+
+
+def _post_key(self):
+    for attr in ("_reload_post_key", "_restart_post_key", "_cur_post_name"):
+        try:
+            v = getattr(self, attr, None)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        except Exception:
+            pass
+    try:
+        return str(getattr(self, "_cur_post", "") or "").strip()
+    except Exception:
+        return ""
+
+
+def _reset_post(self):
+    key = _post_key(self)
+    if key != STATE["post"]:
+        STATE["post"] = key
+        STATE["waited"] = 0.0
+
+
+def _stop_wanted(self):
+    """停止按钮 / 整批中止。返回 True 表示别再等了。"""
+    try:
+        if getattr(getattr(self, "summary", None), "aborted", False):
+            return True
+    except Exception:
+        pass
+    try:
+        self._stop_gate()
+    except Exception:
+        return True
+    return False
+
+
+def _alive(self, nb):
+    """列表回来了吗：先看刷人页特征，再看卡片（排除还停在消息页/搜索页的假阳性）。"""
+    try:
+        if nb.on_feed(self):
+            return True
+    except Exception:
+        pass
+    try:
+        if nb.chat_now(self):
+            return False
+    except Exception:
+        pass
+    # 2026-12-17：搜索页也有候选人卡片，不能只看 card_items 就判「列表回来了」。
+    try:
+        fn = getattr(nb, "off_feed", None)
+        if callable(fn) and fn(self):
+            return False
+    except Exception:
+        pass
+    try:
+        fn = getattr(nb, "search_now", None)
+        if callable(fn) and fn(self):
+            return False
+    except Exception:
+        pass
+    try:
+        return len(self.loc.card_items() or []) > 0
+    except Exception:
+        return False
+
+
+def _calm(self, why, log, bg, budget, tag):
+    """等页面回来。回到刷人页返回 True；停止/登录页/超时/读不出字返回 False。"""
+    _reset_post(self)
+    if budget <= 0:
+        _say(log, "[等恢复] %s：这一岗的等待额度用完了（%.0f 秒），不当场干等",
+             why, PER_POST_CAP)
+        return False
+    left = PER_POST_CAP - STATE["waited"]
+    if left <= 1.0:
+        _say(log, "[等恢复] %s：这一岗累计已等 %.0f 秒，够久了，交给原来的收工逻辑",
+             why, STATE["waited"])
+        return False
+    budget = min(float(budget), left)
+
+    nb = None
+    try:
+        from . import navback as nb
+    except Exception:
+        nb = None
+    if nb is None:
+        return False
+    try:
+        if nb.on_feed(self):
+            return False
+    except Exception:
+        return False
+    try:
+        if nb.stop_now(self):
+            _say(log, "[等恢复] %s：屏上是登录/验证页，不点也不等（这一步只能人来做）", why)
+            return False
+    except Exception:
+        pass
+    try:
+        names = nb.names_of(self)
+    except Exception:
+        names = []
+    if not names:
+        _say(log, "[等恢复] %s：页面读不出字（可能真卡死），不干等，交给原来的重启", why)
+        return False
+
+    start = _now()
+    deadline = start + budget
+    last_nudge = start
+    last_nag = start
+    STATE["n"] += 1
+    _say(log, "[等恢复] %s —— 现在不在刷人页。程序先点左侧「推荐」；点不回来就等你"
+              "手动点一下「推荐」，最多等 %.0f 秒（这期间不重启客户端）", why, budget)
+    while _now() < deadline:
+        if getattr(self, "dry_run", False):
+            return False
+        if _stop_wanted(self):
+            _say(log, "[等恢复] 收到停止/中止，结束等待")
+            return False
+        try:
+            if nb.on_feed(self):
+                try:
+                    nb.settle(self, 8.0)
+                except Exception:
+                    pass
+                used = _now() - start
+                STATE["waited"] += used
+                STATE["ok"] += 1
+                _say(log, "[等恢复] 列表回来了（人工点「推荐」/客户端自己回来了，等了 %.0f 秒）"
+                          " —— 不重启，接着打这一岗", used)
+                return True
+        except Exception:
+            pass
+        try:
+            if _alive(self, nb):
+                used = _now() - start
+                STATE["waited"] += used
+                STATE["ok"] += 1
+                _say(log, "[等恢复] 屏上又有候选卡片了（等了 %.0f 秒）—— 不重启，接着打", used)
+                return True
+        except Exception:
+            pass
+        try:
+            stop = nb.stop_now(self)
+        except Exception:
+            stop = []
+        if stop:
+            _say(log, "[等恢复] 屏上出现登录/验证页（%s），停止等待", "、".join(stop[:3]))
+            return False
+        now = _now()
+        if now - last_nudge >= NUDGE_EVERY:
+            last_nudge = now
+            try:
+                nb.recover_wait(self, tag + "·等恢复期间再点一次「推荐」", log, bg, wait=3.0)
+            except Exception:
+                pass
+            try:
+                if nb.on_feed(self):
+                    continue
+            except Exception:
+                pass
+        if now - last_nag >= NAG_EVERY:
+            last_nag = now
+            _say(log, "[等恢复] 已等 %.0f 秒，页面还没回到刷人页 —— 点一下左侧「推荐」即可续跑"
+                      "（最多等 %.0f 秒）", now - start, budget)
+        _sleep(TICK)
+    used = _now() - start
+    STATE["waited"] += used
+    STATE["timeout"] += 1
+    _say(log, "[等恢复] 等了 %.0f 秒仍没回到刷人页：这一岗先按「没更多新人」收工；"
+              "你点回「推荐」后重跑这一岗即可接着扫", used)
+    return False
+
+
+def _wrap_unstick(cls, log, bg):
+    orig = getattr(cls, "_unstick_empty_list", None)
+    if orig is None or getattr(orig, "_navwait_us", False):
+        return False
+
+    def unstick_navwait(self, post=None, done=0, where="", *a, **k):
+        try:
+            ok = bool(orig(self, post, done, where, *a, **k))
+        except Exception as exc:
+            _say(log, "[等恢复] 原阶梯抛了（照原样处理）：%s", exc)
+            ok = False
+        if ok:
+            return True
+        try:
+            if getattr(self, "dry_run", False) or _stop_wanted(self):
+                return False
+            from . import navback as nb
+            if nb.on_feed(self):
+                return False          # 真在刷人页且没新人 —— 不拦
+            if nb.stop_now(self):
+                return False          # 登录/验证页 —— 只由人处理
+            if not nb.names_of(self):
+                return False          # 读不出字 —— 交给重启
+        except Exception as exc:
+            _say(log, "[等恢复] 进入等待前检查出错（照原样收工）：%s", exc)
+            return False
+        try:
+            if _calm(self, "第 34 步「%s」后仍在非刷人页" % (where or "滚不动了"),
+                     log, bg, _budget_secs(WAIT_UNSTICK), "第 34 步"):
+                return True
+        except Exception as exc:
+            _say(log, "[等恢复] 等待出错（照原样收工）：%s", exc)
+        return False
+
+    unstick_navwait.__name__ = "_unstick_empty_list"
+    unstick_navwait.__doc__ = getattr(orig, "__doc__", None)
+    unstick_navwait._navwait_us = True
+    cls._unstick_empty_list = unstick_navwait
+    return True
+
+
+def _wrap_restart(cls, log, bg):
+    orig = getattr(cls, "_restart_if_degraded", None)
+    if orig is None or getattr(orig, "_navwait_rs", False):
+        return False
+
+    def restart_navwait(self, post=None, done=0, force_why=None, *a, **k):
+        try:
+            if (not getattr(self, "dry_run", False)
+                    and not _stop_wanted(self)):
+                from . import navback as nb
+                if not nb.on_feed(self) and not nb.stop_now(self):
+                    off = bool(nb.chat_now(self))
+                    if not off:
+                        for fn_name in ("off_feed", "search_now"):
+                            fn = getattr(nb, fn_name, None)
+                            if callable(fn):
+                                try:
+                                    if fn(self):
+                                        off = True
+                                        break
+                                except Exception:
+                                    pass
+                    if off:
+                        why2 = force_why or "定期体检发现列表刷不出来"
+                        if _calm(self, "准备整只重启客户端（%s）之前" % (why2,),
+                                 log, bg, _budget_secs(WAIT_RESTART), "重启前"):
+                            _say(log, "[等恢复] 客户端不用重启了：列表已经回来，接着打")
+                            return True
+        except Exception as exc:
+            _say(log, "[等恢复] 重启前检查出错（照原样重启）：%s", exc)
+        return orig(self, post, done, force_why, *a, **k)
+
+    restart_navwait.__name__ = "_restart_if_degraded"
+    restart_navwait.__doc__ = getattr(orig, "__doc__", None)
+    restart_navwait._navwait_rs = True
+    cls._restart_if_degraded = restart_navwait
+    return True
+
+
+def install(log=print):
+    if not _on():
+        _say(log, "[等恢复] BOSS_NAVWAIT=0：本补丁不装")
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        _say(log, "[等恢复] 装不上（不影响跑批）：%s", exc)
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        _say(log, "[等恢复] 找不到 GreetRunner（版本对不上？）")
+        return False
+    if getattr(cls, "_navwait", 0) >= 1:
+        return False
+    if not getattr(cls, "_navback", 0):
+        # navback 是本补丁的判定/点法底座；没装就不硬上
+        _say(log, "[等恢复] 前置 navback 没装，跳过（不影响跑批）")
+        return False
+
+    done = []
+    try:
+        if _wrap_unstick(cls, log, bg):
+            done.append("阶梯失败后等页面回来")
+    except Exception as exc:
+        _say(log, "[等恢复] 包 _unstick_empty_list 失败：%s", exc)
+    try:
+        if _wrap_restart(cls, log, bg):
+            done.append("整只重启前先等人")
+    except Exception as exc:
+        _say(log, "[等恢复] 包 _restart_if_degraded 失败：%s", exc)
+
+    cls._navwait = 1
+    if done:
+        _say(log, "[等恢复] 已挂：%s（每岗累计最多等 %.0f 秒；dry-run、登录/验证页、"
+                  "停止按钮一律不等；BOSS_NAVWAIT=0 可关）"
+             % ("；".join(done), PER_POST_CAP))
+    return bool(done)

@@ -1,0 +1,737 @@
+# -*- coding: utf-8 -*-
+"""winfront.py —— 配置时窗口自动让路（2026-12-17）。
+
+操作者原话：「每次 boss 都在前台，那如果我要程序设置什么东西，还需要把
+boss 窗口挪开，有没有好的办法」。
+
+根因
+----
+· occlguard 在每次点击/滚轮前把 BOSS 主窗提到 HWND_TOPMOST；批次结束才 drop。
+  批次暂停中 _run_all 还没退出 → BOSS 一直 topmost。
+· drop 原来只看第一次 ensure 记下的 was_top；上次崩溃 / 树守卫保持置顶 /
+  别的窗口残留会让 was_top=True，之后永远不撤 → BOSS 像“永久置顶”。
+· 主程序窗口自己没有抢前台的路径，BOSS 在上面时设置界面就被盖住。
+  （冻结程序只有跑批中 `_keep_boss_front` 会把 BOSS 拉回前台；暂停/空闲时它
+  早退。本补丁与它同口径：只在**没在跑批/已暂停**时自动让路，跑批中不抢。）
+
+这个补丁做什么
+--------------
+① 程序窗口成为前台（点任务栏图标也算）时，若 BOSS 是 topmost 且当前没有
+   正在跑批（或已暂停）→ 临时把 BOSS 改成 HWND_NOTOPMOST，把本程序窗口放到
+   普通窗口最上面。不动 BOSS 的位置/尺寸/滚动/焦点，不点界面、不碰登录态。
+② 点回 BOSS（或开批/继续）时：若 BOSS 原来就是用户自己置顶的，恢复置顶；
+   若在跑批，occlguard.ensure 照旧每次点击/滚轮前提 topmost 并打归属标记。
+③ 全局热键 Ctrl+Alt+B：一键把设置窗口请到 BOSS 上面。只在空闲/已暂停时生效；
+   跑批进行中会忽略并提示先暂停（避免打断正在跑的点击/滚动）。
+④ 本程序退出时清理：自己置顶的 BOSS 撤掉，用户原先置顶的恢复。
+⑤ 配合 occlguard 的窗口属性标记：清理上次崩溃留下的残留置顶。
+
+不做的事
+--------
+不移动/缩放/最小化 BOSS，不发鼠标键盘给 BOSS，不碰 UIA 树、筛选、词表、阈值、
+次数、节奏、登录态；不改任何配置。只在窗口层级上临时切换 topmost。
+注：热键轮询用 GetAsyncKeyState（只读键盘状态），不发送任何按键。
+
+开关 / 回滚
+-----------
+· BOSS_WINFRONT=0 整个不装；删 bootstrap.PATCHES 里的 "winfront" 同效。
+· BOSS_WINFRONT_HOTKEY=0 只保留自动让路，不要 Ctrl+Alt+B。
+· BOSS_WINFRONT_POLL 轮询间隔秒（默认 0.1，范围 0.05~0.5）。
+"""
+import atexit
+import builtins
+import ctypes
+import os
+import time
+from ctypes import wintypes
+
+from . import patchutil as pu
+
+MARK = "[窗口让路]"
+VK_CONTROL = 0x11
+VK_MENU = 0x12
+VK_LCONTROL = 0xA2
+VK_RCONTROL = 0xA3
+VK_LMENU = 0xA4
+VK_RMENU = 0xA5
+VK_B = 0x42
+
+SW_RESTORE = 9
+SW_SHOW = 5
+HWND_TOP = 0
+SWP_NOMOVE = 0x0002
+SWP_NOSIZE = 0x0001
+SWP_NOACTIVATE = 0x0010
+GA_ROOT = 2
+
+STATE = {
+    "installed": False,
+    "running": False,
+    "app": None,
+    "root": None,
+    "root_hwnd": 0,
+    "boss_hwnd": 0,
+    "app_active": False,
+    "yielded": False,
+    "restore_orig_top": False,
+    "hotkey_prev": False,
+    "ticks": 0,
+    "yields": 0,
+    "restores": 0,
+    "errors": 0,
+    "busy_val": False,
+    "busy_at": 0.0,
+    "last_yield_t": 0.0,
+    "last_try_t": 0.0,
+    "last_yield_log": "",
+    "last_yield_log_t": 0.0,
+    "boss_find_at": 0.0,
+    "blocked": False,
+    "last_paused": False,
+    "last_log": "",
+    "last_log_t": 0.0,
+}
+
+_LOG = [None]
+_U32 = [None]
+_TYPED = [False]
+
+
+def _say(msg, *a):
+    pu.say(_LOG[0], MARK + " " + msg, *a)
+
+
+def _say_once(msg, every=10.0):
+    now = time.time()
+    if msg == STATE.get("last_log") and now - STATE.get("last_log_t", 0) < every:
+        return
+    STATE["last_log"] = msg
+    STATE["last_log_t"] = now
+    _say(msg)
+
+
+def _on():
+    return pu.env_on("BOSS_WINFRONT", True)
+
+
+def _hotkey_on():
+    return pu.env_on("BOSS_WINFRONT_HOTKEY", True)
+
+
+def _poll_sec():
+    try:
+        v = float(os.environ.get("BOSS_WINFRONT_POLL", "0.1"))
+        return max(0.05, min(0.5, v))
+    except Exception:
+        return 0.1
+
+
+def _u32():
+    if _U32[0] is None:
+        _U32[0] = ctypes.WinDLL("user32", use_last_error=True)
+    u = _U32[0]
+    if not _TYPED[0]:
+        try:
+            u.GetForegroundWindow.argtypes = []
+            u.GetForegroundWindow.restype = wintypes.HWND
+            u.GetWindowThreadProcessId.argtypes = [wintypes.HWND,
+                                                   ctypes.POINTER(wintypes.DWORD)]
+            u.GetWindowThreadProcessId.restype = wintypes.DWORD
+            u.IsWindow.argtypes = [wintypes.HWND]
+            u.IsWindow.restype = wintypes.BOOL
+            u.IsIconic.argtypes = [wintypes.HWND]
+            u.IsIconic.restype = wintypes.BOOL
+            u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            u.ShowWindow.restype = wintypes.BOOL
+            u.SetForegroundWindow.argtypes = [wintypes.HWND]
+            u.SetForegroundWindow.restype = wintypes.BOOL
+            u.BringWindowToTop.argtypes = [wintypes.HWND]
+            u.BringWindowToTop.restype = wintypes.BOOL
+            u.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD,
+                                            wintypes.BOOL]
+            u.AttachThreadInput.restype = wintypes.BOOL
+            u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND,
+                                       ctypes.c_int, ctypes.c_int,
+                                       ctypes.c_int, ctypes.c_int,
+                                       wintypes.UINT]
+            u.SetWindowPos.restype = wintypes.BOOL
+            u.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+            u.GetAncestor.restype = wintypes.HWND
+            u.GetAsyncKeyState.argtypes = [ctypes.c_int]
+            u.GetAsyncKeyState.restype = ctypes.c_short
+            _TYPED[0] = True
+        except Exception:
+            STATE["errors"] += 1
+    return u
+
+
+def _hi(h):
+    try:
+        if h is None:
+            return 0
+        v = getattr(h, "value", h)
+        return int(v or 0)
+    except Exception:
+        return 0
+
+
+def _is_window(h):
+    try:
+        return bool(h and _u32().IsWindow(ctypes.c_void_p(int(h))))
+    except Exception:
+        return False
+
+
+def _pid_of(h):
+    try:
+        pid = wintypes.DWORD(0)
+        if h:
+            _u32().GetWindowThreadProcessId(ctypes.c_void_p(int(h)),
+                                            ctypes.byref(pid))
+        return int(pid.value)
+    except Exception:
+        return 0
+
+
+def _app_hwnd(root):
+    try:
+        h = _hi(root.winfo_id())
+    except Exception:
+        h = 0
+    if not h:
+        return 0
+    try:
+        a = _hi(_u32().GetAncestor(ctypes.c_void_p(h), GA_ROOT))
+        if a:
+            h = a
+    except Exception:
+        pass
+    STATE["root_hwnd"] = h
+    return h
+
+
+def _find_boss():
+    # 先看遮挡闸门上次用的主窗（O(1)，正常跑过一次就是它），没有再问 whoami
+    try:
+        from . import occlguard as og
+        h = int(og.STATE.get("last_main") or 0)
+        if h and _is_window(h):
+            return h
+    except Exception:
+        pass
+    try:
+        from . import whoami
+        h = _hi(whoami._client_hwnd())
+        if h and _is_window(h):
+            return h
+    except Exception:
+        pass
+    return 0
+
+
+def _busy_self(app):
+    """本进程 GUI 的即时运行信号（便宜、无磁盘 IO，绝不缓存）。
+
+    冻结 app：_run_batch/_start_download 开头置 busy=True，done() 清 False；
+    读岗位走 _reading_posts；再兜线程存活。
+    """
+    try:
+        if bool(getattr(app, "busy", False)):
+            return True
+    except Exception:
+        pass
+    try:
+        if bool(getattr(app, "_reading_posts", False)):
+            return True
+    except Exception:
+        pass
+    for attr in ("_greet_thread", "_dl_thread", "_download_thread"):
+        try:
+            th = getattr(app, attr, None)
+            if th is not None and th.is_alive():
+                return True
+        except Exception:
+            pass
+    # _worker 是全局后台线程（刷新界面/打分/读状态都会用）。只有「打招呼」「下载简历」
+    # 这类 worker 才算忙；普通后台刷新不该阻止设置窗口让路。
+    try:
+        if bool(getattr(app, "_worker_busy", False)):
+            lbl = str(getattr(app, "_worker_label", "") or "")
+            if ("打招呼" in lbl) or ("下载" in lbl):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _busy(app):
+    """当前是否正在跑批/下载/读岗位。
+
+    只信本进程 GUI 的即时状态（app.busy / _reading_posts / 批线程）：
+    - `_run_batch` 和 `_start_download` 都在启 worker 之前同步置 busy=True；
+    - 磁盘心跳（batchguard）可能在上次崩溃后残留最多 180 秒，不能拿来挡窗口让路。
+    """
+    return _busy_self(app)
+
+
+def _busy_cached(app):
+    v = _busy_self(app)
+    STATE["busy_val"] = bool(v)
+    STATE["busy_at"] = time.time()
+    return bool(v)
+
+
+def _busy_word(app):
+    try:
+        if bool(getattr(app, "busy", False)):
+            return "跑批进行中"
+        if bool(getattr(app, "_reading_posts", False)):
+            return "正在读岗位"
+    except Exception:
+        pass
+    return "后台自动化进行中"
+
+
+def _paused(app):
+    try:
+        evt = getattr(app, "_pause_evt", None)
+        if evt is None:
+            return False
+        return bool(getattr(app, "busy", False)) and not bool(evt.is_set())
+    except Exception:
+        return False
+
+
+def _bring_app_front(root, app_hwnd, activate=True):
+    """把本程序窗口放到普通窗口最上面；activate=True 时（热键）强制前台。"""
+    u = _u32()
+    h = int(app_hwnd or 0)
+    if not h or not _is_window(h):
+        return False
+    try:
+        if activate:
+            if root is not None:
+                try:
+                    st = str(root.state())
+                    if st in ("withdrawn", "iconic"):
+                        root.deiconify()
+                except Exception:
+                    pass
+            if u.IsIconic(ctypes.c_void_p(h)):
+                u.ShowWindow(ctypes.c_void_p(h), SW_RESTORE)
+            fg = _hi(u.GetForegroundWindow())
+            pid = wintypes.DWORD(0)
+            tid_fg = (u.GetWindowThreadProcessId(ctypes.c_void_p(fg),
+                                                 ctypes.byref(pid)) if fg else 0)
+            tid_me = u.GetWindowThreadProcessId(ctypes.c_void_p(h),
+                                                ctypes.byref(pid))
+            attached = False
+            if fg and fg != h and tid_fg and tid_me:
+                try:
+                    attached = bool(u.AttachThreadInput(tid_me, tid_fg, True))
+                except Exception:
+                    attached = False
+            try:
+                try:
+                    u.ShowWindow(ctypes.c_void_p(h), SW_SHOW)
+                except Exception:
+                    pass
+                u.BringWindowToTop(ctypes.c_void_p(h))
+                u.SetForegroundWindow(ctypes.c_void_p(h))
+            finally:
+                if attached:
+                    try:
+                        u.AttachThreadInput(tid_me, tid_fg, False)
+                    except Exception:
+                        pass
+        u.SetWindowPos(ctypes.c_void_p(h), ctypes.c_void_p(HWND_TOP),
+                       0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        return True
+    except Exception:
+        STATE["errors"] += 1
+        return False
+
+
+def _boss_hwnd(allow_find=False):
+    """缓存 BOSS 主窗句柄；缓存失效时才查一次，避免 0.1s 轮询里扫进程/枚举窗。"""
+    h = int(STATE.get("boss_hwnd") or 0)
+    if h and _is_window(h):
+        return h
+    if h:
+        STATE["boss_hwnd"] = 0
+    if not allow_find:
+        return 0
+    now = time.time()
+    if now - float(STATE.get("boss_find_at") or 0.0) < 1.5:
+        return 0
+    STATE["boss_find_at"] = now
+    h = int(_find_boss() or 0)
+    STATE["boss_hwnd"] = h
+    return h
+
+
+def _yield_to_app(app, reason="", activate=True, boss=None):
+    """临时让 BOSS 退出置顶并把设置窗口请到前面。不移动任何窗口。"""
+    if not _on():
+        return False
+    root = getattr(app, "root", None)
+    if root is None:
+        return False
+    ah = _app_hwnd(root)
+    if not boss:
+        boss = _find_boss()
+    boss = int(boss or 0)
+    STATE["boss_hwnd"] = boss
+    STATE["boss_find_at"] = time.time()
+    dropped = False
+    ours = False
+    if boss:
+        try:
+            from . import occlguard as og
+            if og.is_topmost(boss):
+                try:
+                    ours = bool(og.owned(boss))
+                except Exception:
+                    ours = False
+                ok = bool(og.force_drop(boss))
+                if not ok:
+                    ok = bool(og.set_layer(boss, False))
+                if ok:
+                    dropped = True
+                    STATE["yielded"] = True
+                    # 只恢复「用户/别的程序原先就置顶」的 BOSS；我们自己批次提的不恢复。
+                    # 保留之前已记下的「原本置顶」：批次中按热键临时让路不能把它冲掉。
+                    STATE["restore_orig_top"] = bool(
+                        STATE.get("restore_orig_top") or not ours)
+                    STATE["last_yield_t"] = time.time()
+                    STATE["yields"] += 1
+        except Exception:
+            STATE["errors"] += 1
+    _bring_app_front(root, ah, activate=activate)
+    if dropped:
+        now = time.time()
+        if (reason != STATE.get("last_yield_log")
+                or now - float(STATE.get("last_yield_log_t") or 0.0) >= 5.0):
+            STATE["last_yield_log"] = reason
+            STATE["last_yield_log_t"] = now
+            _say("检测到 BOSS 置顶，已临时让开（%s；不动 BOSS 位置/尺寸/登录态）" % reason)
+    return bool(ah)
+
+
+def restore_original_top(boss):
+    """occlguard.drop 批次收尾时回调：把被 winfront 临时让开的「原置顶」还原。
+
+    典型：BOSS 原本是用户/别的东西置顶的 → 用户切到本程序改设置时 winfront
+    临时撤了 topmost → 然后直接开了一批 → 批次结束 occlguard.drop 撤掉自己
+    提的 topmost。如果不还原，用户原来的置顶就丢了。
+    """
+    if not STATE.get("restore_orig_top"):
+        return False
+    try:
+        h = int(boss or 0)
+        if not h or not _is_window(h):
+            return False
+        # 人还在设置窗口里：别把原置顶立刻盖回来，等点回 BOSS / 退出再还原
+        # （drop 发生在 _run_all finally，此时 app.busy 可能还是 True，不能拿它判断）
+        try:
+            fg = _hi(_u32().GetForegroundWindow())
+            if fg and _pid_of(fg) == os.getpid():
+                return False
+        except Exception:
+            pass
+        from . import occlguard as og
+        if og.is_topmost(h):
+            STATE["restore_orig_top"] = False
+            STATE["yielded"] = False
+            return False
+        ok = bool(og.set_layer(h, True))
+        if ok:
+            STATE["restore_orig_top"] = False
+            STATE["yielded"] = False
+            STATE["restores"] += 1
+            _say("批次收尾：恢复 BOSS 原来的置顶状态（不移动/不抢焦点）")
+        return ok
+    except Exception:
+        STATE["errors"] += 1
+        return False
+
+
+def _restore_on_boss(boss, app):
+    """用户点回 BOSS：按原状恢复。跑批中由 occlguard.ensure 重新提 topmost。
+
+    注意 `restore_orig_top` 记的是「用户原本就置顶」：跑批中即使临时被
+    occlguard 提上去（带 ours 标记），这个标记也要留到批次收尾 drop 之后再还原。
+    """
+    if not boss or not _is_window(boss):
+        return False
+    try:
+        from . import occlguard as og
+    except Exception:
+        return False
+    busy = _busy(app)
+    restored = False
+    orig = bool(STATE.get("restore_orig_top"))
+    try:
+        if orig:
+            if og.is_topmost(boss):
+                if busy:
+                    pass                 # 跑批中：保持 topmost，标记留给批次收尾
+                else:
+                    # 空闲：已经是 topmost，若还带着本补丁的标记就摘掉，恢复成原状
+                    try:
+                        if og.owned(boss):
+                            og.clear_marker(boss)
+                    except Exception:
+                        pass
+                    STATE["restore_orig_top"] = False
+            elif busy:
+                restored = bool(og.ensure(boss))   # 打标记，收尾时 drop → 还原原置顶
+            else:
+                restored = bool(og.set_layer(boss, True))
+                if restored:
+                    STATE["restore_orig_top"] = False
+        elif busy:
+            restored = bool(og.ensure(boss))
+    except Exception:
+        STATE["errors"] += 1
+    STATE["yielded"] = False
+    if restored:
+        STATE["restores"] += 1
+        _say("已切回 BOSS，恢复置顶层级（不抢焦点）")
+    return restored
+
+
+def _key_hit(u, vks):
+    try:
+        for vk in vks:
+            s = int(u.GetAsyncKeyState(vk))
+            if s & 0x8001:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _hotkey_down(u):
+    return bool(_key_hit(u, (VK_CONTROL, VK_LCONTROL, VK_RCONTROL))
+                and _key_hit(u, (VK_MENU, VK_LMENU, VK_RMENU))
+                and _key_hit(u, (VK_B,)))
+
+
+def _tick(app, log=print):
+    if not STATE.get("running"):
+        return
+    root = getattr(app, "root", None)
+    if root is None:
+        STATE["running"] = False
+        return
+    try:
+        if not root.winfo_exists():
+            STATE["running"] = False
+            return
+    except Exception:
+        STATE["running"] = False
+        return
+    try:
+        STATE["ticks"] += 1
+        u = _u32()
+        now = time.time()
+        fg = _hi(u.GetForegroundWindow())
+        fg_pid = _pid_of(fg)
+        mine = bool(fg and fg_pid == os.getpid())
+
+        if mine:
+            was_active = bool(STATE["app_active"])
+            STATE["app_active"] = True
+            busy = _busy_cached(app)
+            paused = _paused(app)
+            if busy and not paused:
+                # 正在跑批（未暂停）：不自动撤 BOSS 置顶 —— 遮挡会让 Chromium 丢输入
+                STATE["blocked"] = True
+                if STATE.get("last_paused"):
+                    # 刚点了「继续」：把暂停时让开的 BOSS 置顶还原，给跑批保住遮挡闸门
+                    boss = _boss_hwnd(allow_find=True)
+                    if boss and (STATE.get("yielded") or STATE.get("restore_orig_top")):
+                        try:
+                            from . import occlguard as og
+                            if not og.is_topmost(boss):
+                                og.ensure(boss)
+                            STATE["yielded"] = False
+                        except Exception:
+                            STATE["errors"] += 1
+                STATE["last_paused"] = False
+                if not was_active:
+                    _say_once(_busy_word(app) + "，BOSS 需要保持最前；要改设置请先按 F9 或 "
+                              "Ctrl+Alt+K 暂停，再按 Ctrl+Alt+B 叫出设置窗口", 30.0)
+            else:
+                STATE["last_paused"] = bool(paused)
+                allow_find = (not was_active) or bool(STATE.get("blocked"))
+                STATE["blocked"] = False
+                boss = _boss_hwnd(allow_find=allow_find)
+                top = False
+                if boss:
+                    try:
+                        from . import occlguard as og
+                        top = bool(og.is_topmost(boss))
+                    except Exception:
+                        top = False
+                if top and now - float(STATE.get("last_try_t") or 0.0) >= 0.5:
+                    STATE["last_try_t"] = now
+                    _yield_to_app(
+                        app,
+                        reason=("激活设置窗口" if not was_active
+                                else ("暂停后让路" if paused else "BOSS 又被置顶")),
+                        activate=False, boss=boss)
+        else:
+            if STATE["app_active"]:
+                STATE["app_active"] = False
+                STATE["blocked"] = False
+                STATE["last_paused"] = False
+                boss = _boss_hwnd(allow_find=False)
+                if boss and _is_window(boss):
+                    bpid = _pid_of(boss)
+                    if fg == boss or (bpid and fg_pid == bpid):
+                        _restore_on_boss(boss, app)
+
+        if _hotkey_on():
+            down = _hotkey_down(u)
+            if down and not STATE.get("hotkey_prev"):
+                busy = _busy(app)
+                paused = _paused(app)
+                if busy and not paused:
+                    # 跑批未暂停：热键不做任何窗口改动，避免抢前台/撤置顶打断点击
+                    _say_once(_busy_word(app) + "：Ctrl+Alt+B 已忽略；先按 F9 或 Ctrl+Alt+K "
+                              "暂停，再按 Ctrl+Alt+B 叫出设置窗口", 30.0)
+                else:
+                    _yield_to_app(app, reason="热键 Ctrl+Alt+B", activate=True)
+                    STATE["app_active"] = True
+                    STATE["blocked"] = False
+            STATE["hotkey_prev"] = bool(down)
+    except Exception as exc:
+        STATE["errors"] += 1
+        try:
+            log("%s 轮询出错（不影响跑批）：%r" % (MARK, exc))
+        except Exception:
+            pass
+    try:
+        root.after(int(_poll_sec() * 1000), lambda: _tick(app, log=log))
+    except Exception:
+        STATE["running"] = False
+
+
+def start(app, log=print):
+    """在 Tk 主线程上启动轮询（幂等）。"""
+    if not _on():
+        return False
+    root = getattr(app, "root", None)
+    if root is None:
+        return False
+    if STATE.get("running") and STATE.get("root") is root:
+        return True
+    _LOG[0] = log
+    STATE.update({
+        "running": True, "app": app, "root": root,
+        "root_hwnd": 0, "boss_hwnd": 0, "app_active": False,
+        "yielded": False, "restore_orig_top": False,
+        "hotkey_prev": False, "busy_val": False, "busy_at": 0.0,
+        "last_yield_t": 0.0, "last_try_t": 0.0,
+        "last_yield_log": "", "last_yield_log_t": 0.0,
+        "boss_find_at": 0.0, "blocked": False, "last_paused": False,
+    })
+    try:
+        root.after(250, lambda: _tick(app, log=log))
+    except Exception:
+        STATE["running"] = False
+        return False
+    _say("已启动：点任务栏切到本程序会自动让 BOSS 临时退出置顶；"
+         "Ctrl+Alt+B 一键叫出设置窗口（不移动 BOSS/不碰登录态）")
+    return True
+
+
+def stop():
+    STATE["running"] = False
+
+
+def _cleanup():
+    """退出时：自己提的 topmost 清掉；用户原来置顶的若临时让开过则还原。"""
+    if not STATE.get("app") and not STATE.get("root_hwnd"):
+        return
+    try:
+        app = STATE.get("app")
+        boss = int(STATE.get("boss_hwnd") or 0)
+        if not boss or not _is_window(boss):
+            try:
+                from . import occlguard as og0
+                boss = int(og0.STATE.get("last_main") or 0)
+            except Exception:
+                boss = 0
+        if not boss or not _is_window(boss):
+            return
+        from . import occlguard as og
+        if STATE.get("restore_orig_top"):
+            if not og.is_topmost(boss):
+                og.set_layer(boss, True)
+            try:
+                if og.owned(boss):
+                    og.clear_marker(boss)     # 原置顶是用户/别的东西的，摘掉我们的标记
+            except Exception:
+                pass
+            return
+        # 自己提上去的 topmost 不留残留（进程都要退了，不需要再等批次）
+        if og.owned(boss):
+            og.force_drop(boss)
+    except Exception:
+        pass
+
+
+def _arm(cls, log=print):
+    if getattr(cls, "_winfront", False):
+        return
+    orig_init = getattr(cls, "__init__", None)
+    if orig_init is None:
+        return
+
+    def _init(self, *a, **k):
+        r = orig_init(self, *a, **k)
+        try:
+            root = getattr(self, "root", None)
+            if root is not None:
+                root.after(1200, lambda: start(self, log=log))
+        except Exception:
+            pass
+        return r
+
+    _init.__wrapped__ = orig_init
+    _init.__name__ = getattr(orig_init, "__name__", "__init__")
+    _init.__doc__ = getattr(orig_init, "__doc__", None)
+    cls.__init__ = _init
+    setattr(cls, "_winfront", True)
+
+
+def install(log=print):
+    _LOG[0] = log
+    if not _on():
+        _say("BOSS_WINFRONT=0，不装（BOSS 置顶仍按原逻辑）")
+        return False
+    if getattr(builtins, "_boss_winfront_hooked", False):
+        return False
+    orig_build = builtins.__build_class__
+
+    def build_class(func, name, *bases, **kw):
+        cls = orig_build(func, name, *bases, **kw)
+        if name == "BossGreetApp":
+            try:
+                _arm(cls, log=log)
+            except Exception as exc:
+                _say("挂载窗口让路失败（不影响跑批）：%r" % (exc,))
+        return cls
+
+    builtins.__build_class__ = build_class
+    builtins._boss_winfront_hooked = True
+    try:
+        atexit.register(_cleanup)
+    except Exception:
+        pass
+    _say("已装：配置窗口自动让路 + Ctrl+Alt+B 热键（不移动/缩放 BOSS，不碰登录态；"
+         "BOSS_WINFRONT=0 可关）")
+    return True

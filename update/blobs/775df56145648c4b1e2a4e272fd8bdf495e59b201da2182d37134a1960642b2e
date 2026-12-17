@@ -1,0 +1,617 @@
+# -*- coding: utf-8 -*-
+"""离线回归：自动分辨率/DPI + 登录人姓名/编号绑定 + 真岗位隔离（2026-12-17）。
+
+不触碰真实客户端/登录态/网络/真实 config 与日志：全部用临时 BOSS_APPDIR +
+内存假模块。跑法：
+    D:\\Python310\\python.exe -I -X utf8 tools\\test_display_identity_20261217.py
+"""
+import copy
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import types
+
+ROOT = r"D:\7z\BOSS自动打招呼"
+REPO = os.path.join(ROOT, "rpa_replica")
+TMP = tempfile.mkdtemp(prefix="disp_ident_test_")
+os.environ["BOSS_APPDIR"] = TMP
+for k in ("BOSS_UI_SCALE", "BOSS_ACCT_POSTS", "BOSS_POSTREFRESH",
+          "BOSS_POSTREFRESH_CACHE", "BOSS_ACCT_LIVE", "BOSS_WHOAMI",
+          "BOSS_WHOAMI_UID", "BOSS_WHOAMI_OCR"):
+    os.environ.pop(k, None)
+sys.path.insert(0, ROOT)
+
+OUT = []
+FAILED = []
+
+
+def say(s=""):
+    OUT.append(str(s))
+
+
+def check(cond, label, extra=""):
+    if cond:
+        say("PASS  %s %s" % (label, extra))
+    else:
+        say("FAIL  %s %s" % (label, extra))
+        FAILED.append(label)
+
+
+# ============================================================ 1 displayinfo
+def test_displayinfo():
+    from rpa_replica import displayinfo
+    displayinfo.ensure_awareness()
+    i = displayinfo.monitor_info(0)
+    say("显示信息：%s" % displayinfo.explain(0))
+    check(i["awareness"] == "per-monitor-v2", "进程 awareness = per-monitor-v2",
+          i["awareness"])
+    check(i["screen"] == (2560, 1600), "物理屏幕读准 2560×1600", str(i["screen"]))
+    check(i["dpi"] == 144 and i["percent"] == 150, "有效 DPI = 144（150%）",
+          str((i["dpi"], i["percent"], i["dpi_src"])))
+    check(i["logical_screen"] == (1707, 1067), "逻辑屏幕 1707×1067",
+          str(i["logical_screen"]))
+    check(i["work"][3] - i["work"][1] == 1540, "工作区扣掉任务栏 = 1540",
+          str(i["work"]))
+    u = displayinfo.ui_scale(i)
+    check(abs(u - 1.5) < 0.011, "2560×1600@150% 自动界面缩放 = 1.50", str(u))
+    # 纯函数：不同屏幕/缩放的自动值
+    cases = [
+        ({"ratio": 1.0, "work_size": (1920, 1040)}, 1.0, "1920×1080@100%"),
+        ({"ratio": 1.5, "work_size": (1920, 1040)}, 1.13, "1920×1080@150%"),
+        ({"ratio": 1.25, "work_size": (1920, 1040)}, 1.13, "1920×1080@125%"),
+        ({"ratio": 2.0, "work_size": (3840, 2120)}, 2.0, "3840×2160@200%"),
+        ({"ratio": 1.0, "work_size": (1366, 728)}, 0.85, "1366×768@100%"),
+    ]
+    for info, want, label in cases:
+        got = displayinfo.ui_scale(info)
+        check(abs(got - want) < 0.011, "自动缩放 %s → %.2f" % (label, want), str(got))
+    os.environ["BOSS_UI_SCALE"] = "1.10"
+    try:
+        got = displayinfo.ui_scale(i)
+        check(abs(got - 1.10) < 0.001, "BOSS_UI_SCALE 显式覆盖优先", str(got))
+    finally:
+        os.environ.pop("BOSS_UI_SCALE", None)
+    # 旧 API 在 PMv2 之后调用不会把屏幕读数降级
+    import ctypes
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+    i2 = displayinfo.monitor_info(0)
+    check(i2["screen"] == (2560, 1600), "旧 SetProcessDPIAware 后仍是物理 2560×1600",
+          str(i2["screen"]))
+
+
+# ============================================== 2 uikit dpi_scale 接管
+def test_uikit_dpi_scale_hook():
+    # 用假 rpa_replica 包隔离，避免加载真实 ui_theme
+    pkg = types.ModuleType("rpa_replica")
+    pkg.__path__ = [REPO]
+    sys.modules["rpa_replica"] = pkg
+    # 清掉可能已加载的 uikit 等
+    for m in list(sys.modules):
+        if m.startswith("rpa_replica.") and m not in ("rpa_replica.displayinfo",):
+            if m != "rpa_replica":
+                pass
+    import importlib
+    uk = importlib.import_module("rpa_replica.uikit")
+    logs = []
+    uk.install_scale_clamp(log=logs.append)
+    src = (
+        "def dpi_scale():\n"
+        "    return 1.0\n"
+        "class BossGreetApp:\n"
+        "    def __init__(self, root=None, scale=1.0):\n"
+        "        self.scale = scale\n"
+        "def main():\n"
+        "    return dpi_scale()\n"
+    )
+    ns = {"__name__": "fake_main_mod_20261217"}
+    exec(compile(src, "<fake>", "exec"), ns)
+    got = ns["main"]()
+    check(abs(got - 1.5) < 0.011, "冻结模块 dpi_scale 被自动接管为 1.50", str(got))
+    app = ns["BossGreetApp"](None, 2.0)
+    check(abs(app.scale - 1.5) < 0.011, "BossGreetApp scale 也被夹到 1.50",
+          str(app.scale))
+
+
+# ===================================================== 3 whoami 身份
+def _setup_whoami():
+    os.environ["BOSS_APPDIR"] = TMP
+    os.environ["BOSS_WHOAMI"] = "1"
+    os.environ["BOSS_WHOAMI_UID"] = "1"
+    for m in list(sys.modules):
+        if m.startswith("rpa_replica"):
+            del sys.modules[m]
+    pkg = types.ModuleType("rpa_replica")
+    pkg.__path__ = [REPO]
+    sys.modules["rpa_replica"] = pkg
+    ac = types.ModuleType("rpa_replica.acctscope")
+    ac._LIVE = {"name": ""}
+    ac._UI_TRACED = False
+    ac._UI_LOGIN = ""
+    ac._say = lambda msg, level="info": None
+    ac.current = lambda: ""
+    sys.modules["rpa_replica.acctscope"] = ac
+    import importlib
+    who = importlib.import_module("rpa_replica.whoami")
+    tmp_acct = os.path.join(TMP, "accounts")
+    who.ACCT_ROOT = tmp_acct
+    who.LOGS = os.path.join(TMP, "logs")
+    return who, ac
+
+
+def test_whoami_identity():
+    who, ac = _setup_whoami()
+    # 1) uid + 界面 UIA 认出 X先生 → 绑定并规范返回「账号<uid>」
+    who.client_uid = lambda hwnd=None: ("773218792", "temp")
+    who.login_state = lambda hwnd=None: "logged_in"
+    who.ui_name = lambda hwnd=None: "胡先生"
+    who.ocr_name = lambda hwnd=None: ""
+    runner = types.SimpleNamespace(hwnd=123, cfg=types.SimpleNamespace(login_name=""))
+    name, src, uid = who.identity(runner)
+    check((name, src, uid) == ("账号773218792", "uid", "773218792"),
+          "identity 返回稳定分账标识「账号<uid>」", str((name, src, uid)))
+    check(who.name_for("773218792") == "胡先生",
+          "uid → 姓名绑定写入 uid_names.json", who.name_for("773218792"))
+    check(who.label("773218792", who.name_for("773218792")) == "胡先生",
+          "label 显示姓名", who.label("773218792", "胡先生"))
+    # 2) OCR 兜底
+    who.client_uid = lambda hwnd=None: ("222222222", "temp")
+    who.ui_name = lambda hwnd=None: ""
+    who.ocr_name = lambda hwnd=None: "王女士"
+    name, src, uid = who.identity(runner)
+    check(who.name_for("222222222") == "王女士", "UIA 空时 OCR 绑定王女士")
+    check(name == "账号222222222" and uid == "222222222",
+          "OCR 路径仍按 uid 分账", str((name, uid)))
+    # 3) 认不到名字：不猜、不落回上一个人
+    who.client_uid = lambda hwnd=None: ("333333333", "temp")
+    who.ui_name = lambda hwnd=None: ""
+    who.ocr_name = lambda hwnd=None: ""
+    name, src, uid = who.identity(runner)
+    check((name, src, uid) == ("账号333333333", "uid", "333333333"),
+          "认不到名字按「账号<uid>」隔离", str((name, src, uid)))
+    check(who.name_for("333333333") == "", "不会把别人的名字绑到新 uid")
+    # 4) 两个同名胡先生：各自 uid 独立键，显示都能区分编号
+    who.remember("444444444", "胡先生", "ocr")
+    keys = ["uid773218792", "uid444444444"]
+    names = [who.name_for("773218792"), who.name_for("444444444")]
+    check(keys[0] != keys[1] and names == ["胡先生", "胡先生"],
+          "两个胡先生各自绑定、uid 键不冲突", str((keys, names)))
+    # 5) 登录页：一律不算
+    who.login_state = lambda hwnd=None: "login_page"
+    name, src, uid = who.identity(runner)
+    check((name, src, uid) == ("", "login-page", ""),
+          "登录页不沿用旧 uid/姓名", str((name, src, uid)))
+    # 6) 没 uid 时才用界面/config 声明名兜底
+    who.login_state = lambda hwnd=None: "logged_in"
+    who.client_uid = lambda hwnd=None: ("", "none")
+    ac._UI_TRACED = True
+    ac._UI_LOGIN = "李女士"
+    name, src, uid = who.identity(runner)
+    check((name, src) == ("李女士", "ui"), "无 uid 退回界面声明名", str((name, src)))
+    ac._UI_TRACED = False
+    runner2 = types.SimpleNamespace(hwnd=123, cfg=types.SimpleNamespace(login_name="赵先生"))
+    name, src, uid = who.identity(runner2)
+    check((name, src) == ("赵先生", "cfg"), "无 uid/界面 退回 config.login_name",
+          str((name, src)))
+    # 7) 过期/城市等坏名字不进绑定表
+    check(who.remember("555555555", "深圳", "uia") is False,
+          "裸城市名（无称谓）不会被 UIA 自动绑定")
+    check(who.remember("555555555", "最近关注", "ocr") is False,
+          "界面词「最近关注」不会被 OCR 绑定")
+
+
+# ============================================== 4 acctpost 真隔离
+def _setup_acctpost():
+    os.environ["BOSS_APPDIR"] = TMP
+    os.environ["BOSS_ACCT_POSTS"] = "1"
+    for m in list(sys.modules):
+        if m.startswith("rpa_replica"):
+            del sys.modules[m]
+    pkg = types.ModuleType("rpa_replica")
+    pkg.__path__ = [REPO]
+    sys.modules["rpa_replica"] = pkg
+    who = types.ModuleType("rpa_replica.whoami")
+    who.client_uid = lambda hwnd=None: ("", "")
+    who.name_for = lambda uid: {"111111111": "胡先生", "222222222": "胡先生"}.get(str(uid), "")
+    sys.modules["rpa_replica.whoami"] = who
+    ac = types.ModuleType("rpa_replica.acctscope")
+    ac.current = lambda: ""
+    ac._say = lambda msg, level="info": None
+    sys.modules["rpa_replica.acctscope"] = ac
+    import importlib
+    ap = importlib.import_module("rpa_replica.acctpost")
+    base_dir = tempfile.mkdtemp(prefix="acctpost_cabins_", dir=TMP)
+    ap.ACCT_ROOT = base_dir
+    return ap, who, ac, base_dir
+
+
+BASE_PP = {
+    "pk_QE": {"greet_count": 100, "keywords": ["a"]},
+    "pk_光学": {"greet_count": 100, "keywords": ["b"]},
+}
+BASE_NAMES = ["QE", "光学"]
+
+
+class G(object):
+    def __init__(self, pp, names):
+        self.post_profiles = copy.deepcopy(pp)
+        self.post_names = list(names)
+
+
+def _reset_ap(ap):
+    ap.STATE.update({
+        "cfg": None, "base_pp": copy.deepcopy(BASE_PP),
+        "base_names": list(BASE_NAMES), "acct": "", "applied": 0, "saved": 0,
+        "bad": 0, "full_save": 0, "deleting": 0, "base_reset_skip": 0, "app": None,
+    })
+
+
+def test_acctpost_isolation():
+    ap, who, ac, base_dir = _setup_acctpost()
+    _reset_ap(ap)
+    # 第一个账号：没有别的 uid 舱 → 继承团队底稿一次，并锁成独立快照
+    ov1 = ap._seed("uid111111111")
+    check(ov1 and ov1.get("isolated") is True, "首个 uid 舱标记 isolated")
+    check(ov1.get("post_profiles") == BASE_PP, "首次安装首个账号保住现有底稿岗位")
+    check(ov1.get("owner_uid") == "111111111" and ov1.get("owner_name") == "胡先生",
+          "owner 元数据含 uid + 绑定姓名", str(ov1.get("owner_name")))
+    # 第二个账号：已有别的 uid 舱 → 空舱，不继承上一个人的岗位
+    ov2 = ap._seed("uid222222222")
+    check(ov2.get("post_profiles") == {} and ov2.get("post_names") == [],
+          "第二个 uid 新舱为空（不复制团队/他人岗位）",
+          str((ov2.get("post_profiles"), ov2.get("post_names"))))
+    check(ov2.get("isolated") is True, "第二个 uid 舱也是独立快照")
+    # apply 第二个账号：live 里绝不能出现底稿/他人的岗位
+    g2 = G(BASE_PP, BASE_NAMES)
+    cfg2 = types.SimpleNamespace(greet=g2)
+    ap.STATE["cfg"] = cfg2
+    ap.apply(cfg2, "uid222222222")
+    check(g2.post_profiles == {} and g2.post_names == [],
+          "apply 新账号：不叠加团队底稿，岗位/名单为空",
+          str((g2.post_profiles, g2.post_names)))
+    check(g2.post_names_owner == "胡先生 · 222222222",
+          "岗位归属显示「姓名 · 编号」", g2.post_names_owner)
+    # 两个同名胡先生：舱位 key 不同、内容互不覆盖
+    ap.save_post_names_for("uid222222222", ["新岗A"])
+    ov1b = ap._overlay("uid111111111")
+    ov2b = ap._overlay("uid222222222")
+    check(ov1b["post_names"] == BASE_NAMES and ov2b["post_names"] == ["新岗A"],
+          "两个胡先生名单互不串舱", str((ov1b["post_names"], ov2b["post_names"])))
+    # 旧版 overlay（无 isolated）迁移：保留自己的岗位、不和底稿合并
+    legacy_key = "uid333333333"
+    legacy = {"post_profiles": {"pk_only": {"greet_count": 7}},
+              "post_names": ["只有我"]}
+    ap._write(ap._path(legacy_key), legacy)
+    g3 = G(BASE_PP, BASE_NAMES)
+    cfg3 = types.SimpleNamespace(greet=g3)
+    ap.apply(cfg3, legacy_key)
+    check(set(g3.post_profiles) == {"pk_only"} and g3.post_profiles["pk_only"]["greet_count"] == 7,
+          "旧舱迁移后是完整快照（不合并底稿 pk_QE/pk_光学）", str(list(g3.post_profiles)))
+    check(g3.post_names == ["只有我"], "旧舱名单原样保留", str(g3.post_names))
+    check(ap._overlay(legacy_key).get("isolated") is True, "旧舱已写 isolated 标记")
+    baks = [f for f in os.listdir(base_dir + "/uid333333333") if ".bak_isolated_" in f]
+    check(len(baks) == 1, "旧舱迁移前留了 .bak_isolated_ 备份", str(baks))
+    # 真实 _fp_save 载荷（底稿 + 当前选中岗位的新条目）：
+    # 当前岗按新条目覆盖，其它岗保留账号自己的值，payload 的团队底稿被洗回
+    _reset_ap(ap)
+    ap.save_post_names_for("uid111111111", ["QE", "光学", "岗位三"])
+    ov1c = ap._overlay("uid111111111")
+    ov1c["post_profiles"]["pk_QE"]["greet_count"] = 200
+    ap._write(ap._path("uid111111111"), ov1c)
+    app = types.SimpleNamespace(_fp_post_key=lambda: "pk_光学")
+    payload = {"greet": {
+        "post_profiles": {
+            "pk_QE": {"greet_count": 100, "keywords": ["a"]},        # 底稿原值
+            "pk_光学": {"greet_count": 260, "keywords": ["b", "新词"]},
+        },
+        "post_names": BASE_NAMES,
+    }}
+    ap.STATE["full_save"] = 1
+    ok = ap._merge_from_data(payload, "uid111111111", app=app)
+    ap.STATE["full_save"] = 0
+    ov = ap._overlay("uid111111111")
+    check(ok is True, "真实 full_save 载荷写入成功")
+    check(ov["post_profiles"]["pk_光学"] == {"greet_count": 260, "keywords": ["b", "新词"]},
+          "当前选中岗位整条更新", str(ov["post_profiles"]["pk_光学"]))
+    check(ov["post_profiles"]["pk_QE"]["greet_count"] == 200,
+          "其它岗位保持账号原值 QE=200（不被 payload 底稿 100 覆盖）")
+    check(ov["post_names"] == ["QE", "光学", "岗位三"],
+          "载荷里的底稿名单没有覆盖账号自己的 3 个岗位名单", str(ov["post_names"]))
+    check(payload["greet"]["post_profiles"] == BASE_PP
+          and payload["greet"]["post_names"] == BASE_NAMES,
+          "写盘 payload 被洗回团队底稿（config.json 不被账号污染）")
+    # 关键词局部保存：改 光学 关键词，不碰 greet_count
+    payload2 = {"greet": {
+        "post_profiles": {
+            "pk_QE": {"greet_count": 100, "keywords": ["a"]},
+            "pk_光学": {"greet_count": 100, "keywords": ["b", "新词", "再一个"]},
+        },
+        "post_names": BASE_NAMES,
+    }}
+    ap._merge_from_data(payload2, "uid111111111")
+    ov = ap._overlay("uid111111111")
+    check(ov["post_profiles"]["pk_光学"]["greet_count"] == 260,
+          "局部保存不把账号 greet_count 260 倒灌回 100")
+    check(ov["post_profiles"]["pk_光学"]["keywords"] == ["b", "新词", "再一个"],
+          "局部保存关键词生效")
+    # 未识别账号仍回退底稿（不写任何账号舱）
+    g0 = G({}, [])
+    cfg0 = types.SimpleNamespace(greet=g0)
+    ap.apply(cfg0, "")
+    check(g0.post_profiles == BASE_PP and g0.post_names == BASE_NAMES,
+          "acct 为空时回退团队底稿视图（仅内存，不写账号舱）")
+    # post_names 对没有文件的新 uid：seed 空舱并返回 []，不回落底稿
+    who.client_uid = lambda hwnd=None: ("999999999", "temp")
+    got = ap.post_names()
+    check(got == [], "新 uid post_names 返回 []（不回落团队名单）", str(got))
+    # 还没建舱就写名单/保存：先 seed，不写出一份只有名单、丢掉岗位的残舱
+    fresh_dir = tempfile.mkdtemp(prefix="acctpost_fresh_", dir=TMP)
+    ap.ACCT_ROOT = fresh_dir
+    _reset_ap(ap)
+    ok_names = ap.save_post_names_for("uid666666666", ["先读到的名单"])
+    ov6 = ap._overlay("uid666666666")
+    check(ok_names and ov6.get("post_profiles") == BASE_PP
+          and ov6.get("post_names") == ["先读到的名单"],
+          "首个账号先写名单：仍保留 seed 的岗位方案", str(ov6.get("post_profiles")))
+    app2 = types.SimpleNamespace(_fp_post_key=lambda: "pk_光学")
+    payload3 = {"greet": {
+        "post_profiles": {
+            "pk_QE": {"greet_count": 100, "keywords": ["a"]},
+            "pk_光学": {"greet_count": 70, "keywords": ["b"]},
+        },
+        "post_names": BASE_NAMES,
+    }}
+    ap.STATE["full_save"] = 1
+    ok_ns = ap._merge_from_data(payload3, "uid777777777", app=app2)
+    ap.STATE["full_save"] = 0
+    ov7 = ap._overlay("uid777777777")
+    check(ok_ns and ov7.get("isolated") is True
+          and set(ov7.get("post_profiles") or {}) == {"pk_光学"}
+          and ov7["post_profiles"]["pk_光学"]["greet_count"] == 70,
+          "未建舱账号保存：先空舱 seed 再只并入账号改动（不泄漏底稿 QE）",
+          str(ov7.get("post_profiles")))
+    ap.ACCT_ROOT = base_dir
+
+
+# ============================================== 5 postrefresh 归属
+def test_postrefresh_key_binding():
+    # 直接测 _remember_posts 钩子的 read_key 记录 + _snapshot_later 的切号保护
+    ap, who, ac, base_dir = _setup_acctpost()
+    _reset_ap(ap)
+    ap.CUR = {"key": "uid111111111"}
+    ap.current_key = lambda: ap.CUR["key"]
+    os.environ["BOSS_POSTREFRESH"] = "1"
+    # 假 ui_theme/main 用来装 postrefresh
+    theme = types.ModuleType("rpa_replica.ui_theme")
+    theme.apply = lambda root, scale=1.0, *a, **k: None
+    sys.modules["rpa_replica.ui_theme"] = theme
+    who.client_uid = lambda hwnd=None: ("111111111", "temp")
+    sc = sys.modules["rpa_replica.acctscope"]
+    sc.current = lambda: "账号111111111"
+    # 重新导入 acctpost? current_key 已被覆盖；postrefresh 内部 from rpa_replica import acctpost 用这个
+    import importlib
+    pr = importlib.import_module("rpa_replica.postrefresh")
+
+    class Root(object):
+        def __init__(self):
+            self.cbs = []
+
+        def after(self, ms, fn=None, *a):
+            self.cbs.append((ms, fn))
+            return None
+
+        def winfo_exists(self):
+            return True
+
+    class FakeApp(object):
+        def __init__(self, root):
+            self.root = root
+            self.cfg = types.SimpleNamespace(greet=G(BASE_PP, BASE_NAMES))
+            self._reading_posts = False
+            self.cb_fp_post = None
+
+        def _sync_nav(self, *a, **k):
+            return "nav"
+
+        def _remember_posts(self, names, *a, **k):
+            return True
+
+    main = sys.modules.get("__main__") or types.ModuleType("__main__")
+    main.BossGreetApp = FakeApp
+    sys.modules["__main__"] = main
+    pr.STATE["read_names"] = None
+    pr.STATE["read_key"] = ""
+    pr.install(log=lambda m: None)
+    root = Root()
+    theme.apply(root)
+    app = FakeApp(root)
+    app._sync_nav()
+    res = app._remember_posts(["岗A", " 岗B ", ""])
+    check(res is True, "_remember_posts 返回值透传")
+    check(pr.STATE["read_names"] == ["岗A", "岗B"] and pr.STATE["read_key"] == "uid111111111",
+          "读到名单记录 read_names + 归属 read_key", str((pr.STATE["read_names"], pr.STATE["read_key"])))
+    # _snapshot_later：读岗位途中换号到 uid222，不得把 live snapshot 写进 A 舱；
+    # 但 A 读到的名单仍写进 A 舱
+    calls = {"snap": [], "names": []}
+    ap.snapshot = lambda key, g: (calls["snap"].append(key), False)[1]
+    ap.save_post_names_for = lambda key, names: (calls["names"].append((key, list(names))), True)[1]
+    pr.STATE["read_names"] = ["岗A", "岗B"]
+    pr.STATE["read_key"] = "uid111111111"
+    ap.CUR["key"] = "uid222222222"
+    root.cbs.clear()
+    pr._snapshot_later(app, "uid111111111", log=lambda m: None, delay=45000)
+    # 执行 root.after 回调：第一次 3000ms 后 _tick，wait 累计 3; 需要再跑两轮到 >=6
+    for _ in range(5):
+        if not root.cbs:
+            break
+        ms, fn = root.cbs.pop(0)
+        fn()
+        if root.cbs and root.cbs[0][0] == 3000:
+            # 下一轮手动触发 _tick
+            continue
+    # 最简单保证 _tick 触发到 _snap：循环触发所有 3000ms 定时器直到没有
+    guard = 0
+    while root.cbs and guard < 10:
+        guard += 1
+        ms, fn = root.cbs.pop(0)
+        if ms == 3000:
+            fn()
+    check(calls["snap"] == [], "换号后不把 live snapshot 写进旧账号舱", str(calls["snap"]))
+    check(("uid111111111", ["岗A", "岗B"]) in calls["names"],
+          "A 读到的新名单仍写入 A 舱", str(calls["names"]))
+    check(not pr.STATE.get("read_names") and pr.STATE.get("read_key") == "",
+          "A 的 read_names 已被消费清空", str((pr.STATE.get("read_names"), pr.STATE.get("read_key"))))
+
+
+# ============================================== 6 acctlive 切换
+def test_acctlive_switch():
+    os.environ["BOSS_APPDIR"] = TMP
+    os.environ["BOSS_ACCT_LIVE"] = "1"
+    for m in list(sys.modules):
+        if m.startswith("rpa_replica"):
+            del sys.modules[m]
+    pkg = types.ModuleType("rpa_replica")
+    pkg.__path__ = [REPO]
+    sys.modules["rpa_replica"] = pkg
+    rec = {"set": [], "apply": [], "refresh": [], "maybe": [], "say": []}
+    ac = types.ModuleType("rpa_replica.acctscope")
+    ac.current = lambda: rec["cur"] if "cur" in rec else ""
+    ac.set_account = lambda raw, log_line=True: (rec["set"].append(raw), rec.__setitem__("cur", raw), raw)[2]
+    ac._say = lambda msg, level="info": rec["say"].append((level, msg))
+    sys.modules["rpa_replica.acctscope"] = ac
+    ap = types.ModuleType("rpa_replica.acctpost")
+    ap.STATE = {"acct": ""}
+    ap.apply = lambda cfg, key: (rec["apply"].append(key), ap.STATE.__setitem__("acct", key), "_notify_ui")[2]
+    ap._greet = lambda cfg: cfg.greet if cfg else None
+    ap._set_live = lambda g, k, v: setattr(g, k, v)
+    sys.modules["rpa_replica.acctpost"] = ap
+    fp = types.ModuleType("rpa_replica.fpui")
+    fp.refresh_post_choices = lambda app, log=None, why="": rec["refresh"].append(why)
+    sys.modules["rpa_replica.fpui"] = fp
+    pr = types.ModuleType("rpa_replica.postrefresh")
+    pr.maybe_refresh = lambda app, why="", log=print: (rec["maybe"].append(why), True)[1]
+    pr._busy = lambda app: (bool(rec.get("busy")), "test busy" if rec.get("busy") else "")
+    sys.modules["rpa_replica.postrefresh"] = pr
+    wh = types.ModuleType("rpa_replica.whoami")
+    wh.name_for = lambda uid: {"111111111": "胡先生"}.get(str(uid), "")
+    sys.modules["rpa_replica.whoami"] = wh
+
+    import importlib
+    al = importlib.import_module("rpa_replica.acctlive")
+    import tkinter  # noqa
+    from types import SimpleNamespace
+    root = SimpleNamespace(winfo_exists=lambda: False)
+    g = SimpleNamespace(post_profiles={"old": 1}, post_names=["old"], post_names_owner="老账号")
+    app = SimpleNamespace(root=root, cfg=SimpleNamespace(greet=g))
+    # 1) uid 变化 → 切账号、载岗位舱、刷下拉、触发重读
+    al.STATE.update({"app": app, "desired": ("uid", "111111111", ""), "busy": False})
+    rec["busy"] = False
+    rec["cur"] = "账号000000000"
+    al._poll(app, log=lambda m: None)
+    check(rec["set"] and rec["set"][-1] == "账号111111111",
+          "切换时 acctscope 账本账号也切到 账号<uid>", str(rec["set"]))
+    check(rec["apply"] and rec["apply"][-1] == "uid111111111",
+          "切换时载入 uid111111111 岗位舱", str(rec["apply"]))
+    check(rec["refresh"] and "切换登录人" in rec["refresh"][-1],
+          "切换后刷新岗位下拉", str(rec["refresh"]))
+    check(rec["maybe"] and "切换登录人" in rec["maybe"][-1],
+          "切换后触发岗位重读", str(rec["maybe"]))
+    check(al.STATE["applied_key"] == "uid111111111", "记录 applied_key")
+    # 2) 跑批中 → 不切；批次结束再切
+    rec["set"].clear(); rec["apply"].clear(); rec["refresh"].clear(); rec["maybe"].clear()
+    rec["busy"] = True
+    al.STATE["desired"] = ("uid", "222222222", "")
+    al.STATE["last_try"] = 0
+    al._poll(app, log=lambda m: None)
+    check(not rec["apply"], "跑批进行中不切岗位舱", str(rec["apply"]))
+    rec["busy"] = False
+    al.STATE["last_try"] = 0
+    al._poll(app, log=lambda m: None)
+    check(rec["apply"] and rec["apply"][-1] == "uid222222222",
+          "批次结束后切到新 uid 岗位舱", str(rec["apply"]))
+    # 3) 退出登录 → 清空 live 岗位视图
+    al.STATE["desired"] = ("login", "", "客户端停在登录页")
+    al.STATE["last_try"] = 0
+    al._poll(app, log=lambda m: None)
+    check(g.post_profiles == {} and g.post_names == [] and g.post_names_owner == "未登录",
+          "退出登录清空 live 岗位视图（fail-closed）",
+          str((g.post_profiles, g.post_names, g.post_names_owner)))
+    check(any("退出登录" in w for w in rec["refresh"]), "清空后刷下拉为空",
+          str(rec["refresh"][-2:]))
+    # 4) 暂时读不到客户端：保持现状不误清
+    al.STATE["desired"] = ("none", "", "没找到客户端窗口")
+    g.post_profiles = {"keep": 1}; g.post_names = ["keep"]
+    al.STATE["last_try"] = 0
+    al._poll(app, log=lambda m: None)
+    check(g.post_profiles == {"keep": 1}, "客户端暂时不可见不误清岗位视图")
+    # 5) install() 的 build_class 钩子：冻结 BossGreetApp 定义时挂上监听，
+    #    且轮询会自己续排（不靠一次性的 root.after）
+    import builtins
+    orig_build = builtins.__build_class__
+    try:
+        logs = []
+        ok_inst = al.install(log=logs.append)
+        src = ("class BossGreetApp:\n"
+               "    def __init__(self, root=None):\n"
+               "        self.root = root\n")
+        ns = {"__name__": "fake_main_20261217"}
+        exec(compile(src, "<fake>", "exec"), ns)
+        cls = ns["BossGreetApp"]
+        check(ok_inst and getattr(cls, "_acctlive", False),
+              "build_class 钩子给 BossGreetApp 挂上实时监听", str(logs[-1:]))
+        calls = []
+
+        class R(object):
+            def winfo_exists(self):
+                return True
+
+            def after(self, ms, fn=None, *a):
+                calls.append(ms)
+                return None
+
+        app2 = cls(R())
+        check(1500 in calls, "BossGreetApp.__init__ 启动后 1.5s 排监听", str(calls))
+        al.STATE["desired"] = None
+        al._poll(app2, log=lambda m: None)
+        check(400 in calls, "主线程 _poll 会续排 400ms 心跳", str(calls))
+    finally:
+        builtins.__build_class__ = orig_build
+        try:
+            builtins._boss_acctlive_hooked = False
+        except Exception:
+            pass
+
+
+def main():
+    for fn in (test_displayinfo, test_uikit_dpi_scale_hook, test_whoami_identity,
+               test_acctpost_isolation, test_postrefresh_key_binding,
+               test_acctlive_switch):
+        say("")
+        say("== %s ==" % fn.__name__)
+        try:
+            fn()
+        except Exception as exc:
+            import traceback
+            FAILED.append(fn.__name__ + ":" + repr(exc))
+            say("!! 异常：%r" % (exc,))
+            say(traceback.format_exc())
+    say("")
+    say("SUMMARY: %d 项失败 · TMP=%s" % (len(FAILED), TMP))
+    return 1 if FAILED else 0
+
+
+if __name__ == "__main__":
+    code = main()
+    outp = os.path.join(TMP, "out.txt")
+    with io.open(outp, "w", encoding="utf-8") as f:
+        f.write("\n".join(OUT) + "\n")
+    try:
+        print("\n".join(OUT))
+    except Exception:
+        pass
+    sys.exit(code)

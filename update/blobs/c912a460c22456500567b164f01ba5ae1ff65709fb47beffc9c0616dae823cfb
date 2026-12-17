@@ -1,0 +1,376 @@
+# -*- coding: utf-8 -*-
+"""acctlive.py —— 实时登录人监听（2026-12-17）。
+
+操作者原话：「岗位隔离根本没做出来……你是不是能看到登陆人的名字，比如某先生，
+某女士，然后什么编号，然后做岗位抓取的隔离呢」
+
+已有 whoami（读 uid + UIA/OCR 姓名绑定）和 acctpost（按 uid 分舱）只在
+「切页/开批」时被动触发；客户端里换号/退出登录后，界面仍挂着上一个人的岗位
+和名单，直到下一次切页或重启。本补丁补上主动监听：
+
+* 后台线程每 3 秒读一次客户端状态（只读 userId 文件 + 登录页 UIA 标记，不碰
+  登录态、不读令牌/Cookie、不抓包、不切号）；
+* 主线程（Tk root.after 轮询队列）发现登录 uid 变了：
+    - 调 acctscope.set_account("账号<uid>") → 账本/额度/岗位舱全切到新 uid；
+    - acctpost.apply 载入该 uid 的独立岗位舱（新账号是空舱，不继承别人）；
+    - 刷新岗位下拉，并触发 postrefresh 自动重读当前账号的岗位列表；
+    - 日志写清楚「从 X → Y，来源 uid」；
+* 客户端停在登录页（明确退出登录）：清空 live 岗位视图（fail-closed），
+  胶囊显示未登录，不拿上一个人的岗位继续显示；
+* 跑批进行中不切岗位（避免动到运行中的 cfg），挂起待这批结束后生效；
+* 同一 uid 不重复触发；客户端暂时不可见/读不到 uid 时保持现状不误清。
+
+开关：BOSS_ACCT_LIVE=0 关掉；BOSS_ACCT_POLL 秒数（默认 3）。
+"""
+import builtins
+import os
+import queue
+import threading
+import time
+
+STATE = {
+    "started": False,
+    "app": None,
+    "q": None,
+    "thread": None,
+    "stop": None,
+    "desired": None,      # (kind, uid, why)
+    "last_sig": None,
+    "last_log": "",
+    "last_try": 0.0,
+    "switches": 0,
+    "applied_key": "",
+    "logged_out": False,
+    "polls": 0,
+}
+MARK = "[登录人]"
+
+
+def _on():
+    v = os.environ.get("BOSS_ACCT_LIVE", "1")
+    return str(v).strip().lower() not in ("0", "", "false", "off", "no")
+
+
+def _interval():
+    try:
+        v = float(os.environ.get("BOSS_ACCT_POLL", "3"))
+        return max(1.0, min(30.0, v))
+    except Exception:
+        return 3.0
+
+
+def _say(msg, level="info"):
+    try:
+        from rpa_replica import acctscope
+        acctscope._say(msg, level)
+        return
+    except Exception:
+        pass
+    try:
+        print(msg)
+    except Exception:
+        pass
+
+
+def _probe_client():
+    """→ (kind, uid, why)，kind ∈ uid / login / none。
+
+    只读本地 userId 文件 + 页面标记判断是否在登录页；不触碰登录流程。
+    """
+    try:
+        from rpa_replica import whoami
+        hwnd = 0
+        try:
+            hwnd = int(whoami._client_hwnd() or 0)
+        except Exception:
+            hwnd = 0
+        if not hwnd:
+            return ("none", "", "没找到客户端窗口")
+        st = "unknown"
+        try:
+            st = whoami.login_state(hwnd)
+        except Exception:
+            pass
+        if st == "login_page":
+            return ("login", "", "客户端停在登录页")
+        try:
+            uid, why = whoami.client_uid(hwnd)
+        except Exception as exc:
+            return ("none", "", "读 uid 失败 %r" % (exc,))
+        if uid:
+            return ("uid", str(uid), "")
+        return ("none", "", why or st or "uid 读不到")
+    except Exception as exc:
+        return ("none", "", "probe 异常 %r" % (exc,))
+
+
+def _busy(app):
+    try:
+        from rpa_replica import postrefresh
+        r = postrefresh._busy(app)
+        if isinstance(r, tuple):
+            return bool(r[0])
+        return bool(r)
+    except Exception:
+        pass
+    try:
+        th = getattr(app, "_greet_thread", None)
+        return bool(th is not None and th.is_alive())
+    except Exception:
+        return False
+
+
+def _watch_loop(stop, q):
+    while not stop.is_set():
+        try:
+            sig = _probe_client()
+            STATE["polls"] += 1
+            if sig[0] == "uid":
+                uid = sig[1]
+                # 还没绑姓名 → 让 whoami 在后台用 UIA/OCR 认一次（自带 20s 节流）
+                try:
+                    from rpa_replica import whoami
+                    if not whoami.name_for(uid):
+                        whoami.discover(uid)
+                except Exception:
+                    pass
+            if sig != STATE["last_sig"]:
+                STATE["last_sig"] = sig
+                q.put(sig)
+        except Exception:
+            pass
+        try:
+            stop.wait(_interval())
+        except Exception:
+            time.sleep(_interval())
+
+
+def _clear_view(app, log=print):
+    """明确退出登录：清掉 live 岗位视图，防止继续显示上一个人的岗位。"""
+    try:
+        from rpa_replica import acctpost, fpui
+        g = acctpost._greet(getattr(app, "cfg", None))
+        if g is not None:
+            try:
+                acctpost._set_live(g, "post_profiles", {})
+                acctpost._set_live(g, "post_names", [])
+                acctpost._set_live(g, "post_names_owner", "未登录")
+            except Exception:
+                pass
+        try:
+            acctpost.STATE["acct"] = ""
+        except Exception:
+            pass
+        try:
+            fpui.refresh_post_choices(app, log=log, why="退出登录·清空")
+        except Exception:
+            pass
+    except Exception as exc:
+        try:
+            log("%s 清空岗位视图失败（不影响别的）：%s" % (MARK, exc))
+        except Exception:
+            pass
+
+
+def _apply_uid(app, uid, log=print):
+    """把当前账号切到 uid：账本/额度/岗位舱 + 岗位下拉 + 重读岗位。"""
+    try:
+        from rpa_replica import acctpost, acctscope, fpui, postrefresh, whoami
+    except Exception as exc:
+        log("%s 模块不全，跳过切换：%s" % (MARK, exc))
+        return False
+    key = "uid" + str(uid)
+    acct = "账号" + str(uid)
+    cfg = getattr(app, "cfg", None)
+    old = str(acctscope.current() or "")
+    # 1) 账本/额度/断点切到新 uid（内部会触发 acctpost.on_account）
+    try:
+        if old != acct:
+            acctscope.set_account(acct, log_line=True)
+    except Exception as exc:
+        log("%s 切换账本账号失败（继续切岗位）：%s" % (MARK, exc))
+    # 2) 岗位舱叠加（on_account 可能已经做过；幂等）
+    try:
+        acctpost.apply(cfg, key)
+    except Exception as exc:
+        log("%s 载入岗位舱失败：%s" % (MARK, exc))
+        return False
+    STATE["applied_key"] = key
+    STATE["logged_out"] = False
+    # 3) 岗位下拉对齐 live，然后触发该账号岗位重读
+    try:
+        fpui.refresh_post_choices(app, log=log, why="切换登录人")
+    except Exception:
+        pass
+    try:
+        postrefresh.maybe_refresh(app, "切换登录人 %s" % key, log=log)
+    except Exception:
+        pass
+    nm = ""
+    try:
+        nm = whoami.name_for(uid)
+    except Exception:
+        pass
+    STATE["switches"] += 1
+    label = ("%s · %s" % (nm, uid)) if nm else ("未绑定名字 · %s" % uid)
+    _say("%s 检测到登录人变化：%s → %s（%s，岗位舱 logs/accounts/%s/postcfg.json）"
+         % (MARK, old or "未识别", label, "uid", key))
+    return True
+
+
+def _poll(app, log=print):
+    """主线程轮询：消费后台线程的登录人变化。"""
+    q = STATE.get("q")
+    if q is not None:
+        try:
+            while True:
+                sig = q.get_nowait()
+                STATE["desired"] = sig
+        except queue.Empty:
+            pass
+        except Exception:
+            pass
+    desired = STATE.get("desired")
+    if desired is None:
+        pass
+    else:
+        kind, uid, why = desired
+        now = time.time()
+        if kind == "uid":
+            key = "uid" + str(uid)
+            applied = str(STATE.get("applied_key") or "")
+            try:
+                from rpa_replica import acctpost
+                cur_state = str(acctpost.STATE.get("acct") or "")
+            except Exception:
+                cur_state = ""
+            if applied != key or cur_state != key:
+                if _busy(app):
+                    # 跑批中不切岗位；每 2 秒重试
+                    if now - STATE["last_try"] >= 2.0:
+                        STATE["last_try"] = now
+                        _line = "%s 登录人变为 %s，但当前有批次在跑，等这批结束再切岗位舱" % (
+                            MARK, key)
+                        if _line != STATE["last_log"]:
+                            STATE["last_log"] = _line
+                            _say(_line, "warning")
+                elif now - STATE["last_try"] >= 0.8:
+                    STATE["last_try"] = now
+                    _apply_uid(app, uid, log=log)
+        elif kind == "login":
+            if not STATE.get("logged_out"):
+                if _busy(app):
+                    pass
+                elif now - STATE["last_try"] >= 0.8:
+                    STATE["last_try"] = now
+                    _clear_view(app, log=log)
+                    STATE["logged_out"] = True
+                    STATE["applied_key"] = ""
+                    STATE["desired"] = None
+                    _say("%s 客户端已退出登录：清空当前岗位视图，不再显示上一个账号的岗位"
+                         % MARK, "warning")
+        elif kind == "none":
+            # 客户端暂时不可见/读不到：不误清，只在原因变化时记一次
+            line = "%s 暂时读不到登录人：%s（保持当前视图，等客户端恢复）" % (MARK, why or "未知")
+            if line != STATE["last_log"]:
+                STATE["last_log"] = line
+                _say(line, "warning")
+    try:
+        root = getattr(app, "root", None)
+        if root is not None and root.winfo_exists():
+            root.after(400, lambda: _poll(app, log=log))
+        else:
+            STATE["started"] = False
+    except Exception:
+        STATE["started"] = False
+
+
+def start(app, log=print):
+    """在主线程 Tk root 上启动监听（幂等）。"""
+    if not _on():
+        return False
+    if STATE.get("started") and STATE.get("app") is app:
+        return True
+    try:
+        root = getattr(app, "root", None)
+        if root is None:
+            return False
+    except Exception:
+        return False
+    stop = threading.Event()
+    q = queue.Queue(maxsize=32)
+    STATE.update({"started": True, "app": app, "q": q, "stop": stop,
+                  "desired": None, "last_sig": None, "last_log": "",
+                  "last_try": 0.0, "applied_key": "", "logged_out": False})
+    th = threading.Thread(target=_watch_loop, args=(stop, q),
+                          name="acct-live", daemon=True)
+    STATE["thread"] = th
+    try:
+        th.start()
+    except Exception as exc:
+        log("%s 后台监听线程起不来（不影响跑批）：%s" % (MARK, exc))
+        STATE["started"] = False
+        return False
+    try:
+        root.after(700, lambda: _poll(app, log=log))
+    except Exception:
+        pass
+    log("%s 实时登录人监听已启动（每 %.0f 秒检查；换号自动切岗位舱并重读岗位；"
+        "BOSS_ACCT_LIVE=0 可关）" % (MARK, _interval()))
+    return True
+
+
+def _arm_class(cls, log=print):
+    if getattr(cls, "_acctlive", False):
+        return
+    orig_init = getattr(cls, "__init__", None)
+    if orig_init is None:
+        return
+
+    def _init(self, *a, **k):
+        r = orig_init(self, *a, **k)
+        try:
+            root = getattr(self, "root", None)
+            if root is not None:
+                root.after(1500, lambda: start(self, log=log))
+        except Exception:
+            pass
+        return r
+
+    _init.__wrapped__ = orig_init
+    _init.__name__ = getattr(orig_init, "__name__", "__init__")
+    _init.__doc__ = getattr(orig_init, "__doc__", None)
+    cls.__init__ = _init
+    setattr(cls, "_acctlive", True)
+
+
+def install(log=print):
+    if not _on():
+        log("%s BOSS_ACCT_LIVE=0：不装（不会实时监听登录人变化）" % MARK)
+        return False
+    if getattr(builtins, "_boss_acctlive_hooked", False):
+        return False
+    orig_build = builtins.__build_class__
+
+    def build_class(func, name, *bases, **kw):
+        cls = orig_build(func, name, *bases, **kw)
+        if name == "BossGreetApp":
+            try:
+                _arm_class(cls, log=log)
+            except Exception as exc:
+                log("%s 挂载监听失败：%s" % (MARK, exc))
+        return cls
+
+    builtins.__build_class__ = build_class
+    builtins._boss_acctlive_hooked = True
+    log("%s 已装（换人/退出登录实时切换 + 岗位重读）" % MARK)
+    return True
+
+
+def stop():
+    try:
+        if STATE.get("stop") is not None:
+            STATE["stop"].set()
+    except Exception:
+        pass
+    STATE["started"] = False

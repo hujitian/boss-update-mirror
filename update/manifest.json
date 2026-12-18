@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.64",
- "build": 202612181020,
- "patch_stamp": "17578e97",
+ "version": "2.16.65",
+ "build": 202612181037,
+ "patch_stamp": "2ea88dd7",
  "patches": 155,
- "created_at": "2026-12-18 10:21:33",
+ "created_at": "2026-12-18 10:38:14",
  "host": "Win10-2026JPCXK",
- "notes": "2.16.64：代码审计修复（登录页/无客户端不重试不白等、cfg/ui 兜底仍重试 uid、回执只认已打招呼/继续沟通等标记且停批 Aborted 上抛、直点路径 elapsed 不累加、postguard 零放行 Aborted 上抛、健康采样非 sample 事件不刷新 p50 且重建后清零、whoami _proc_start 64 位 HANDLE 修复）；155 补丁。",
+ "notes": "2.16.65：修复「不合适」原因弹窗收不回去（mark_unsuitable 为故意行为；弹窗标题实际是「选择原因，推荐更合适牛人」，旧守卫精确匹配「选择原因」判不到，ESC 又没关掉导致卡住）。现改为整句/空格归一化识别，优先点「取消」，精确找不到再按 UIA 树模糊找取消按钮，最后 ESC 兜底并复查；进前也先清理残留弹窗。155 补丁。",
  "files": [
   {
    "path": "boot.pyw",
@@ -665,9 +665,9 @@
   },
   {
    "path": "rpa_replica/postguard.py",
-   "sha256": "560e65c22176879edf7d4ce2e5f952cdd0715ffccf184d7d90c3227415a9b1e2",
-   "size": 120351,
-   "mtime": 1797560039
+   "sha256": "a73c4adaa62912bc70f68829635ee0b7cf1729b8abd4b8b58cb20d78e757c3e2",
+   "size": 122407,
+   "mtime": 1797561391
   },
   {
    "path": "rpa_replica/postpick.py",
@@ -1949,7 +1949,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612181020,
+ "min_build": 202612181037,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1964,12 +1964,12 @@
  ],
  "expires": "2027-03-18",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.64.exe",
-  "sha256": "79d8b077268f284d48b8c4a25a370181300b3e8053525310b650c2f51802c728",
-  "size": 55948935,
-  "version": "2.16.64",
-  "build": 202612181020
+  "path": "setup/BOSS-Setup-v2.16.65.exe",
+  "sha256": "3d41c4a4ff2ed7d3017cd880e2c68b3000da1debab65a5d542938d3e65801d80",
+  "size": 55949694,
+  "version": "2.16.65",
+  "build": 202612181037
  },
- "sig_ed": "0b929579dd1a9486d472ad7735c372f4115e37a177bd4db8441cde74757102eab271bafc5d79f3a0e6a1e000e460ad0372942d18fa0eb422b1e536cd7e134002",
- "sig": "271c9c64a4b86832852cea81c08e4c7df188a3768c3394ba3730ff9906bc3739"
+ "sig_ed": "dc82ae98cdfb2f7e0084389e044a42de468d8b5f78cea208dbb979c78161c66fcbd13a5ce82ed9ec3e51d6f716db9057e710d7172b71874e55be220dd7fd1305",
+ "sig": "0268a0d8c0598c0c3ba937fb0b20c13fef4a09596bc40689c734b6dd81fb5ebc"
 }

@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.63",
- "build": 202612180150,
- "patch_stamp": "fbeba202",
+ "version": "2.16.64",
+ "build": 202612181020,
+ "patch_stamp": "17578e97",
  "patches": 155,
- "created_at": "2026-12-18 01:49:33",
+ "created_at": "2026-12-18 10:21:33",
  "host": "Win10-2026JPCXK",
- "notes": "2.16.63：在 2.16.62 基础上合入速度与识别准确率增强（健康采样 p50 触发重建、回执生产方读回校验与耗时、uid 过期单账号容忍与开批短重试、界面词/卡片首字段过滤、零放行抽样结构化与 UNREAD 哨兵、诊断包 metrics-summary.json、批次新旧口径对照、gap=0 不节流）；含 nowpage 运行状态独立页，155 补丁。",
+ "notes": "2.16.64：代码审计修复（登录页/无客户端不重试不白等、cfg/ui 兜底仍重试 uid、回执只认已打招呼/继续沟通等标记且停批 Aborted 上抛、直点路径 elapsed 不累加、postguard 零放行 Aborted 上抛、健康采样非 sample 事件不刷新 p50 且重建后清零、whoami _proc_start 64 位 HANDLE 修复）；155 补丁。",
  "files": [
   {
    "path": "boot.pyw",
@@ -47,9 +47,9 @@
   },
   {
    "path": "rpa_replica/acctscope.py",
-   "sha256": "27cae5939f30189e1a661eb97e7fe3935e8b51b7b6fe2c024fdc12f003f0998d",
-   "size": 69549,
-   "mtime": 1797528250
+   "sha256": "bc7bb89b595f4152742a702ffde02abc3d945bea11918b87b807f860694d9a49",
+   "size": 70125,
+   "mtime": 1797560014
   },
   {
    "path": "rpa_replica/ageanchor.py",
@@ -665,9 +665,9 @@
   },
   {
    "path": "rpa_replica/postguard.py",
-   "sha256": "d27a1edda7f31d5cdfebea491d5820df4aa11a38426af06454292f0b45a634d1",
-   "size": 119821,
-   "mtime": 1797528321
+   "sha256": "560e65c22176879edf7d4ce2e5f952cdd0715ffccf184d7d90c3227415a9b1e2",
+   "size": 120351,
+   "mtime": 1797560039
   },
   {
    "path": "rpa_replica/postpick.py",
@@ -965,9 +965,9 @@
   },
   {
    "path": "rpa_replica/tuning.py",
-   "sha256": "08bc3469775fc7605bb2170a7347c55e88e47a7900c925a0d74143937ed8f09a",
-   "size": 25536,
-   "mtime": 1797528279
+   "sha256": "8ab2b8a93e2ab3b5412fcf1ed3c4220c2dca059f1ae198a82763d728f2d37e18",
+   "size": 25872,
+   "mtime": 1797560019
   },
   {
    "path": "rpa_replica/uia.py",
@@ -1031,9 +1031,9 @@
   },
   {
    "path": "rpa_replica/verifyproof.py",
-   "sha256": "b40fe8c6a4db2766e07dcb892003504f54add4e3eedf7961597b8b3b5ce28296",
-   "size": 12669,
-   "mtime": 1797529187
+   "sha256": "8328746de9bff35f5a403cf3f02a67e1a0d3c622a228ff029b953926dd28688f",
+   "size": 14551,
+   "mtime": 1797560242
   },
   {
    "path": "rpa_replica/w32u.py",
@@ -1049,9 +1049,9 @@
   },
   {
    "path": "rpa_replica/whoami.py",
-   "sha256": "8e53d959e64f259722810f524081559ef53cb8f88e8d05226b26a34c0b6df51f",
-   "size": 64625,
-   "mtime": 1797528220
+   "sha256": "c8e53700f4eb732a76ad576bf3aec19260e4a10739227cc201c2d0d901bb2c67",
+   "size": 65394,
+   "mtime": 1797560291
   },
   {
    "path": "rpa_replica/winbig.py",
@@ -1949,7 +1949,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612180150,
+ "min_build": 202612181020,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1964,12 +1964,12 @@
  ],
  "expires": "2027-03-18",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.63.exe",
-  "sha256": "cc4fa5b45ddf4471686eee690563481e3ab299c0319d54fb7ecd6747274443eb",
-  "size": 55947904,
-  "version": "2.16.63",
-  "build": 202612180150
+  "path": "setup/BOSS-Setup-v2.16.64.exe",
+  "sha256": "79d8b077268f284d48b8c4a25a370181300b3e8053525310b650c2f51802c728",
+  "size": 55948935,
+  "version": "2.16.64",
+  "build": 202612181020
  },
- "sig_ed": "0d8c732658deb0977936cfc0083feb4383180f6fc72dced33df70d7b0da85284b765e065355e27399d16a27676eba5e945fe5b48ff6520865d765bf013c7300e",
- "sig": "05364a6070fa11bcd859b6a907d9fc3bc2902497f481ff40bb70f3a049b4531d"
+ "sig_ed": "0b929579dd1a9486d472ad7735c372f4115e37a177bd4db8441cde74757102eab271bafc5d79f3a0e6a1e000e460ad0372942d18fa0eb422b1e536cd7e134002",
+ "sig": "271c9c64a4b86832852cea81c08e4c7df188a3768c3394ba3730ff9906bc3739"
 }

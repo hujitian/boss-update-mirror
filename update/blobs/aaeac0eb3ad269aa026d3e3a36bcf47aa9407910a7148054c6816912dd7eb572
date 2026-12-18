@@ -1,0 +1,279 @@
+# -*- coding: utf-8 -*-
+"""batchmaint.py —— 把保养换新移出批次中段（2026-12-19）。
+
+现场
+====
+冻结 `_run_all` 每岗收工都会调 `_recycle_if_stale(first_post=False)`；到 90 分钟
+年龄线或内存线就在两个岗位之间杀客户端重开。冷启动实测约 75 秒，而 launchguard
+之前把重开等待上限压在 60 秒，重开一失败整批就停，正是「批次跑一半被保养拖死」。
+
+做法（只挪保养时机，不改阈值/判定/词表/筛选/次数/登录）
+======================================================
+1. 开批前：`_run_all` 进入时先查客户端年龄/内存。到保养线 → 先走完整换新流程
+   （`_recycle_if_stale(force_why=...)`，launchguard/clientback 照旧兜底），
+   换完再开跑；换新失败且屏上没有可读客户端 → 开批前明确停批，不带着坏客户端空跑。
+2. 批次中段：`_run_all` 执行期间，所有「无 force_why 的保养换新」一律拦下：
+   窗口读得出字 / 探测超时 → 不杀客户端，直接下一岗；只有窗口真读不出
+   （白屏/死窗口）才按白屏抢救放行。岗中紧急重启（force_why 非空）不受影响。
+3. 批次结束/空闲时不做额外重开；下次开批前再按第 1 条处理。
+
+开关 / 回滚
+-----------
+BOSS_BATCHMAINT=0 关；回滚：从 bootstrap.PATCHES 删 "batchmaint"（文件留着）。
+"""
+import os
+import time
+
+from . import patchutil as pu
+
+MARK = "[批次保养]"
+STATE = {"active": False, "pre_done": 0, "pre_fail": 0,
+         "mid_blocked": 0, "rescue": 0, "checked": 0}
+
+
+def _on():
+    return pu.env_on("BOSS_BATCHMAINT", True)
+
+
+def _say(level, fmt, *a):
+    msg = fmt % a if a else fmt
+    try:
+        from . import boss_greet as bg
+        glog = getattr(bg, "log", None)
+        fn = getattr(glog, level, None) if glog is not None else None
+        if callable(fn):
+            fn(msg)
+            return
+    except Exception:
+        pass
+    try:
+        print(msg)
+    except Exception:
+        pass
+
+
+def _age_min(self):
+    """客户端已运行多少分钟；读不到返回 -1。"""
+    try:
+        fn = getattr(self, "_client_age_min", None)
+        if callable(fn):
+            v = float(fn())
+            if v >= 0:
+                return v
+    except Exception:
+        pass
+    try:
+        from . import treealive as ta
+        fs = ta.flag_state()
+        age = float(fs.get("age", -1.0) or -1.0)
+        if age >= 0:
+            return age / 60.0
+    except Exception:
+        pass
+    return -1.0
+
+
+def _rss_mb(self):
+    try:
+        fn = getattr(self, "_health_rss", None)
+        if callable(fn):
+            return float(fn() or 0.0)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _due_reasons(self):
+    """按冻结 `_recycle_if_stale` 同一口径算「是否到保养线」。返回原因列表。"""
+    cfg = getattr(self, "cfg", None)
+    if cfg is None:
+        return []
+    try:
+        max_age = float(getattr(cfg, "client_max_age_min", 0) or 0)
+    except Exception:
+        max_age = 0.0
+    try:
+        max_rss = float(getattr(cfg, "recycle_rss_mb", 0) or 0)
+    except Exception:
+        max_rss = 0.0
+    if max_age <= 0 and max_rss <= 0:
+        return []
+    # 与冻结逻辑一致：刚换过客户端，宽限期内不重复换
+    try:
+        last = float(getattr(self, "_last_recycle_at", 0) or 0)
+        grace = 0.0
+        try:
+            from . import boss_greet as bg
+            grace = float(getattr(bg, "RECYCLE_GRACE_SEC", 0) or 0)
+        except Exception:
+            pass
+        if last > 0 and grace > 0 and time.time() - last < grace:
+            return []
+    except Exception:
+        pass
+    why = []
+    if max_age > 0:
+        age = _age_min(self)
+        if age >= 0 and age >= max_age:
+            why.append("跑了 %.0f 分钟（阈值 %.0f）" % (age, max_age))
+    if max_rss > 0:
+        rss = _rss_mb(self)
+        if rss >= max_rss:
+            why.append("内存 %.0f MB（阈值 %.0f）" % (rss, max_rss))
+    return why
+
+
+def _probe_readable(self):
+    """True=读得出字；False=真读不出/没窗口；None=探测超时（别猜它死了）。"""
+    try:
+        from . import greetrestart as gr
+        return gr._readable(self)
+    except Exception as exc:
+        return False, "读窗口工具不可用：%s" % exc
+
+
+def _abort(self, why):
+    s = getattr(self, "summary", None)
+    try:
+        if s is not None:
+            s.aborted = True
+            try:
+                s.details.append("已停止：" + why)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:
+        self._risk_abort_why = why
+    except Exception:
+        pass
+    _say("error", "%s %s", MARK, why)
+    try:
+        from . import boss_greet as bg
+        raise bg.Aborted(why)
+    except AttributeError:
+        return False
+    except TypeError:
+        from . import boss_greet as bg
+        raise bg.Aborted()
+
+
+def _pre_batch(self):
+    """开批前保养：到线先换新，换新成功再开跑；真起不来就在开批前停。"""
+    if not _on() or getattr(self, "dry_run", False):
+        return
+    s = getattr(self, "summary", None)
+    if s is not None and getattr(s, "aborted", False):
+        return
+    reasons = _due_reasons(self)
+    if not reasons:
+        return
+    STATE["pre_done"] += 1
+    why = "批次开始前保养换新：" + "、".join(reasons)
+    _say("warning",
+         "%s 开批前发现客户端到保养线（%s）—— 先换新客户端再开跑；"
+         "批次中段不再做保养换新", MARK, "、".join(reasons))
+    try:
+        ok = self._recycle_if_stale(force_why=why)
+    except Exception as exc:
+        if type(exc).__name__ == "Aborted":
+            raise
+        ok = False
+        _say("warning", "%s 开批前换新异常：%s", MARK, exc)
+    if ok:
+        _say("info", "%s 开批前换新完成，开始跑批", MARK)
+        return
+    # 换新返回失败：窗口还读得出字就不拦开批；真读不出就在开批前停。
+    readable, detail = _probe_readable(self)
+    if readable is True or readable is None:
+        _say("warning",
+             "%s 开批前换新未完成，但客户端仍可读（%s）—— 不拦开批，继续跑；"
+             "批次中段不会再做保养换新", MARK, detail)
+        return
+    STATE["pre_fail"] += 1
+    _abort(self, "[[STOP:OTHER]] 批次开始前保养换新失败：客户端未起来（%s）—— "
+                 "这批先停，手动重开 BOSS 并登录后再跑" % detail)
+
+
+def install(log=print):
+    if not _on():
+        return False
+    try:
+        from . import boss_greet as bg
+    except Exception as exc:
+        log("%s 装不上（不影响跑批）：%s" % (MARK, exc))
+        return False
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None:
+        return False
+
+    # ---- 包 _recycle_if_stale：批次中段只拦保养，放行白屏抢救/紧急重启 ----
+    orig_recycle = getattr(cls, "_recycle_if_stale", None)
+    if callable(orig_recycle) and not getattr(orig_recycle, "_batchmaint", False):
+        def _recycle_if_stale_bm(self, *a, **kw):
+            if not _on() or getattr(self, "dry_run", False):
+                return orig_recycle(self, *a, **kw)
+            force = kw.get("force_why")
+            if force is None and len(a) >= 2:
+                force = a[1]
+            if force:
+                return orig_recycle(self, *a, **kw)
+            if not STATE.get("active"):
+                return orig_recycle(self, *a, **kw)
+            reasons = _due_reasons(self)
+            if not reasons:
+                return orig_recycle(self, *a, **kw)
+            STATE["checked"] += 1
+            readable, detail = _probe_readable(self)
+            if readable is True or readable is None:
+                # 保留原方法的停止/暂停闸门（暂停/停止时抛 Aborted）
+                gate = getattr(self, "_stop_gate", None)
+                if callable(gate):
+                    gate()
+                STATE["mid_blocked"] += 1
+                _say("warning",
+                     "%s 批次中段不做保养换新（%s）：%s —— 不重启客户端，"
+                     "直接跑下一岗（累计拦 %d 次；岗中真卡死走 force_why 紧急重启）",
+                     MARK, "、".join(reasons), detail, STATE["mid_blocked"])
+                return False
+            STATE["rescue"] += 1
+            _say("warning",
+                 "%s 批次中段保养到线（%s），但%s —— 按白屏抢救放行换新（累计 %d 次）",
+                 MARK, "、".join(reasons), detail, STATE["rescue"])
+            return orig_recycle(self, *a, **kw)
+
+        _recycle_if_stale_bm.__name__ = "_recycle_if_stale"
+        _recycle_if_stale_bm.__doc__ = getattr(orig_recycle, "__doc__", None)
+        _recycle_if_stale_bm._batchmaint = True
+        _recycle_if_stale_bm._inner = orig_recycle
+        cls._recycle_if_stale = _recycle_if_stale_bm
+
+    # ---- 包 _run_all：开批前保养 + 标记批次中段 ----
+    orig_run = getattr(cls, "_run_all", None)
+    if callable(orig_run) and not getattr(orig_run, "_batchmaint_run", False):
+        def _run_all_bm(self, *a, **kw):
+            if not _on() or getattr(self, "dry_run", False):
+                return orig_run(self, *a, **kw)
+            try:
+                _pre_batch(self)
+            except Exception as exc:
+                if type(exc).__name__ == "Aborted":
+                    raise
+                _say("warning", "%s 开批前保养检查异常（不拦开批）：%s", MARK, exc)
+            prev = bool(STATE.get("active"))
+            STATE["active"] = True
+            try:
+                return orig_run(self, *a, **kw)
+            finally:
+                STATE["active"] = prev
+
+        _run_all_bm.__name__ = "_run_all"
+        _run_all_bm.__doc__ = getattr(orig_run, "__doc__", None)
+        _run_all_bm._batchmaint_run = True
+        _run_all_bm._inner = orig_run
+        cls._run_all = _run_all_bm
+
+    _say("info",
+         "%s 已装：开批前到保养线先换新；批次中段不再因年龄/内存杀客户端，"
+         "只放行白屏抢救与 force_why 紧急重启（BOSS_BATCHMAINT=0 关）", MARK)
+    return True

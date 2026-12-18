@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.67",
- "build": 202612181601,
- "patch_stamp": "38157198",
- "patches": 155,
- "created_at": "2026-12-18 16:03:05",
+ "version": "2.16.68",
+ "build": 202612190003,
+ "patch_stamp": "40b8f5ae",
+ "patches": 156,
+ "created_at": "2026-12-19 00:04:46",
  "host": "Win10-2026JPCXK",
- "notes": "2.16.67：修复岗位隔离后旧账号保存数据消失。旧版 postcfg 增量只存改动，12-17 独立快照迁移未合并底稿导致其余岗位消失；旧目录 账号<uid>/登录人名 与备份也未迁移。现迁移时按旧版口径合并底稿（尊重 tombstone），自动从旧别名目录/owner 元数据/备份恢复，并补已误标 isolated 的旧增量；新账号仍独立空舱。155 补丁。",
+ "notes": "2.16.68：保养换新移出批次中段。开批前客户端运行超90分钟（或内存到线）先换新再开跑；批次中段不再因年龄/内存杀客户端，只保留白屏抢救和紧急重启。launchguard 重开等待上限默认60→120秒，到点进程仍在加载再给30秒观察宽限，进程不在直接判真起不来；156补丁。",
  "files": [
   {
    "path": "boot.pyw",
@@ -100,6 +100,12 @@
    "mtime": 1797131170
   },
   {
+   "path": "rpa_replica/batchmaint.py",
+   "sha256": "aaeac0eb3ad269aa026d3e3a36bcf47aa9407910a7148054c6816912dd7eb572",
+   "size": 10290,
+   "mtime": 1797609732
+  },
+  {
    "path": "rpa_replica/batchship.py",
    "sha256": "9957eb207338a74ec8e392edb7c304dfe0bd9cb7c7be153849d4f127d439f5f0",
    "size": 24925,
@@ -113,9 +119,9 @@
   },
   {
    "path": "rpa_replica/bootstrap.py",
-   "sha256": "7f7202f5981eac4e3747523cb37040ee95267025b70471bb457fbd56a36d0ebb",
-   "size": 163934,
-   "mtime": 1797514669
+   "sha256": "682e56e0d3e75688651b30fb08dc2a6ec04856c6b169f67984fcd4b4e55d827c",
+   "size": 164703,
+   "mtime": 1797609799
   },
   {
    "path": "rpa_replica/brandicon.py",
@@ -443,9 +449,9 @@
   },
   {
    "path": "rpa_replica/launchguard.py",
-   "sha256": "ffc5d2615302ed75d4d697e6b0cc7a0e0b7a0058b1351d9c0551f872e4c35fe6",
-   "size": 8444,
-   "mtime": 1797088769
+   "sha256": "cead9a9493cd12e0146aacb7673a9e59a6ce9faf262d5146472152eb69c577f4",
+   "size": 12823,
+   "mtime": 1797609812
   },
   {
    "path": "rpa_replica/limitstate.py",
@@ -917,9 +923,9 @@
   },
   {
    "path": "rpa_replica/stopctl.py",
-   "sha256": "624d217bc2b241be72b4307b8129bfc0273d7ea477f9420029b28b71d3b63e0d",
-   "size": 149825,
-   "mtime": 1797525760
+   "sha256": "6c20b30efa83bc789b2d7a379c3e6b621856f4fadb4eeb60e4bb77b149917e9e",
+   "size": 149912,
+   "mtime": 1797609746
   },
   {
    "path": "rpa_replica/stoplock.py",
@@ -1949,7 +1955,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612181601,
+ "min_build": 202612190003,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1962,14 +1968,14 @@
   "https://testingcf.jsdelivr.net/gh/hujitian/boss-update-mirror@main/update",
   "https://raw.githack.com/hujitian/boss-update-mirror/main/update"
  ],
- "expires": "2027-03-18",
+ "expires": "2027-03-19",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.67.exe",
-  "sha256": "1dacd22a59a0f41541445af60404ea99b8a9a4e5109e752a4b20af80c2ad732b",
-  "size": 55951414,
-  "version": "2.16.67",
-  "build": 202612181601
+  "path": "setup/BOSS-Setup-v2.16.68.exe",
+  "sha256": "af65d632d86fd05b07b9cf43bf285bdbe2dd9268d63cf55c3916ffc6155a3193",
+  "size": 55957296,
+  "version": "2.16.68",
+  "build": 202612190003
  },
- "sig_ed": "002e79aaf5d4f65675007f1d14b9ec24823c5960904b5eda1fe6f20db5bea3430e9aef0f75e04c0b428a190e152b05f0f1c695fa9ce32c5eb9b4a8336076980a",
- "sig": "9f6cad148f3b2a7f893fa2528b729ec2046c1a0755bc6b1fc64f7609aa62fc78"
+ "sig_ed": "5b73cf7efd68ee1b486a35bf4b5473c6e47b6e7d4373f7d94049bf5e6b5677a4813716fee6fb3d4c3b0408d0c05a217a3c8eb91611b385c3ff546308be335c03",
+ "sig": "fd9d42b00745e73609ed2ef839883a18e6a6e9d4a792295db859c14eced92c94"
 }

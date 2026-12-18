@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.65",
- "build": 202612181037,
- "patch_stamp": "2ea88dd7",
+ "version": "2.16.66",
+ "build": 202612181224,
+ "patch_stamp": "aa8a7335",
  "patches": 155,
- "created_at": "2026-12-18 10:38:14",
+ "created_at": "2026-12-18 12:25:19",
  "host": "Win10-2026JPCXK",
- "notes": "2.16.65：修复「不合适」原因弹窗收不回去（mark_unsuitable 为故意行为；弹窗标题实际是「选择原因，推荐更合适牛人」，旧守卫精确匹配「选择原因」判不到，ESC 又没关掉导致卡住）。现改为整句/空格归一化识别，优先点「取消」，精确找不到再按 UIA 树模糊找取消按钮，最后 ESC 兜底并复查；进前也先清理残留弹窗。155 补丁。",
+ "notes": "2.16.66：修复主界面右上角更新状态/导出诊断/更新设置重叠。更新标签文字变成「✓ 已是最新…」后旧识别只认「检查更新…」，重排会漏掉它并让几个入口压在同一右边缘。现给四个入口打稳定角色标记，补齐全部更新状态文本识别，文字变化触发重排；155 补丁。",
  "files": [
   {
    "path": "boot.pyw",
@@ -47,9 +47,9 @@
   },
   {
    "path": "rpa_replica/acctscope.py",
-   "sha256": "bc7bb89b595f4152742a702ffde02abc3d945bea11918b87b807f860694d9a49",
-   "size": 70125,
-   "mtime": 1797560014
+   "sha256": "1f6cf2e4b1e6b591eed293580627cda5f089a9cbd3874251202bac8d7b28fd94",
+   "size": 70526,
+   "mtime": 1797567821
   },
   {
    "path": "rpa_replica/ageanchor.py",
@@ -227,9 +227,9 @@
   },
   {
    "path": "rpa_replica/diagbtn.py",
-   "sha256": "329a5353105c4cabaabfd6c6a927524d05910f767bbc4a5554c20221238fb90b",
-   "size": 51888,
-   "mtime": 1797452608
+   "sha256": "7aa60f626d8163445b8ab6bc0d4eedb998d26c85749b674ab3a27a9e8060ca3c",
+   "size": 52697,
+   "mtime": 1797567817
   },
   {
    "path": "rpa_replica/displayinfo.py",
@@ -1001,9 +1001,9 @@
   },
   {
    "path": "rpa_replica/uikit.py",
-   "sha256": "60f4c142798d5f5dafd333f046f9b7419c0fb4ea1fa62591940747e2d5364e04",
-   "size": 170462,
-   "mtime": 1797452563
+   "sha256": "77bbc3514680042cc8864aebe145f730b0439e4e7ea54a6f8412add57881c29a",
+   "size": 171692,
+   "mtime": 1797567813
   },
   {
    "path": "rpa_replica/uinav.py",
@@ -1013,9 +1013,9 @@
   },
   {
    "path": "rpa_replica/upbtn.py",
-   "sha256": "e30908b9fae16cf9def9256c3dc0955b594fc01481dde6291a27ce9ebdca8691",
-   "size": 7116,
-   "mtime": 1797358193
+   "sha256": "6d98d275cbc4764ec5fa81a39ec9de37491f2b84553b3d72528e35f864bfdef0",
+   "size": 7519,
+   "mtime": 1797567821
   },
   {
    "path": "rpa_replica/updater.py",
@@ -1949,7 +1949,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612181037,
+ "min_build": 202612181224,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1964,12 +1964,12 @@
  ],
  "expires": "2027-03-18",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.65.exe",
-  "sha256": "3d41c4a4ff2ed7d3017cd880e2c68b3000da1debab65a5d542938d3e65801d80",
-  "size": 55949694,
-  "version": "2.16.65",
-  "build": 202612181037
+  "path": "setup/BOSS-Setup-v2.16.66.exe",
+  "sha256": "0cda7043a2040a20fe859b1a3ba248043ab16d0ba6993a71bf2bb6ea0bc92621",
+  "size": 55950532,
+  "version": "2.16.66",
+  "build": 202612181224
  },
- "sig_ed": "dc82ae98cdfb2f7e0084389e044a42de468d8b5f78cea208dbb979c78161c66fcbd13a5ce82ed9ec3e51d6f716db9057e710d7172b71874e55be220dd7fd1305",
- "sig": "0268a0d8c0598c0c3ba937fb0b20c13fef4a09596bc40689c734b6dd81fb5ebc"
+ "sig_ed": "b2af62b86acbf342cf03a9f970c52a4046b25099d8c76fb9b3bc82ed797a9c536668a04ecc4c62767e52f387744ab449eed1b844d9d62e80c84396b3fd48eb04",
+ "sig": "44d754521118021739ece285e8cfaa7dfb6f4928b729e9638b863edd73e047d9"
 }

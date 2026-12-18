@@ -1,13 +1,13 @@
 {
  "schema": 1,
  "channel": "stable",
- "version": "2.16.66",
- "build": 202612181224,
- "patch_stamp": "aa8a7335",
+ "version": "2.16.67",
+ "build": 202612181601,
+ "patch_stamp": "38157198",
  "patches": 155,
- "created_at": "2026-12-18 12:25:19",
+ "created_at": "2026-12-18 16:03:05",
  "host": "Win10-2026JPCXK",
- "notes": "2.16.66：修复主界面右上角更新状态/导出诊断/更新设置重叠。更新标签文字变成「✓ 已是最新…」后旧识别只认「检查更新…」，重排会漏掉它并让几个入口压在同一右边缘。现给四个入口打稳定角色标记，补齐全部更新状态文本识别，文字变化触发重排；155 补丁。",
+ "notes": "2.16.67：修复岗位隔离后旧账号保存数据消失。旧版 postcfg 增量只存改动，12-17 独立快照迁移未合并底稿导致其余岗位消失；旧目录 账号<uid>/登录人名 与备份也未迁移。现迁移时按旧版口径合并底稿（尊重 tombstone），自动从旧别名目录/owner 元数据/备份恢复，并补已误标 isolated 的旧增量；新账号仍独立空舱。155 补丁。",
  "files": [
   {
    "path": "boot.pyw",
@@ -41,9 +41,9 @@
   },
   {
    "path": "rpa_replica/acctpost.py",
-   "sha256": "f53ddce40cb73ca1768674e92429200f2e5d7837c9c2267d3c29f2ed63d46d6e",
-   "size": 43020,
-   "mtime": 1797453574
+   "sha256": "8ef24f626819c2a819e3180cc91133f594831f2db4564c54588c20637af864b7",
+   "size": 53404,
+   "mtime": 1797580899
   },
   {
    "path": "rpa_replica/acctscope.py",
@@ -1949,7 +1949,7 @@
   }
  ],
  "delete": [],
- "min_build": 202612181224,
+ "min_build": 202612181601,
  "revoked": [],
  "rollout": 100,
  "mirrors": [
@@ -1964,12 +1964,12 @@
  ],
  "expires": "2027-03-18",
  "installer": {
-  "path": "setup/BOSS-Setup-v2.16.66.exe",
-  "sha256": "0cda7043a2040a20fe859b1a3ba248043ab16d0ba6993a71bf2bb6ea0bc92621",
-  "size": 55950532,
-  "version": "2.16.66",
-  "build": 202612181224
+  "path": "setup/BOSS-Setup-v2.16.67.exe",
+  "sha256": "1dacd22a59a0f41541445af60404ea99b8a9a4e5109e752a4b20af80c2ad732b",
+  "size": 55951414,
+  "version": "2.16.67",
+  "build": 202612181601
  },
- "sig_ed": "b2af62b86acbf342cf03a9f970c52a4046b25099d8c76fb9b3bc82ed797a9c536668a04ecc4c62767e52f387744ab449eed1b844d9d62e80c84396b3fd48eb04",
- "sig": "44d754521118021739ece285e8cfaa7dfb6f4928b729e9638b863edd73e047d9"
+ "sig_ed": "002e79aaf5d4f65675007f1d14b9ec24823c5960904b5eda1fe6f20db5bea3430e9aef0f75e04c0b428a190e152b05f0f1c695fa9ce32c5eb9b4a8336076980a",
+ "sig": "9f6cad148f3b2a7f893fa2528b729ec2046c1a0755bc6b1fc64f7609aa62fc78"
 }

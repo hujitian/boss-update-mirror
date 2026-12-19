@@ -1,0 +1,377 @@
+# -*- coding: utf-8 -*-
+"""cfgsafe：启动时把 update_preset.json 的 update / logs 段补回 config.json。
+
+2026-12-04 现场 诊断包（2.15.91）实据：
+  · app\\config.json 只剩 beisen / score / notify / runtime / job_codes /
+    recruitment_hr / greet，update 和 logs 两段没了；
+  · app\\update_preset.json 还在（12:43），里面明明有 logs.ship.url 和 token；
+  · 点「上传日志」时 logship.load_cfg 只读 config，于是直接判「没配
+    logs.ship.url / logs.ship.dir」，本地包死活传不出去；
+  · 同一份 config 也没有 update.sources，自动更新会一直「没配更新源」。
+
+这不是补一句提示能解决的：程序某些保存路径会整份重写 config，只写它认识的
+段。这个补丁在每次启动、所有补丁装完后跑一次，只补缺失/空值，不动用户已经
+配过的任何地址、口令、词表、阈值。配了 update_preset.json 的机器就会自愈。
+
+2026-12-05 安全整改：预设的 update 段要先洗一遍再补 ——
+  · `update.token_bearer`（跟着安装包发出去的那把只读 PAT，已作废）和
+    `update.token` 一律不补：口令只能手工在主界面「更新设置」里填；
+  · 已作废的公网 GitHub 源剪掉（PAT 撤销后只会 404/401，白拖一次探测超时）；
+  · `logs` 段一个字不动（logs.ship.url / token 还得靠它自愈）。
+原因：diagbtn 先装（_scrub_secrets 删 PAT），cfgsafe 后装（_fill 看到键没了
+就从旧 preset 补回来）—— 不洗的话每次启动 PAT 都回来。
+
+回滚：删 "cfgsafe"，或 BOSS_CFGSAFE=0。
+"""
+import io
+import json
+import os
+import shutil
+import threading
+import time
+
+
+def _appdir():
+    return os.environ.get("BOSS_APPDIR") or os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__)))
+
+
+def _preset(appdir):
+    for p in (os.path.join(appdir, "update_preset.json"),
+              os.path.join(os.path.dirname(appdir), "update_preset.json")):
+        try:
+            with io.open(p, encoding="utf-8-sig") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                return d, p
+        except Exception:
+            continue
+    return {}, ""
+
+
+# 2026-12-05：这些键不从预设补进 config（口令只能手工填）。
+_SECRET_KEYS = ("token_bearer", "token")
+
+# PAT 撤销 + 仓库只走中转端之后，这些公网源已经没用了。
+# 2026-12-07：raw.githubusercontent.com 又启用了 —— 公网**加密**镜像（GitHub raw，
+# .enc 密文）就是靠它，`githubusercontent.com` 不再算死源。
+_DEAD_HOSTS = ("github.com", "codeload.github.com",
+               "gh-proxy.com", "ghproxy.net", "ghproxy.com", "gh-proxy.net",
+               "raw.githack.com")
+
+# 公网加密镜像（2.16.14 起）：有 blob_key 但 sources 里没有它时自动补齐。
+# 2.16.18 起带两条反代备用 —— 部分网络直连 raw.githubusercontent 不通，
+# 反代能过；清单有 Ed25519 签名、文件有 sha256 校验，走反代不会被篡改。
+# 2026-12-20：raw.githack.com 在 HR 机 23 次探测 0 成功，移出默认源。
+_WAN_SRCS = (
+    "https://raw.githubusercontent.com/hujitian/boss-update-mirror/main/update",
+    "https://gh-proxy.com/https://raw.githubusercontent.com/hujitian/boss-update-mirror/main/update",
+    "https://ghproxy.net/https://raw.githubusercontent.com/hujitian/boss-update-mirror/main/update",
+    "https://cdn.jsdelivr.net/gh/hujitian/boss-update-mirror@main/update",
+    "https://fastly.jsdelivr.net/gh/hujitian/boss-update-mirror@main/update",
+    "https://gcore.jsdelivr.net/gh/hujitian/boss-update-mirror@main/update",
+    "https://testingcf.jsdelivr.net/gh/hujitian/boss-update-mirror@main/update",
+)
+
+
+def _ensure_wan(data, added):
+    u = data.get("update")
+    if not isinstance(u, dict):
+        return
+    # 2026-12-14：公网镜像改回明文清单（无 blob_key 的老机器也能更新），
+    # 这里不再要求 blob_key —— 缺公网源的机器一律补齐 8 条。
+    srcs = u.get("sources")
+    if not isinstance(srcs, list):
+        srcs = []
+    if not srcs:
+        u["sources"] = list(_WAN_SRCS)
+        added.append("update/sources（补 %d 条公网镜像）" % len(_WAN_SRCS))
+        return
+    low = [str(x).lower() for x in srcs]
+    idx = -1
+    for i, x in enumerate(low):
+        if "boss-update-mirror" in x:
+            idx = i
+            break
+    if idx < 0:
+        srcs[0:0] = list(_WAN_SRCS)
+        u["sources"] = srcs
+        added.append("update/sources（公网镜像 %d 条排第一）" % len(_WAN_SRCS))
+        return
+    need = [w for w in _WAN_SRCS if w.lower() not in low]
+    if need:
+        srcs[idx + 1:idx + 1] = need
+        u["sources"] = srcs
+        added.append("update/sources（补 %d 条公网镜像备用源）" % len(need))
+
+
+def _is_dead_src(url):
+    """这个源是不是已经作废的公网 GitHub 源（空串也算，免得补个空地址进去）。
+
+    反代域名只对「旧私有库明文源」判死；路径里是 boss-update-mirror 的公网
+    加密镜像必须留着（2.16.18 起它就是反代备用源）。
+    """
+    s = str(url or "").strip().lower()
+    if not s:
+        return True
+    host = s.split("://", 1)[-1].split("/", 1)[0].split("@")[-1].split(":")[0]
+    if host == "raw.githack.com":
+        return True
+    if not any(host == h or host.endswith("." + h) for h in _DEAD_HOSTS):
+        return False
+    return "boss-update-mirror" not in s
+
+
+def _prune_sources(srcs):
+    return [str(x).strip() for x in (srcs or [])
+            if str(x).strip() and not _is_dead_src(x)]
+
+
+# 脱敏出厂版：历史内网中转地址映射已移除；出厂配置只保留公网更新源。
+_STALE_HOSTS = {}
+
+
+def _refresh_url(x):
+    s = str(x or "")
+    for old, new in _STALE_HOSTS.items():
+        if old in s:
+            s = s.replace(old, new)
+    return s
+
+
+def _clean_urls(srcs):
+    """换过期 IP、去重、丢掉作废源；顺序不变。"""
+    out = []
+    for x in _prune_sources([_refresh_url(y) for y in (srcs or [])]):
+        if x not in out:
+            out.append(x)
+    return out
+
+
+def _sanitize_update(block):
+    """返回 (洗干净的 update 段, 跳过了哪些东西)。"""
+    if not isinstance(block, dict):
+        return block, []
+    out = dict(block)
+    skipped = []
+    for k in _SECRET_KEYS:
+        if k in out:
+            out.pop(k, None)
+            skipped.append("update.%s" % k)
+    srcs = out.get("sources")
+    if isinstance(srcs, list):
+        keep = _prune_sources(srcs)
+        if len(keep) != len(srcs):
+            skipped.append("update.sources 里 %d 个已作废的公网源"
+                           % (len(srcs) - len(keep)))
+        out["sources"] = keep
+    one = out.get("source")
+    if one and _is_dead_src(one):
+        out.pop("source", None)
+        skipped.append("update.source（已作废的公网源）")
+    return out, skipped
+
+
+def _fill(cur, preset, path=""):
+    """只补缺失/空值；返回补了哪些键。"""
+    added = []
+    if not isinstance(cur, dict) or not isinstance(preset, dict):
+        return added
+    for k, v in preset.items():
+        if str(k).startswith("_"):
+            continue
+        if isinstance(v, dict):
+            if not isinstance(cur.get(k), dict):
+                if cur.get(k) in (None, "", [], {}):
+                    cur[k] = {}
+                else:
+                    continue
+            added += _fill(cur[k], v, path + "/" + str(k))
+        elif k not in cur:
+            cur[k] = v
+            added.append(path + "/" + str(k))
+        elif cur.get(k) in (None, "", [], {}) and v not in (None, "", [], {}):
+            # 2026-12-07：预设里的空字符串（logs.ship.url 等）以前每次启动都算
+            # 「补了 3 项」，config 每次开机被重写一遍 + 多一个 .bak。空值不再补。
+            cur[k] = v
+            added.append(path + "/" + str(k))
+    return added
+
+
+_SAVE_LOCK = threading.Lock()
+
+
+def _read_dict(path):
+    try:
+        with io.open(path, encoding="utf-8-sig") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _merge_preserved_after_save(path, before):
+    """AppConfig.save 只写 to_dict() 的 7 个已知段，会把 update/logs 等整段抹掉。
+
+    2026-12-20：在冻结的 save 外面包一层 —— 保存前先读旧文件，保存后把新文件
+    里缺失/变空、而旧文件里存在的顶层段原样补回（update、logs 以及其它未知段）。
+    写入前留 .bak_cfgsafe_save_*，tmp + os.replace 原子替换。只动被 save 丢掉
+    的顶层段，AppConfig 自己写的字段一个不改。
+    """
+    if not isinstance(before, dict) or not before:
+        return False
+    now = _read_dict(path)
+    if not isinstance(now, dict):
+        return False
+    restore = {}
+    for k, v in before.items():
+        if k not in now or now.get(k) in (None, "", [], {}) and v not in (None, "", [], {}):
+            restore[k] = v
+    if not restore:
+        return False
+    for k, v in restore.items():
+        now[k] = v
+    try:
+        bak = path + ".bak_cfgsafe_save_" + time.strftime("%Y%m%d_%H%M%S")
+        shutil.copy2(path, bak)
+    except Exception:
+        pass
+    tmp = path + ".tmp_cfgsafe_save"
+    with io.open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(now, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+    return True
+
+
+def _wrap_appconfig_save():
+    """幂等包装 rpa_replica.config.AppConfig.save；返回是否装上。"""
+    try:
+        from . import config as _cfgmod
+        cls = getattr(_cfgmod, "AppConfig", None)
+        if cls is None:
+            return False
+        if getattr(cls, "_cfgsafe_save_wrapped", False):
+            return True
+        orig = cls.save
+
+        def save(self, path, *args, **kwargs):
+            p = os.path.abspath(os.path.expanduser(os.fspath(path)))
+            before = _read_dict(p)
+            with _SAVE_LOCK:
+                res = orig(self, path, *args, **kwargs)
+                try:
+                    _merge_preserved_after_save(p, before)
+                except Exception:
+                    pass
+                return res
+
+        save._cfgsafe_orig = orig
+        cls.save = save
+        cls._cfgsafe_save_wrapped = True
+        return True
+    except Exception:
+        return False
+
+
+def install(log=print):
+    if str(os.environ.get("BOSS_CFGSAFE", "1")).strip().lower() in (
+            "0", "false", "off", "no"):
+        try:
+            log("[配置兜底] BOSS_CFGSAFE=0，跳过")
+        except Exception:
+            pass
+        return False
+
+    _wrap_appconfig_save()
+    appdir = _appdir()
+    cfgp = os.path.join(appdir, "config.json")
+    if not os.path.isfile(cfgp):
+        return True
+    preset, src = _preset(appdir)
+    blocks = {}
+    skipped = []
+    if preset and isinstance(preset.get("update"), dict):
+        blocks["update"], skipped = _sanitize_update(preset["update"])
+    if preset and isinstance(preset.get("logs"), dict):
+        blocks["logs"] = preset["logs"]
+    if skipped:
+        try:
+            log("[配置兜底] 预设里这些不再补进 config：%s"
+                "（更新口令请在主界面「更新设置」里填）" % "；".join(skipped))
+        except Exception:
+            pass
+    try:
+        with io.open(cfgp, encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except Exception as exc:
+        try:
+            log("[配置兜底] config.json 读不了，跳过：%s" % exc)
+        except Exception:
+            pass
+        return True
+    if not isinstance(data, dict):
+        return True
+    added = []
+    for name, block in blocks.items():
+        cur = data.get(name)
+        if not isinstance(cur, dict):
+            if cur in (None, "", [], {}):
+                cur = {}
+                data[name] = cur
+            else:
+                continue
+        added += _fill(cur, block, name)
+    # 老机器：先清死源/换过期 IP，再补公网加密镜像（顺序不能反，否则列表被清空就漏补）
+    u = data.get("update")
+    if isinstance(u, dict):
+        srcs = u.get("sources")
+        if isinstance(srcs, list):
+            fixed = _clean_urls(srcs)
+            if fixed != srcs:
+                u["sources"] = fixed
+                added.append("update/sources（清死源/换过期 IP）")
+        one = u.get("source")
+        if one:
+            fixed = _refresh_url(one)
+            if _is_dead_src(fixed):
+                u.pop("source", None)
+                added.append("update/source（已作废，删）")
+            elif fixed != one:
+                u["source"] = fixed
+                added.append("update/source（换过期 IP）")
+    logs = data.get("logs")
+    if isinstance(logs, dict) and isinstance(logs.get("ship"), dict):
+        sh = logs["ship"]
+        for key in ("urls",):
+            if isinstance(sh.get(key), list):
+                fixed = _clean_urls(sh[key])
+                if fixed != sh[key]:
+                    sh[key] = fixed
+                    added.append("logs/ship/%s（清死源/换过期 IP）" % key)
+        for key in ("url", "dir"):
+            if isinstance(sh.get(key), str) and sh[key].strip():
+                fixed = _refresh_url(sh[key])
+                if fixed != sh[key]:
+                    sh[key] = fixed
+                    added.append("logs/ship/%s（换过期 IP）" % key)
+    _ensure_wan(data, added)
+    if not added:
+        return True
+    try:
+        bak = cfgp + time.strftime(".bak_cfgsafe_%Y%m%d_%H%M%S")
+        shutil.copy2(cfgp, bak)
+        tmp = cfgp + ".tmp_cfgsafe"
+        with io.open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, cfgp)
+        try:
+            log("[配置兜底] config.json 缺 update/logs，已从 %s 补 %d 项（原文件 %s）"
+                % (os.path.basename(src), len(added), os.path.basename(bak)))
+        except Exception:
+            pass
+    except Exception as exc:
+        try:
+            log("[配置兜底] 补写失败（不影响跑批）：%s" % exc)
+        except Exception:
+            pass
+    return True

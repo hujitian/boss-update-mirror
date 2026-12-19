@@ -1,0 +1,671 @@
+# -*- coding: utf-8 -*-
+"""scene.py —— 场景识别与处置（2026-11-21 新增）。
+
+用户原话（11-21）：
+    「稳定性不够智能……像我自动盯着，有任何问题他可以去处理……首先去分析，
+      分析完了把它归到……然后按照他的一个流程去打招呼。」
+
+为什么单开一层
+--------------
+程序内部本来就有零散的现场判断（login_state / risk_gate_text / blank_state /
+_watchdog），但各管一段，且有一个共同盲区：**它们都靠 UIA 文本**。BOSS 的
+验证码页是 canvas 画的，UIA 一条 Text 都没有 —— 2026-11-20 13:06 现场就是
+「画面其实是安全验证页」→ 被判成「有画面但树死了」→ 连戳三次 → 整只重启
+→ 重启也救不回来 → 本岗位提前停。重启本身又会造出用户看到的「空白窗口 +
+正常窗口」。
+
+本模块把现场归纳成一组场景，每个场景只做该做的事，并按「代价从小到大」升级：
+
+    ok              正常
+    captcha         安全验证页（UIA 看不到，靠画面 OCR 认）→ 暂停等人，绝不代过
+    login           回到扫码/登录页 → 停批喊人
+    quota           今日主动沟通数已达上限 → 停批（不会自己好）
+    network         网络异常/加载失败 → 交给程序重试，只记录
+    hung            客户端未响应 → 交给程序 _hung_gate，只记录
+    white           窗口在、画面全白 → 交给程序白屏阶梯，只记录
+    tree_dead       画面有内容、UIA 树读不出 → 先戳树（wake_a11y），不重启
+    multi_window    多只窗口（含空壳窗）→ 藏空壳，保留真页面
+    minimized       最小化/跑出屏幕 → 还原（不抢前台）
+    blank_shell     只有空壳窗 → 不藏（等真窗口）
+    no_window       客户端没了 → 交给程序自愈
+    unknown         判不了（不据此做任何破坏性动作）
+
+识别信号：窗口枚举 + UIA 短文本 + 像素白屏统计 + Windows OCR（只在 UIA 读不出
+时才跑，约 1 秒/次，带 20 秒缓存）。所有判断只读，不改页面数据。
+
+对外：
+    analyze(hwnd=None)         -> dict(scene, evidence, ...)
+    tick(log=None)             -> 后台线程用：识别 + 记录 + 做安全动作
+    captcha_visual(hwnd)       -> (bool, evidence) 给 _blank_guard 兜底
+    install(log=print)         -> 装 _blank_guard 钩子（bootstrap 调）
+"""
+from __future__ import annotations
+
+import ctypes
+import io
+import json
+import os
+import re
+import shutil
+import tempfile
+import time
+
+CAPTCHA_NEEDLES = (
+    "验证码", "滑块", "安全验证", "异常流量", "操作过于频繁", "账号存在风险",
+    "账号异常", "请完成验证", "拖动滑块", "异常访问行为", "账户安全", "账号安全",
+    "点击按钮进行验证", "完成验证后", "人机验证", "请完成安全验证",
+)
+LOGIN_NEEDLES = (
+    "扫码登录", "APP扫码", "使用招聘者身份登录", "手机号登录", "验证码登录",
+    "自动登录该设备", "登录/注册",
+)
+LIMIT_TIME = ("今日", "今天", "明天", "当日")
+LIMIT_REACH = ("上限", "已达", "用完", "用尽", "已满")
+LIMIT_PAYWALL = ("需付费购买", "聊天加油包", "主动沟通数", "商品需付")
+NETWORK_NEEDLES = (
+    "网络异常", "网络错误", "加载失败", "请检查网络", "重新加载", "连接失败",
+    "网络不稳定", "请稍后重试",
+)
+# 画面里出现这些词，说明这是一张正常业务页（不是白屏/验证页）
+JOB_MARKERS = (
+    "推荐", "精选", "最新", "打招呼", "继续沟通", "牛人", "求职", "期望",
+    "本科", "大专", "薪资", "经验", "优势", "消息", "搜索", "职位",
+)
+
+LOGDIR = os.path.join(
+    os.environ.get("BOSS_APPDIR")
+    or os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "logs")
+_CACHE = {"vision": {}, "last": None, "hung": {}, "wake_at": 0.0, "tick_n": 0,
+          "next_at": 0.0}
+ALERT_KEEP = 6
+
+
+def _now_str():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _norm(text):
+    """OCR 对中文会在字间插空格（「安 全 验 证」），比对前把空白全去掉。"""
+    return re.sub(r"\s+", "", text or "")
+
+
+# 2026-12-06 实机（2560x1600，已加载 130 张卡 / 树 4711 节点）：一遍整窗
+# FindAll(Text) 取回 4271 个元素 —— 扫 1.0~2.2 秒，这批元素析构时再逐个跨进程释放
+# 又是几秒（摊在后面的代码里）。而调用方（卡片闸 / 回推荐 / 页面判定）最多只要前
+# 200 条：导航 + 工具栏 + 头几张卡就读满了，后面几千个 Text 取了就扔。
+_FAST = {"lazy": 0, "full": 0, "bad": 0, "checks": 0, "lazy_n": 0, "off": False}
+
+
+def _texts_full(root, limit):
+    """整窗 FindAll(Text) + 逐个读名字（原路）。"""
+    out = []
+    for el in root.find_all(control_type="Text", scope="descendants"):
+        try:
+            nm = (el.name or "").strip()
+        except Exception:
+            continue
+        if nm:
+            out.append(nm)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _texts_lazy(root, limit):
+    """先序深搜，读满 limit 条就停。读不完整就抛（调用方回落原路，不冒充）。
+
+    跟原路逐项相同的依据：FindAll 按树的先序返回，原路只取前 limit 条非空名字；
+    这里按同样的先序走、读满同样的条数就停。差别只在「后面几千个 Text 不再去取」。
+    装上后这个进程头 3 次 + 之后每 200 次，会跟原路逐项对一遍，对不上自动退回原路。
+    """
+    out = []
+    stack = [root]
+    while stack:
+        el = stack.pop()
+        if el.control_type == "Text":
+            nm = (el.name or "").strip()
+            if nm:
+                out.append(nm)
+                if len(out) >= limit:
+                    return out
+        kids = el.children
+        for i in range(len(kids) - 1, -1, -1):
+            stack.append(kids[i])
+    return out
+
+
+def _lazy_on():
+    return os.environ.get("BOSS_SCENE_LAZY", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def _short_texts(hwnd, limit=160):
+    """读这只窗口的 UIA 短文本。读不出就返回 []（不抛）。"""
+    try:
+        from . import uia as _uia
+        try:
+            _uia.ensure_dpi_aware()
+        except Exception:
+            pass
+        root = _uia.automation().element_from_handle(int(hwnd))
+        lim = limit if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0 else 0
+        if _FAST["off"] or not lim or not _lazy_on():
+            _FAST["full"] += 1
+            return _texts_full(root, limit)
+        try:
+            out = _texts_lazy(root, lim)
+        except Exception:
+            out = None
+        if out is None:
+            _FAST["full"] += 1
+            return _texts_full(root, limit)
+        _FAST["lazy"] += 1
+        _FAST["lazy_n"] += 1
+        if _FAST["lazy_n"] <= 3 or _FAST["lazy_n"] % 200 == 0:
+            _FAST["checks"] += 1
+            try:
+                full = _texts_full(root, limit)
+            except Exception:
+                full = None
+            if full is not None and list(full) != list(out):
+                # 换了客户端版本 / 别的机器上树的走法不一样 —— 这个进程不再走捷径
+                _FAST["bad"] += 1
+                _FAST["off"] = True
+                return full
+        return out
+    except Exception:
+        return []
+
+
+def _pixel_stats(arr):
+    try:
+        small = arr[::6, ::6]
+        mean = float(small.mean())
+        std = float(small.std())
+        white = float((small.min(axis=2) > 244).mean())
+        blank = bool(white >= 0.70 or (std <= 6.0 and mean >= 236.0))
+        return {"mean": round(mean, 1), "std": round(std, 1),
+                "white": round(white, 3), "blank": blank}
+    except Exception:
+        return {}
+
+
+def _vision(hwnd, max_age=20.0):
+    """截屏 + Windows OCR。只读，缓存 max_age 秒。返回 dict(text, lines, px)。"""
+    now = time.time()
+    c = _CACHE["vision"].get(hwnd)
+    if c and now - c[0] <= max_age:
+        return c[1]
+    got = None
+    try:
+        from . import win32 as _w
+        got = _w.grab_window_array(int(hwnd))
+    except Exception:
+        got = None
+    if not got:
+        out = {"text": "", "lines": 0, "px": {}, "at": now, "err": "抓图失败"}
+        _CACHE["vision"][hwnd] = (now, out)
+        return out
+    arr, _origin = got
+    px = _pixel_stats(arr)
+    text = ""
+    lines = 0
+    err = ""
+    tmp = tempfile.mkdtemp(prefix="scene_ocr_")
+    try:
+        try:
+            from . import win32 as _w
+            from . import ocr
+            png = os.path.join(tmp, "page_1.png")
+            _w.save_png(png, arr)
+            res = ocr.ocr_dir(tmp, pattern="page_*.png")
+            pages = res[0] if isinstance(res, tuple) else res
+            text = "\n".join(t for _n, t in (pages or []))
+            lines = len([x for x in text.splitlines() if x.strip()])
+        except Exception as exc:
+            err = "%s: %s" % (type(exc).__name__, exc)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    out = {"text": _norm(text), "lines": lines, "px": px, "at": now, "err": err}
+    _CACHE["vision"][hwnd] = (now, out)
+    return out
+
+
+def _hit(hay, needles):
+    for n in needles:
+        if n in hay:
+            return n
+    return ""
+
+
+# 2026-11-25 12:4x：BOSS 推荐页顶部有一条**滚动公告**（「今日违规公告 插件
+# 被强制退出 尾号5738-因涉及不良公司-被永久冻结 尾号6056-因获取用户隐私-被禁言
+# 尾号5396-因保险宣充-被核验身份 …」）。OCR 把整窗读成一串，只要公告轮到含
+# 「安全验证/验证码/账号异常」那几条，_hit 就命中 —— 12:35:11 批次 123345-a940
+# 就是这么被停的 600 秒：截图里是正常推荐页（228/248、六个「打招呼」按钮都在），
+# 日志却写「画面 OCR 命中『安全验证』」。假墙比漏墙更贵：一次 10 分钟 + 一次
+# GUI 横幅 + 用户以为号废了。
+#
+# 处理分两层，都只做「减误报」，不改任何真判据：
+#   ① 命中词前后 24 个字里出现公告特征（尾号/违规/冻结/禁言/核验身份…）→ 这条
+#      命中作废，继续找下一处；
+#   ② captcha_visual 里再加一条互证：OCR 读得出 ≥12 行、且 ≥3 个正常业务词
+#      （推荐/打招呼/牛人/求职…）→ 这是活页面，不按验证页算。
+NOTICE_MARKS = ("违规公告", "尾号", "被永久冻结", "被冻结", "被禁言",
+                "被核验身份", "被封禁", "被强制退出", "因涉及", "因获取用户",
+                "违规", "封禁")
+ALIVE_LINES = 12          # OCR 行数到这么多
+ALIVE_MARKERS = 3         # 且命中这么多业务词 → 认定页面是活的
+
+
+def _captcha_hit(hay):
+    """在 OCR 文本里找验证页词，跳过「公告条」上下文里的命中。"""
+    h = hay or ""
+    for n in CAPTCHA_NEEDLES:
+        i = h.find(n)
+        while i >= 0:
+            lo = max(0, i - 24)
+            hi = min(len(h), i + len(n) + 24)
+            if not any(m in h[lo:hi] for m in NOTICE_MARKS):
+                return n
+            i = h.find(n, i + 1)
+    return ""
+
+
+def _page_alive(vt, lines):
+    """OCR 是不是读出了一张正常业务页（用来给验证页判据做互证）。"""
+    if int(lines or 0) < ALIVE_LINES:
+        return False
+    hits = [m for m in JOB_MARKERS if m in (vt or "")]
+    return len(hits) >= ALIVE_MARKERS
+
+
+def _window_rows():
+    """[(hwnd, pid, title, visible, iconic, renderer, area)]，读不出的字段给安全默认。"""
+    try:
+        from . import winfix
+        rows = winfix._client_windows()
+    except Exception:
+        rows = []
+    out = []
+    for row in rows:
+        try:
+            hwnd, pid, title = int(row[0]), int(row[1]), (row[2] or "")
+        except Exception:
+            continue
+        try:
+            vis = winfix._visible(hwnd)
+        except Exception:
+            vis = None
+        try:
+            iconic = bool(ctypes.windll.user32.IsIconic(hwnd))
+        except Exception:
+            iconic = False
+        # Electron 的「最小化」经常是移到 -32000/-21000 而不是 WS_MINIMIZE，
+        # 只看 IsIconic 会把跑出屏幕的窗口当成正常页面（2026-11-21 实测）。
+        parked = False
+        try:
+            r = winfix._rect(hwnd)
+            parked = bool(r) and (r[2] <= 0 or r[3] <= 0
+                                  or r[0] < -10000 or r[1] < -10000)
+        except Exception:
+            parked = False
+        try:
+            renderer = winfix._renderer_child_count(hwnd)
+        except Exception:
+            renderer = 0
+        try:
+            area = winfix._area(hwnd)
+        except Exception:
+            area = 0
+        try:
+            r2 = winfix._rect(hwnd)
+            ww, hh = max(0, r2[2] - r2[0]), max(0, r2[3] - r2[1])
+        except Exception:
+            ww = hh = 0
+        out.append({"hwnd": hwnd, "pid": pid, "title": title,
+                    "visible": vis, "iconic": iconic or parked,
+                    "parked": parked, "renderer": renderer, "area": area,
+                    "w": ww, "h": hh})
+    return out
+
+
+def _target(rows):
+    if not rows:
+        return None
+    ok = [w for w in rows if w["visible"] is not False and not w["iconic"]]
+    pool = ok or rows
+    # 2026-11-30 对齐 winbind：真正显示页面的那个顶层窗口经常是**空标题**，
+    # 标题写着「BOSS直聘」的反而常是几十像素的空壳（winbind 注释里的现场证据）。
+    # 以前这里按「有标题优先」挑，正好挑反 —— 场景判断（验证码/登录/上限）读的
+    # 是空壳窗，自然读不出东西。排序口径直接照 winbind：
+    # 可见 → 宽高都 >=600 → 有渲染子窗 → 面积大。
+    return max(pool, key=lambda w: (1 if (w.get("w", 0) >= 600 and w.get("h", 0) >= 600)
+                                    else 0,
+                                    1 if w["renderer"] else 0, w["area"]))
+
+
+def analyze(hwnd=None, deep=True, limit=None):
+    """识别当前场景。返回 dict；只读，不做任何动作。
+
+    limit：只读前 N 条 UIA 文本（默认 160）。后台常规巡检传 60 就够认场景，
+    少遍历一半以上的树，和主线程抢 COM 的时间跟着变短。
+    """
+    t0 = time.time()
+    rows = _window_rows()
+    base = {"ts": _now_str(), "ms": 0, "windows": [
+        {"hwnd": w["hwnd"], "title": w["title"][:30], "visible": w["visible"],
+         "iconic": w["iconic"], "renderer": w["renderer"], "area": w["area"]}
+        for w in rows]}
+    if not rows:
+        base.update(scene="no_window", evidence="枚举不到客户端窗口", hwnd=0)
+        base["ms"] = int((time.time() - t0) * 1000)
+        return base
+
+    vis_rows = [w for w in rows if w["visible"] is not False and not w["iconic"]]
+    if not vis_rows:
+        base.update(scene="minimized", evidence="窗口都在最小化/屏幕外",
+                    hwnd=_target(rows)["hwnd"])
+        base["ms"] = int((time.time() - t0) * 1000)
+        return base
+
+    tgt = _target(rows) if hwnd is None else next(
+        (w for w in rows if w["hwnd"] == int(hwnd)), _target(rows))
+    h = tgt["hwnd"]
+    base["hwnd"] = h
+
+    # UIA 文本（只在目标窗上读一次）
+    texts = _short_texts(h, limit=int(limit or 160)) if deep else []
+    joined = "\n".join(texts)
+    base["texts"] = len(texts)
+
+    # ① 字面能认出来的场景
+    needle = _hit(joined, CAPTCHA_NEEDLES)
+    if needle:
+        base.update(scene="captcha", evidence="界面文字命中「%s」" % needle)
+        base["ms"] = int((time.time() - t0) * 1000)
+        return base
+    # 2026-12-20：先认「额度/付费墙」再认登录。付费弹层同时带「商品需付」和
+    # 「APP扫码」，原来先查 LOGIN_NEEDLES 会把额度耗尽误报成掉登录。
+    lim = ""
+    for line in texts:
+        if len(line) <= 80 and any(t in line for t in LIMIT_TIME) \
+                and any(x in line for x in LIMIT_REACH):
+            lim = line
+            break
+    if not lim:
+        for line in texts:
+            if any(p in line for p in LIMIT_PAYWALL):
+                lim = line
+                break
+    if lim:
+        base.update(scene="quota", evidence="界面提示「%s」" % lim[:60])
+        base["ms"] = int((time.time() - t0) * 1000)
+        return base
+    needle = _hit(joined, LOGIN_NEEDLES)
+    if needle:
+        base.update(scene="login", evidence="界面文字命中「%s」" % needle)
+        base["ms"] = int((time.time() - t0) * 1000)
+        return base
+    needle = _hit(joined, NETWORK_NEEDLES)
+    if needle:
+        base.update(scene="network", evidence="界面文字命中「%s」" % needle)
+        base["ms"] = int((time.time() - t0) * 1000)
+        return base
+
+    # ② 多窗口（用户最烦的一条）：无标题的那只才是壳。
+    # 不能拿渲染子窗数当唯一判据 —— 2026-11-21 实测这个 Electron 版本的真窗口
+    # renderer 也是 0（BOSS直聘标题 + 画面正常），旧判据会把两只都当壳。
+    untitled = [w for w in vis_rows if not w["title"].strip()]
+    titled = [w for w in vis_rows if w["title"].strip()]
+    if titled and untitled:
+        base.update(scene="multi_window",
+                    evidence="%d 只无标题空壳 + %d 只带标题真页面"
+                             % (len(untitled), len(titled)))
+        base["ms"] = int((time.time() - t0) * 1000)
+        return base
+    if len(titled) >= 2:
+        base.update(scene="multi_window",
+                    evidence="两只带标题的窗口（%s）"
+                             % "、".join(w["title"][:12] for w in titled))
+        base["ms"] = int((time.time() - t0) * 1000)
+        return base
+
+    # ③ 未响应（连续两次才算，避免瞬时忙）
+    try:
+        from . import win32 as _w
+        hung_now = bool(_w.is_hung(h)) or bool(_w.not_responding(h, 300))
+    except Exception:
+        hung_now = False
+    if hung_now:
+        n = int(_CACHE["hung"].get(h, 0)) + 1
+        _CACHE["hung"][h] = n
+        if n >= 2:
+            base.update(scene="hung", evidence="客户端连续 %d 次未响应" % n)
+            base["ms"] = int((time.time() - t0) * 1000)
+            return base
+    else:
+        _CACHE["hung"][h] = 0
+
+    # ④ UIA 读不出/很稀 → 看画面（白屏 / 验证页 / 正常页但树死）
+    need_vision = deep and len(texts) < 8
+    vis = _vision(h) if need_vision else None
+    if vis is not None:
+        if vis.get("err"):
+            base["vision_err"] = vis["err"]
+        vt = vis.get("text") or ""
+        needle = _captcha_hit(vt)
+        if needle and not _page_alive(vt, vis.get("lines")):
+            base.update(scene="captcha",
+                        evidence="画面 OCR 命中「%s」（UIA 只有 %d 条文本）"
+                                 % (needle, len(texts)))
+            base["ms"] = int((time.time() - t0) * 1000)
+            return base
+        needle = _hit(vt, LOGIN_NEEDLES)
+        if needle:
+            base.update(scene="login",
+                        evidence="画面 OCR 命中「%s」" % needle)
+            base["ms"] = int((time.time() - t0) * 1000)
+            return base
+        lim = ""
+        for pat in re.findall(r"[^\n]{0,20}(?:上限|已达|用完|用尽|已满)[^\n]{0,20}", vt):
+            if any(t in pat for t in LIMIT_TIME):
+                lim = pat
+                break
+        if lim:
+            base.update(scene="quota", evidence="画面 OCR 命中「%s」" % lim[:60])
+            base["ms"] = int((time.time() - t0) * 1000)
+            return base
+        if vis.get("px", {}).get("blank"):
+            base.update(scene="white",
+                        evidence="画面全白（white=%.2f std=%.1f）"
+                                 % (vis["px"].get("white", 0), vis["px"].get("std", 0)))
+            base["ms"] = int((time.time() - t0) * 1000)
+            return base
+        markers = [m for m in JOB_MARKERS if m in vt]
+        if vis.get("lines", 0) >= 12 and markers:
+            base.update(scene="tree_dead",
+                        evidence="画面有 %d 行字（%s…）、UIA 只有 %d 条 —— 树没醒，不是白屏"
+                                 % (vis["lines"], "、".join(markers[:3]), len(texts)))
+            base["ms"] = int((time.time() - t0) * 1000)
+            return base
+
+    base.update(scene="ok", evidence="页面正常（UIA 文本 %d 条）" % len(texts))
+    base["ms"] = int((time.time() - t0) * 1000)
+    return base
+
+
+def captcha_visual(hwnd, max_age=12.0):
+    """画面里是不是验证页。给 _blank_guard 兜底用：UIA 读不出时才跑 OCR。"""
+    try:
+        hwnd = int(hwnd or 0)
+    except Exception:
+        return False, ""
+    if not hwnd:
+        return False, ""
+    try:
+        from . import win32 as _w
+        if _w.window_is_minimized(hwnd) or not _w.is_window_visible(hwnd):
+            return False, ""
+    except Exception:
+        pass
+    # 关键闸门：UIA 读得出字就不跑 OCR（OCR 一次约 1 秒，不能每轮都付）。
+    # 验证页的特征恰恰是「UIA 一条都没有」，所以跳过是安全的。
+    if len(_short_texts(hwnd, limit=10)) >= 8:
+        return False, ""
+    vis = _vision(hwnd, max_age=max_age)
+    t = vis.get("text") or ""
+    n = _captcha_hit(t)
+    if n:
+        # 互证：OCR 读出一整页业务内容（行多 + 多个正常词）→ 不是验证页。
+        # 12:35 那次就是被顶部公告条里的字骗的，这一条能把它挡在外面。
+        if _page_alive(t, vis.get("lines")):
+            return False, ""
+        return True, "画面 OCR 命中「%s」" % n
+    n = _hit(t, LOGIN_NEEDLES)
+    if n:
+        return True, "LOGIN:画面 OCR 命中「%s」" % n
+    return False, ""
+
+
+def _alert(scene, ev, hwnd):
+    """写一条人工可见的告警文件（留痕；不重复刷屏）。"""
+    try:
+        os.makedirs(LOGDIR, exist_ok=True)
+        path = os.path.join(LOGDIR, "ALERT-场景-%s.txt" % scene)
+        old = ""
+        if os.path.exists(path):
+            old = io.open(path, encoding="utf-8", errors="replace").read()
+        head = "%s  hwnd=%s\n%s\n" % (_now_str(), hwnd, ev)
+        keep = "\n".join(old.splitlines()[:ALERT_KEEP * 2])
+        io.open(path, "w", encoding="utf-8").write(head + "\n" + keep)
+    except Exception:
+        pass
+
+
+def _trace(row):
+    """把场景变化写进 logs/scene-YYYYmmdd.jsonl（每步留痕）。"""
+    try:
+        os.makedirs(LOGDIR, exist_ok=True)
+        path = os.path.join(LOGDIR, "scene-%s.jsonl" % time.strftime("%Y%m%d"))
+        with io.open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def tick(log=print):
+    """后台线程调：识别 + 变化才记录 + 做安全动作（戳树/藏空壳/还原）。
+
+    频率：正常（ok）时 12 秒一次，异常时 6 秒一次。识别要读 UIA，
+    和主线程抢 COM；一切正常时没必要每 6 秒扫一遍树。
+    """
+    now = time.time()
+    if now < float(_CACHE.get("next_at") or 0):
+        return _CACHE["last"]
+    prev_scene = (_CACHE["last"] or {}).get("scene")
+    _CACHE["next_at"] = now + (12.0 if prev_scene == "ok" else 6.0)
+    _CACHE["tick_n"] += 1
+    row = analyze(limit=60 if prev_scene == "ok" else 160)
+    scene = row.get("scene", "unknown")
+    prev = prev_scene
+    if scene == prev:
+        return row
+    _CACHE["last"] = row
+    _trace({"ts": row.get("ts"), "scene": scene, "evidence": row.get("evidence"),
+            "hwnd": row.get("hwnd"), "texts": row.get("texts"),
+            "windows": row.get("windows")})
+
+    ev = row.get("evidence", "")
+    hwnd = int(row.get("hwnd") or 0)
+    from . import winfix
+    if scene == "captcha":
+        log("[场景] 安全验证页：%s —— 不点、不猜、不重启；等人工处理" % ev)
+        _alert("captcha", ev, hwnd)
+    elif scene == "login":
+        log("[场景] 登录态掉了：%s —— 停批，等人扫码" % ev)
+        _alert("login", ev, hwnd)
+    elif scene == "quota":
+        # 2026-11-24 23:49 复盘：这条以前只写日志 + 告警文件，什么都没停，
+        # 程序照样点招呼。现在交给 quota.trip_only 打硬标记，下一次
+        # _risk_check 直接 _risk_abort（拿不到 runner 也能停）。
+        log("[场景] 今日沟通上限：%s —— 今天不会再恢复，停批" % ev)
+        _alert("quota", ev, hwnd)
+        try:
+            from . import quota as _q
+            _q.trip_only(ev, log)
+        except Exception:
+            pass
+    elif scene == "network":
+        log("[场景] 网络异常：%s —— 交给程序重试" % ev)
+    elif scene == "hung":
+        log("[场景] 客户端未响应：%s —— 交给程序未响应闸门" % ev)
+    elif scene == "white":
+        log("[场景] 白屏：%s —— 交给程序白屏阶梯" % ev)
+    elif scene == "tree_dead":
+        log("[场景] 画面正常但 UIA 树读不出：%s —— 先戳树，不重启" % ev)
+        if time.time() - float(_CACHE.get("wake_at") or 0) >= 30.0:
+            _CACHE["wake_at"] = time.time()
+            try:
+                from . import boss_greet
+                boss_greet.wake_a11y(hwnd)
+            except Exception:
+                pass
+    elif scene == "multi_window":
+        hidden = []
+        try:
+            # 观察期用默认值：真窗口刚创建时也可能短暂 renderer=0，6 秒后再收
+            hidden = winfix.sweep_ghosts(log=log)
+        except Exception:
+            pass
+        log("[场景] 多窗口：%s%s" % (ev, "；已藏空壳 %s" % hidden if hidden else ""))
+    elif scene == "minimized":
+        log("[场景] 窗口最小化：%s —— 还原" % ev)
+        try:
+            winfix._restore_minimized_only()
+        except Exception:
+            pass
+    elif scene == "no_window":
+        log("[场景] 客户端窗口没了：交给程序自愈")
+    else:
+        log("[场景] %s：%s" % (scene, ev))
+    return row
+
+
+def install(log=print):
+    """装 _blank_guard 钩子：白屏/树死阶梯之前先认验证页。
+
+    为什么改这里：2026-11-20 13:06 的 QE 批，验证码页 UIA=0 条文本，被
+    _blank_guard 判成「有画面但树死」→ 连戳 → 整只重启 → 还是验证页 →
+    本岗位提前停。正确处置是「停下来等人过验证」，不是重启。
+    """
+    from . import boss_greet as bg
+    cls = getattr(bg, "GreetRunner", None)
+    if cls is None or getattr(cls, "_scene_guard", False):
+        return False
+    orig = getattr(cls, "_blank_guard", None)
+    if orig is None:
+        return False
+
+    def _blank_guard(self):
+        hwnd = int(getattr(self, "hwnd", 0) or 0)
+        hit, ev = captcha_visual(hwnd)
+        if hit:
+            # 登录页也走 risk_pause：人扫码后能继续，不白白杀批
+            bg.log.warning("[场景] %s（hwnd=%s）—— 不重启、不点验证，暂停等人", ev, hwnd)
+            okp = False
+            try:
+                self._notice("检测到验证/登录页：请在 BOSS 窗口里手动处理，程序等着")
+                okp = bool(self._risk_pause("画面识别：" + ev))
+            except Exception as exc:
+                bg.log.debug("场景暂停失败（继续走原阶梯）：%s", exc)
+            # 暂停期间人处理完了 → 当作已恢复；超时/没哨兵 → 本岗位停，
+            # 绝不回到原来的「重启阶梯」把验证页重启掉。
+            return "revived" if okp else "dead"
+        return orig(self)
+
+    cls._blank_guard = _blank_guard
+    cls._scene_guard = True
+    log("[scene] 已装：验证页识别（画面 OCR 兜底 _blank_guard）；短文本读取改「先序读满即停」"
+        "（前 3 次自检 + 每 200 次复核，对不上自动退回整窗扫；BOSS_SCENE_LAZY=0 关）")
+    return True

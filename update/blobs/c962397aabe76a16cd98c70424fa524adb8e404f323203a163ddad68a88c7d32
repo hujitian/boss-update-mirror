@@ -1,0 +1,136 @@
+# -*- coding: utf-8 -*-
+"""aiquiet.py —— 没装 AI 桥时别刷降级横幅和 90 秒重试（2026-12-20）。
+
+现场（hujuntao 诊断包）：
+  · 日志里 363 次「已弹出档位横幅：…没找到 AI 桥目录（WorkBuddy2API）」，
+    每 25 秒一次；
+  · 85 次「智能档：35 秒内没连上 AI 桥」、81 次「AI 桥用不了」、
+    77 次「再试一次连 AI 桥（上次没接通，已隔 90 秒）」。
+用户没装 WorkBuddy2API 时这些日志纯噪音，把 app-*.log 冲到 17 万行。
+
+本补丁只做两件事：
+  ① GreetRunner._ai_judge：没有现成判分器且 find_bridge_dir() 为空时直接返回
+     None（调用方本来就按关键词兜底），不再每 90 秒重试 + 打三条日志；
+     force=True（界面「重连」）照旧放行，装了桥之后点一下就能接上。
+  ② BossGreetApp._tier_banner_state：同一条「没找到 AI 桥目录」原因只放行第一次
+     横幅，后续返回 (False, '')，不再每 25 秒重建/刷日志。
+
+不碰判定、词表、阈值、点击、登录态；桥目录存在时行为与原版一致。
+回滚：删 "aiquiet"，或 BOSS_AIQUIET=0。
+"""
+import os
+import threading
+import time
+
+_LOCK = threading.Lock()
+_CACHE = {"ts": 0.0, "missing": False}
+_TTL = 5.0
+
+
+def _off():
+    return str(os.environ.get("BOSS_AIQUIET", "1")).strip().lower() in (
+        "0", "false", "off", "no", "disable", "disabled")
+
+
+def _bridge_missing():
+    """AI 桥目录是否存在；5 秒缓存，读不到按「存在」处理（绝不误压）。"""
+    now = time.time()
+    with _LOCK:
+        if now - _CACHE["ts"] < _TTL:
+            return bool(_CACHE["missing"])
+    missing = False
+    try:
+        from . import aijudge
+        missing = not bool(str(aijudge.find_bridge_dir() or "").strip())
+    except Exception:
+        missing = False
+    with _LOCK:
+        _CACHE["ts"] = now
+        _CACHE["missing"] = missing
+    return missing
+
+
+def _make_banner_wrapper(orig, log=None):
+    def wrapped(self, *a, **k):
+        res = orig(self, *a, **k)
+        try:
+            show, why = res
+        except Exception:
+            return res
+        if not show:
+            return res
+        why_s = str(why or "")
+        if not why_s:
+            return res
+        # 只压「没装桥」导致的重复横幅；第一次照常提示，用户知道 AI 没参与。
+        if ("没找到 AI 桥目录" in why_s
+                or ("没找到" in why_s and "AI" in why_s)
+                or _bridge_missing()):
+            shown = getattr(self, "_aiquiet_shown", None)
+            if not isinstance(shown, set):
+                shown = set()
+                try:
+                    setattr(self, "_aiquiet_shown", shown)
+                except Exception:
+                    pass
+            if why_s in shown:
+                return (False, "")
+            shown.add(why_s)
+        return res
+
+    wrapped.__name__ = getattr(orig, "__name__", "_tier_banner_state")
+    wrapped.__doc__ = getattr(orig, "__doc__", None)
+    return wrapped
+
+
+def install(log=print):
+    if _off():
+        try:
+            log("[AI静默] BOSS_AIQUIET=0，跳过")
+        except Exception:
+            pass
+        return False
+
+    done = False
+    try:
+        from . import boss_greet as bg
+        cls = getattr(bg, "GreetRunner", None)
+        if cls is not None and not getattr(cls, "_aiquiet_judge_wrapped", False):
+            orig = cls._ai_judge
+
+            def judge(self, force=False, _orig=orig):
+                if (not force and getattr(self, "_ai", None) is None
+                        and _bridge_missing()):
+                    return None
+                return _orig(self, force)
+
+            judge.__name__ = getattr(orig, "__name__", "_ai_judge")
+            judge.__doc__ = getattr(orig, "__doc__", None)
+            judge._aiquiet_orig = orig
+            cls._ai_judge = judge
+            cls._aiquiet_judge_wrapped = True
+            done = True
+    except Exception as exc:
+        try:
+            log("[AI静默] GreetRunner 挂不上（不影响跑批）：%s" % exc)
+        except Exception:
+            pass
+
+    try:
+        from . import patchutil
+        ok, later = patchutil.hook_app_method(
+            _make_banner_wrapper, "_aiquiet_banner_wrapped",
+            "_aiquiet_banner_hooked", log=log, attr="_tier_banner_state")
+        done = done or bool(ok or later)
+    except Exception as exc:
+        try:
+            log("[AI静默] 档位横幅挂不上（不影响跑批）：%s" % exc)
+        except Exception:
+            pass
+
+    if done:
+        try:
+            log("[AI静默] 已启用：无 AI 桥目录时不重试、不重复弹降级横幅")
+        except Exception:
+            pass
+    return bool(done)
